@@ -1,0 +1,326 @@
+name: Dev Build
+
+# 手动构建：Actions 页选「Dev Build」→ Run workflow，可指定分支（如 dev）。
+# 产物只作为本次运行的 artifact 保留 14 天供下载（gh run download 或网页下载），
+# 既不创建 Release，也不产出更新包与更新清单——这里不提供 MYGO_UPDATER_PRIVATE_KEY，
+# mygo 只构建应用和安装包（见 docs/development.md「打包」）。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 与 release.yml 一样不使用 Go 构建缓存：开发构建也不该被别的 workflow 写过的缓存影响。
+jobs:
+  # 地理数据库上游只有每天滚动更新的 latest，所以只下载一次，四个构建作业用同一份并按
+  # 这里的 SHA-256 核对（prepare-resources.sh → fetch-core.sh 发现 bin/geo 已有且校验通过
+  # 就不再下载），避免各作业各下一份、内容还不一致。
+  geodata:
+    name: Fetch geodata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      geoip_sha256: ${{ steps.geo.outputs.geoip_sha256 }}
+      geosite_sha256: ${{ steps.geo.outputs.geosite_sha256 }}
+      asn_sha256: ${{ steps.geo.outputs.asn_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Fetch geodata
+        id: geo
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          scripts/fetch-core.sh
+          for pair in geoip:geoip.metadb geosite:geosite.dat asn:GeoLite2-ASN.mmdb; do
+            sum="$(sha256sum "bin/geo/${pair#*:}" | cut -d' ' -f1)"
+            echo "${pair%%:*}_sha256=${sum}" >> "$GITHUB_OUTPUT"
+            echo "${sum}  ${pair#*:}"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-geodata
+          path: |
+            bin/geo/geoip.metadb
+            bin/geo/geosite.dat
+            bin/geo/GeoLite2-ASN.mmdb
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux:
+    name: Build Linux
+    needs: geodata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GEOIP_SHA256: ${{ needs.geodata.outputs.geoip_sha256 }}
+      GEOSITE_SHA256: ${{ needs.geodata.outputs.geosite_sha256 }}
+      ASN_SHA256: ${{ needs.geodata.outputs.asn_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dev-geodata
+          path: bin/geo
+
+      - name: Prepare resources
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          scripts/prepare-resources.sh linux amd64
+          scripts/prepare-resources.sh linux arm64
+
+      - name: Test bundled core and geodata
+        env:
+          CGO_ENABLED: "0"
+        run: go test ./internal/core ./internal/controller ./internal/locate ./internal/profile ./internal/capture/agent ./internal/app
+
+      - name: Build packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/build-app.sh linux amd64
+          scripts/build-app.sh linux arm64
+
+      # 权限组件必须是链接进应用的那个文件，否则安装 TUN 时会被拒绝。
+      - name: Check bundled helper hash
+        run: |
+          for arch in amd64 arm64; do
+            want="$(sed -n 's/.*ExpectedHelperSHA256=\([0-9a-f]*\).*/\1/p' "bin/linux-${arch}/app-ldflags")"
+            got="$(sha256sum "build/linux-${arch}/lanflow-helper" | cut -d' ' -f1)"
+            echo "linux/${arch} helper: linked ${want}, bundled ${got}"
+            [ -n "$want" ] && [ "$want" = "$got" ]
+          done
+
+      # 没有签名私钥时 mygo 不产出 .tar.gz、.delta 和 update-*.json，复制时允许缺失。
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            d="build/linux-${arch}"
+            cp "$d"/*.deb "$d"/*.rpm dist/
+            cp "$d"/*.tar.gz dist/ 2>/dev/null || true
+          done
+          cp build/linux-amd64/install.sh dist/
+          ls -la dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-lanflow-linux
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  build-windows:
+    name: Build Windows
+    needs: geodata
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      GEOIP_SHA256: ${{ needs.geodata.outputs.geoip_sha256 }}
+      GEOSITE_SHA256: ${{ needs.geodata.outputs.geosite_sha256 }}
+      ASN_SHA256: ${{ needs.geodata.outputs.asn_sha256 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Configure Windows Defender exclusions
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:USERPROFILE, $env:LOCALAPPDATA, "C:\hostedtoolcache") | Where-Object { $_ }
+          foreach ($p in $paths) {
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Host "Skipped Defender exclusion for ${p}: $_" }
+          }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dev-geodata
+          path: bin/geo
+
+      - name: Prepare resources
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: scripts/prepare-resources.sh windows amd64
+
+      - name: Test bundled core and geodata
+        env:
+          CGO_ENABLED: "0"
+        run: go test ./internal/core ./internal/controller ./internal/locate ./internal/profile ./internal/capture/agent ./internal/app
+
+      - name: Show NSIS
+        run: |
+          if command -v makensis >/dev/null 2>&1; then makensis -VERSION; echo
+          elif [ -x "/c/Program Files (x86)/NSIS/makensis.exe" ]; then "/c/Program Files (x86)/NSIS/makensis.exe" -VERSION; echo
+          else echo "no NSIS on the runner; mygo downloads its pinned NSIS"; fi
+
+      - name: Build app and installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/build-app.sh windows amd64
+
+      - name: Check bundled helper hash
+        run: |
+          want="$(sed -n 's/.*ExpectedHelperSHA256=\([0-9a-f]*\).*/\1/p' "bin/windows-amd64/app-ldflags")"
+          got="$(sha256sum "resources/windows-amd64/lanflow-helper.exe" | cut -d' ' -f1)"
+          echo "windows/amd64: linked ${want}, bundled ${got}"
+          [ -n "$want" ] && [ "$want" = "$got" ]
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          find build -maxdepth 2 -name '*-setup-*.exe' -exec cp {} dist/ \;
+          find build -maxdepth 2 -name '*.tar.gz' -exec cp {} dist/ \; 2>/dev/null || true
+          ls dist/*-setup-*.exe >/dev/null
+          ls -la dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-lanflow-windows
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  # macos-15 的 arm64 runner 有时长时间抢不到（整个运行会失败在排队上），
+  # 这是手动构建，重跑该作业即可。
+  build-macos:
+    name: Build macOS
+    needs: geodata
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      GEOIP_SHA256: ${{ needs.geodata.outputs.geoip_sha256 }}
+      GEOSITE_SHA256: ${{ needs.geodata.outputs.geosite_sha256 }}
+      ASN_SHA256: ${{ needs.geodata.outputs.asn_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dev-geodata
+          path: bin/geo
+
+      - name: Prepare resources
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          scripts/prepare-resources.sh darwin arm64
+          scripts/prepare-resources.sh darwin amd64
+
+      - name: Test bundled core and geodata
+        env:
+          CGO_ENABLED: "0"
+        run: go test ./internal/core ./internal/controller ./internal/locate ./internal/profile ./internal/capture/agent ./internal/app
+
+      - name: Build app and disk images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/build-app.sh darwin arm64
+          scripts/build-app.sh darwin amd64
+
+      - name: Check bundled helper hash
+        run: |
+          for arch in arm64 amd64; do
+            want="$(sed -n 's/.*ExpectedHelperSHA256=\([0-9a-f]*\).*/\1/p' "bin/darwin-${arch}/app-ldflags")"
+            got="$(shasum -a 256 build/darwin-${arch}/*.app/Contents/Resources/lanflow-helper | cut -d' ' -f1)"
+            echo "darwin/${arch}: linked ${want}, bundled ${got}"
+            [ -n "$want" ] && [ "$want" = "$got" ]
+          done
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          cp build/darwin-arm64/*.dmg build/darwin-amd64/*.dmg dist/
+          find build -maxdepth 3 -name '*.tar.gz' -exec cp {} dist/ \; 2>/dev/null || true
+          ls -la dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-lanflow-macos
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  # 仓库有发布密钥（ANDROID_KEYSTORE_BASE64 等）时用它签名，这样开发包能盖掉
+  # 已安装的同签名版本；没有密钥时 build-android.sh 退回 runner 的调试密钥，照样出 APK。
+  build-android:
+    name: Build Android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Android SDK packages
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865" >/dev/null
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=${JAVA_HOME_17_X64}" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          MYGO_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          LANFLOW_ANDROID_KEY_ALIAS: ${{ vars.ANDROID_KEY_ALIAS || 'lanflow' }}
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
+            export LANFLOW_ANDROID_KEYSTORE="${RUNNER_TEMP}/release.jks"
+            base64 -d <<<"${ANDROID_KEYSTORE_BASE64}" > "${LANFLOW_ANDROID_KEYSTORE}"
+            trap 'rm -f "${LANFLOW_ANDROID_KEYSTORE}"' EXIT
+          else
+            echo "::notice title=Debug-signed APK::secret ANDROID_KEYSTORE_BASE64 is not set: this APK is signed with the runner's debug key"
+          fi
+          scripts/build-android.sh
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          cp build/android/lanflow-*-android-arm64.apk dist/
+          ls -la dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-lanflow-android
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

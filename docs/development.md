@@ -86,6 +86,23 @@ CI 使用的 staticcheck 与 govulncheck 版本固定在 `.github/workflows/ci.y
 - **Android build**（Linux）：装好 API 36、NDK 29、JDK 17 后运行 `scripts/build-android.sh`（从源码编译内核并打 arm64 APK，用 runner 的调试密钥签名），保证发布时安卓不会编不过。
 - **Test**（macOS、Windows、Linux）：先用 `fetch-core.sh` 下载内核和地理数据（有缓存；仓库变量 `CI_SKIP_CORE=1` 可跳过下载），再跑一遍 `go test`，都带 `-shuffle=on`，macOS 和 Linux 另带 `-race`。失败时完整的测试输出（含界面测试打印的页面元素位置）作为 `test-output-<系统>` 产物保留 14 天；输出里的 `-shuffle=<种子>` 可用来在本地复现同样的顺序。
 
+## 开发构建（Dev Build）
+
+`.github/workflows/dev-build.yml` 只支持手动触发：Actions 页选「Dev Build」→ Run workflow，分支填 `dev`（或任意分支）。它一次构建四个平台：
+
+| 作业 | 产物 |
+| --- | --- |
+| Build Linux | `lanflow_<版本>_<arch>.deb`、`lanflow-<版本>-1.<arch>.rpm`、`lanflow-<版本>-linux-<arch>.tar.gz`、`install.sh`（amd64 与 arm64 各一份） |
+| Build Windows | `lanflow-<版本>-windows-amd64-setup.exe` |
+| Build macOS | arm64 / amd64 的 `.dmg` |
+| Build Android | `lanflow-<版本>-android-arm64.apk` |
+
+产物只作为这次运行的 artifact 保留 14 天，在运行页底部下载，或 `gh run download <run-id> -n dev-lanflow-linux`。作业名分别带 `dev-lanflow-<平台>` 前缀，和发布流程的产物不会混。
+
+与发布流程的区别：不校验 tag 是否与 `mygo.json` 版本一致、不要求提交在 main 上、不等待 CI 通过；不提供 `MYGO_UPDATER_PRIVATE_KEY`，所以没有签名的更新包（`.delta`）和 `update-*.json` 清单，安装包本身照常产出；不创建 Release。地理数据库仍只由 `Fetch geodata` 下载一次共享给各作业，包内权限组件的 SHA-256 仍会核对。Android 有发布密钥（`ANDROID_KEYSTORE_BASE64`）时用发布密钥签名，没有则退回 runner 的调试密钥——调试密钥签的包盖不掉已安装的发布版。
+
+`macos-15` 的 arm64 runner 有时长时间抢不到（作业在“排队等 runner”这一步失败，本次 `v0.1.31` 的 CI 与发布就是因此失败），重跑该作业即可。
+
 ## 打包
 
 ```sh
