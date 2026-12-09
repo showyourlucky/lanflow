@@ -1,13 +1,13 @@
 {
   "name": "Lanflow",
   "identifier": "com.lanflow.app",
-  "version": "0.1.30",
+  "version": "0.1.31",
   "urlSchemes": ["lanflow", "clash"],
   "out": "build",
   "resourcesExclude": ["icon.png"],
   "updates": {
-    "publicKey": "UKej6Hn9Mhc/rYMULlUmhe1cfJH06cqewjsbRK0739Y=",
-    "github": "Owlbay/lanflow"
+    "publicKey": "dDg3c1SnRoxMkR2ME2UoIRVq/d5QnT/WjvBRroscVlA=",
+    "github": "showyourlucky/lanflow"
   },
   "ios": {
     "infoPlist": {
