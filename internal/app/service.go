@@ -667,6 +667,16 @@ func (s *Service) refreshHelper() bool {
 	ok := err == nil
 	slow := errors.Is(err, context.DeadlineExceeded) || isTimeout(err)
 	stale := errors.Is(err, helper.ErrVersionMismatch) || errors.Is(err, helper.ErrProtocolMismatch)
+	// 数据目录搬过家（Windows 便携副本把数据放在 <exe 目录>\data）后，已安装的
+	// 权限组件仍把内核的工作目录钉在安装时记录的旧目录里（helper.InstalledDataDir）：
+	// 它会把进程给出的工作目录判成「不在数据目录内」而拒绝启动，等同于不可用。
+	// 处理方式与版本不一致相同——提示重新安装组件（movedDataDir）。
+	movedFrom := ""
+	if ok {
+		if inst := movedDataDir(s.opt.MigratedFrom != "", helper.InstalledDataDir(), s.opt.DataDir); inst != "" {
+			ok, stale, movedFrom = false, true, inst
+		}
+	}
 	s.mu.Lock()
 	changed := s.state.helperOK != ok || s.state.helperStale != stale
 	becameStale := stale && !s.state.helperStale
@@ -677,7 +687,11 @@ func (s *Service) refreshHelper() bool {
 	s.state.st.HelperReinstall = stale
 	s.mu.Unlock()
 	if becameStale {
-		s.notify(Notice{Kind: "toast", Title: i18n.T("需要重新安装权限组件"), Detail: helperStaleText(err)})
+		detail := helperStaleText(err)
+		if movedFrom != "" {
+			detail = helperMovedText(movedFrom, s.opt.DataDir)
+		}
+		s.notify(Notice{Kind: "toast", Title: i18n.T("需要重新安装权限组件"), Detail: detail})
 	}
 	if changed {
 		s.em.emit(TopicStatus)
@@ -692,6 +706,36 @@ func helperStaleText(err error) string {
 		return i18n.Tf("已安装的权限组件（%s）与澜流自带的版本（%s）不一致，TUN 模式暂不可用。请在「设置 › 代理」中重新安装权限组件。", ve.Installed, ve.Bundled)
 	}
 	return i18n.T("已安装的权限组件与这个版本的澜流不兼容，TUN 模式暂不可用。请在「设置 › 代理」中重新安装权限组件。")
+}
+
+// helperMovedText 说明「已安装的权限组件绑定的数据目录与应用现在的不同」：
+// 便携副本把数据搬到了 exe 旁边，组件记的还是旧目录。
+func helperMovedText(installed, current string) string {
+	return i18n.Tf("已安装的权限组件绑定的数据目录是 %s，与当前的 %s 不同，TUN 模式暂不可用。请在「设置 › 代理」中重新安装权限组件。", installed, current)
+}
+
+// sameDataDir 判断 a 与 b 是不是磁盘上的同一个目录：大小写不同或经过符号
+// 链接的路径算同一个；已经不存在的目录（搬迁之后的旧数据目录）算不同的。
+func sameDataDir(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(ai, bi)
+}
+
+// movedDataDir 返回已安装权限组件绑定的、与应用现在不同的数据目录，两者一致
+// 或无法判定时返回 ""。portable 为 false（这次安装不用便携目录，数据目录不会
+// 变动）或 installed 为空（没装组件、配置读不到）时不比较，避免误报。
+func movedDataDir(portable bool, installed, current string) string {
+	if !portable || installed == "" || sameDataDir(installed, current) {
+		return ""
+	}
+	return installed
 }
 
 // learnBundledHelper tells the helper package which helper version this

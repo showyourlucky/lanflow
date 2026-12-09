@@ -42,6 +42,29 @@ SetCompressorDictSize 64
 !macroend
 
 !macro customUnInstall
+  ; The portable data directory is <exe dir>\data (internal/app), and the
+  ; uninstaller ends with RMDir /r "$INSTDIR": keep the user's settings,
+  ; subscriptions and credentials by moving that folder back to
+  ; %APPDATA%\Lanflow first, where a later install finds it again (MoveDataDir
+  ; moves it in). A folder of that name that is already there is left alone:
+  ; the data goes to Lanflow-uninstalled beside it instead of over it.
+  IfFileExists "$INSTDIR\data\*.*" 0 lanflow_data_kept
+    StrCpy $0 "$APPDATA\Lanflow"
+    IfFileExists "$APPDATA\Lanflow\*.*" 0 lanflow_data_move
+      StrCpy $0 "$APPDATA\Lanflow-uninstalled"
+    lanflow_data_move:
+      ; A rename is instant on one volume and onto a name that is free.
+      ClearErrors
+      Rename "$INSTDIR\data" "$0"
+      IfErrors 0 lanflow_data_kept
+      ; Across volumes, or onto a folder that is taken: copy the tree instead
+      ; (robocopy's exit codes 0-7 all mean success, so the code is only
+      ; popped and $0 is put back for the rest of the uninstaller).
+      Push $0
+      nsExec::Exec 'robocopy "$INSTDIR\data" "$0" /E /MOVE /NFL /NDL /NJH /NJS'
+      Pop $0
+      Pop $0
+    lanflow_data_kept:
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "lanflow.service"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Lanflow"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "lanflow.service"

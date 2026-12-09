@@ -277,6 +277,11 @@ func init() {
 			// internal/app/mirror.go
 			"镜像地址须是以 http:// 或 https:// 开头的完整地址": "The mirror must be a full URL starting with http:// or https://",
 
+			// internal/app/data_dir.go
+			"复制数据目录失败：%w":            "Failed to copy the data directory: %w",
+			"放置数据目录失败：%w":            "Failed to move the data directory into place: %w",
+			"删除旧数据目录 %s 失败（已切换到 %s）：%v": "Failed to remove the old data directory %s (switched to %s): %v",
+
 			// internal/app/network.go
 			"读取网络信息失败：%v":        "Failed to read network information: %v",
 			"请输入要查询的域名。":         "Enter a domain to look up.",
