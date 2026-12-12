@@ -803,10 +803,13 @@ func (f *Fake) SelectProxy(group, name string) error {
 	return f.do(func() error {
 		for i, g := range f.px.Groups {
 			if g.Name == group {
-				if g.Type != model.GroupSelect {
+				if g.Type != model.GroupSelect && !g.CanFix() {
 					return errors.New(i18n.T("该代理组不能手动选择"))
 				}
 				f.px.Groups[i].Now = name
+				if g.CanFix() {
+					f.px.Groups[i].Fixed = name
+				}
 				if f.set.DisconnectOnSwitch {
 					kept := f.conns[:0]
 					for _, c := range f.conns {
@@ -816,6 +819,22 @@ func (f *Fake) SelectProxy(group, name string) error {
 					}
 					f.conns = kept
 				}
+				return nil
+			}
+		}
+		return fmt.Errorf(i18n.T("找不到代理组「%s」"), group)
+	}, app.TopicProxies, app.TopicExits, app.TopicConns)
+}
+
+// UnfixProxy 取消非 selector 分组的固定节点，恢复自动选择。
+func (f *Fake) UnfixProxy(group string) error {
+	return f.do(func() error {
+		for i, g := range f.px.Groups {
+			if g.Name == group {
+				if !g.CanFix() {
+					return errors.New(i18n.T("该代理组不支持取消固定"))
+				}
+				f.px.Groups[i].Fixed = ""
 				return nil
 			}
 		}
@@ -1627,10 +1646,19 @@ func (f *Fake) ApplyDNS(d model.DNSSettings) error {
 func (f *Fake) ApplySniffer(s model.SnifferSettings) error {
 	return f.do(func() error { f.set.Sniffer = s; return nil }, app.TopicSettings)
 }
-func (f *Fake) SaveOverride(key, text string) error {
+func (f *Fake) SaveOverride(key, typ, text string) error {
 	return f.do(func() error {
-		if strings.Contains(text, "\t") {
+		// 脚本按 JavaScript 编译检查一次（空脚本本来就返回 nil，不必另判）。
+		if typ == model.OverrideJS {
+			if err := profile.CheckOverrideScript(text); err != nil {
+				return err
+			}
+		} else if strings.Contains(text, "\t") {
 			return errors.New(i18n.T("第 2 行：YAML 不允许使用 Tab 缩进。当前配置未改变"))
+		}
+		t := model.OverrideYAML
+		if typ == model.OverrideJS {
+			t = model.OverrideJS
 		}
 		i := f.findOverride(key)
 		if text == "" {
@@ -1640,10 +1668,10 @@ func (f *Fake) SaveOverride(key, text string) error {
 			return nil
 		}
 		if i >= 0 {
-			f.ovl[i].Text, f.ovl[i].UpdatedAt = text, time.Now()
+			f.ovl[i].Text, f.ovl[i].Type, f.ovl[i].UpdatedAt = text, t, time.Now()
 			return nil
 		}
-		o := model.Override{ID: key, Name: key, Enabled: true, Source: model.OverrideLocal, Text: text, UpdatedAt: time.Now()}
+		o := model.Override{ID: key, Name: key, Enabled: true, Source: model.OverrideLocal, Type: t, Text: text, UpdatedAt: time.Now()}
 		if key == "global" {
 			o.Name, o.Global = i18n.T("全局覆写"), true
 		} else if sub := f.sub(key); sub != nil {
@@ -1654,7 +1682,7 @@ func (f *Fake) SaveOverride(key, text string) error {
 		return nil
 	}, app.TopicSettings)
 }
-func (f *Fake) PreviewOverride(key, text string) ([]model.DiffLine, error) {
+func (f *Fake) PreviewOverride(key, typ, text string) ([]model.DiffLine, error) {
 	f.wait()
 	var out []model.DiffLine
 	for _, l := range strings.Split(text, "\n") {

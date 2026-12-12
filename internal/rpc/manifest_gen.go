@@ -48,6 +48,7 @@ var apiMethods = []Method{
 	{Name: "SetMode", Params: []Param{{Name: "m", Type: "model.Mode"}}, Error: true, Level: LevelWrite},
 	{Name: "ResolveRecovery", Params: []Param{{Name: "restore", Type: "bool"}}, Error: true, Level: LevelUI, Doc: "answer to a \"recovery\" notice: true = turn system proxy off"},
 	{Name: "SelectProxy", Params: []Param{{Name: "group", Type: "string"}, {Name: "name", Type: "string"}}, Error: true, Level: LevelWrite},
+	{Name: "UnfixProxy", Params: []Param{{Name: "group", Type: "string"}}, Error: true, Level: LevelWrite},
 	{Name: "TestGroupDelay", Params: []Param{{Name: "group", Type: "string"}}, Error: true, Level: LevelRead, Doc: "returns when done; Proxies() shows Testing meanwhile"},
 	{Name: "TestProxyDelay", Params: []Param{{Name: "name", Type: "string"}}, Error: true, Level: LevelRead},
 	{Name: "TestAllDelays", Error: true, Level: LevelRead},
@@ -116,10 +117,10 @@ var apiMethods = []Method{
 	{Name: "UpdateSettings", Params: []Param{{Name: "base", Type: "model.Settings"}, {Name: "next", Type: "model.Settings"}}, Error: true, Level: LevelWrite, Doc: "UpdateSettings saves the options that differ between base and next, base being the settings the caller read and next what it made of them, and applies them like SaveSettings. Every other option keeps the value stored now (model.MergeSettings), so two callers changing different options never undo each other."},
 	{Name: "ApplyDNS", Params: []Param{{Name: "d", Type: "model.DNSSettings"}}, Error: true, Level: LevelWrite},
 	{Name: "ApplySniffer", Params: []Param{{Name: "s", Type: "model.SnifferSettings"}}, Error: true, Level: LevelWrite},
-	{Name: "SaveOverride", Params: []Param{{Name: "key", Type: "string"}, {Name: "text", Type: "string"}}, Error: true, Level: LevelWrite, Doc: "SaveOverride sets the text of the override entry key (an override ID; \"global\" and a subscription's ID name the legacy entries, created on demand) after validating the composed config; \"\" removes it."},
-	{Name: "PreviewOverride", Params: []Param{{Name: "key", Type: "string"}, {Name: "text", Type: "string"}}, Results: []string{"[]model.DiffLine"}, Error: true, Level: LevelRead},
+	{Name: "SaveOverride", Params: []Param{{Name: "key", Type: "string"}, {Name: "typ", Type: "string"}, {Name: "text", Type: "string"}}, Error: true, Level: LevelWrite, Doc: "SaveOverride sets the type and text of the override entry key (an override ID; \"global\" and a subscription's ID name the legacy entries, created on demand) after validating the composed config; \"\" text removes it. typ is model.OverrideYAML (or \"\") or model.OverrideJS."},
+	{Name: "PreviewOverride", Params: []Param{{Name: "key", Type: "string"}, {Name: "typ", Type: "string"}, {Name: "text", Type: "string"}}, Results: []string{"[]model.DiffLine"}, Error: true, Level: LevelRead},
 	{Name: "OverrideList", Results: []string{"[]model.Override"}, Level: LevelRead, Doc: "OverrideList is the ordered list; cheap read (TopicSettings)."},
-	{Name: "SaveOverrideEntry", Params: []Param{{Name: "o", Type: "model.Override"}}, Results: []string{"model.Override"}, Error: true, Level: LevelWrite, Doc: "SaveOverrideEntry adds (empty ID) or updates an entry: name, enabled, global, source, URL and text. A URL entry without text is downloaded first. When the entry takes part in a subscription's config, that config is validated with the core before anything is stored, and the running core reloads when it is affected."},
+	{Name: "SaveOverrideEntry", Params: []Param{{Name: "o", Type: "model.Override"}}, Results: []string{"model.Override"}, Error: true, Level: LevelWrite, Doc: "SaveOverrideEntry adds (empty ID) or updates an entry: name, enabled, global, source, URL, type and text. Type is model.OverrideYAML (or \"\", its default) or model.OverrideJS, and a URL entry without text is downloaded first, the type following what the link serves. When the entry takes part in a subscription's config, that config is validated with the core before anything is stored, and the running core reloads when it is affected."},
 	{Name: "DeleteOverrideEntry", Params: []Param{{Name: "id", Type: "string"}}, Error: true, Level: LevelWrite},
 	{Name: "MoveOverrideEntry", Params: []Param{{Name: "id", Type: "string"}, {Name: "delta", Type: "int"}}, Error: true, Level: LevelWrite, Doc: "-1 = up"},
 	{Name: "UpdateOverrideEntry", Params: []Param{{Name: "id", Type: "string"}}, Error: true, Level: LevelWrite, Doc: "UpdateOverrideEntry re-downloads a URL entry, validates and applies it."},
@@ -340,6 +341,8 @@ func invokeAPI(api app.API, name string, args []reflect.Value) ([]any, error) {
 		return []any{}, api.ResolveRecovery(args[0].Interface().(bool))
 	case "SelectProxy":
 		return []any{}, api.SelectProxy(args[0].Interface().(string), args[1].Interface().(string))
+	case "UnfixProxy":
+		return []any{}, api.UnfixProxy(args[0].Interface().(string))
 	case "TestGroupDelay":
 		return []any{}, api.TestGroupDelay(args[0].Interface().(string))
 	case "TestProxyDelay":
@@ -504,9 +507,9 @@ func invokeAPI(api app.API, name string, args []reflect.Value) ([]any, error) {
 	case "ApplySniffer":
 		return []any{}, api.ApplySniffer(args[0].Interface().(model.SnifferSettings))
 	case "SaveOverride":
-		return []any{}, api.SaveOverride(args[0].Interface().(string), args[1].Interface().(string))
+		return []any{}, api.SaveOverride(args[0].Interface().(string), args[1].Interface().(string), args[2].Interface().(string))
 	case "PreviewOverride":
-		r0, err := api.PreviewOverride(args[0].Interface().(string), args[1].Interface().(string))
+		r0, err := api.PreviewOverride(args[0].Interface().(string), args[1].Interface().(string), args[2].Interface().(string))
 		return []any{r0}, err
 	case "OverrideList":
 		r0 := api.OverrideList()

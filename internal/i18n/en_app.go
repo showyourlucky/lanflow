@@ -286,6 +286,7 @@ func init() {
 
 			// internal/app/overrides.go
 			"覆写未保存，%v": "Override not saved: %v",
+			"覆写类型无效。":  "Invalid override type.",
 			"请填写覆写名称。": "Enter a name for the override.",
 			"覆写链接无效。请输入以 http:// 或 https:// 开头的完整链接。": "Invalid override link. Enter a full link starting with http:// or https://.",
 			"下载覆写失败：%v":          "Downloading the override failed: %v",
@@ -293,6 +294,8 @@ func init() {
 			"调整覆写顺序失败：%v":        "Reordering the override failed: %v",
 			"这条覆写不是从链接导入的，无法更新。": "This override was not imported from a link, so it cannot be updated.",
 			"覆写未更新：%v":           "Override not updated: %v",
+			"链接内容从 %s 变成了 %s，覆写未更新。确认要使用新内容的话，请删除这条覆写后重新导入。": "The link now serves %[2]s instead of %[1]s, so the override was not updated. To use the new content, delete this override and import it again.",
+			"JavaScript 脚本": "JavaScript script",
 
 			// internal/app/pac.go
 			"无法启动 PAC 服务：%v": "Cannot start the PAC server: %v",
@@ -315,6 +318,7 @@ func init() {
 			// internal/app/proxies.go
 			"内核未启动。请先启动内核。":     "The core is not running. Start it first.",
 			"切换「%s」到「%s」失败：%v":  "Failed to switch “%s” to “%s”: %v",
+			"取消「%s」固定节点失败：%v":   "Failed to unfix node in “%s”: %v",
 			"没有找到代理组「%s」":       "Proxy group “%s” not found",
 			"没有找到代理集合「%s」":      "Proxy provider “%s” not found",
 			"更新代理集合「%s」失败：%v":   "Failed to update proxy provider “%s”: %v",

@@ -37,6 +37,7 @@ type ctrlClient interface {
 	UpdateGeo(ctx context.Context) error
 	Proxies(ctx context.Context) (map[string]controller.Proxy, error)
 	SelectProxy(ctx context.Context, group, name string) error
+	UnfixProxy(ctx context.Context, group string) error
 	ProxyDelay(ctx context.Context, name, url string, timeout time.Duration) (int, error)
 	GroupDelay(ctx context.Context, group, url string, timeout time.Duration) (map[string]int, error)
 	Rules(ctx context.Context) ([]controller.Rule, error)
@@ -130,7 +131,7 @@ type profileStore interface {
 	Content(id string) ([]byte, error)
 	SetContent(id string, data []byte) error
 	Override(key string) string
-	SetOverride(key, text string) error
+	SetOverride(key, typ, text string) error
 	Overrides() []model.Override
 	GetOverride(id string) (model.Override, bool)
 	PutOverride(o model.Override) (model.Override, error)
