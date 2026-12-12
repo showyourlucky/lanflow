@@ -402,6 +402,16 @@ func (s *Service) isSelectGroup(group string) bool {
 // SelectProxy selects name in group (for selector groups) or fixes name in
 // url-test / fallback groups.
 func (s *Service) SelectProxy(group, name string) error {
+	s.autoSelectMu.Lock()
+	defer s.autoSelectMu.Unlock()
+	s.mu.Lock()
+	s.manualAutoLocked(group, name)
+	s.mu.Unlock()
+	return s.selectProxy(group, name)
+}
+
+// selectProxy 复用现有切换流程；调用方决定这是手动操作还是自动操作。
+func (s *Service) selectProxy(group, name string) error {
 	if !s.running() {
 		return errCoreNotRunning
 	}
@@ -426,6 +436,11 @@ func (s *Service) SelectProxy(group, name string) error {
 
 // UnfixProxy 取消非 selector 分组（如 url-test、fallback）的手动固定节点，恢复自动选择。
 func (s *Service) UnfixProxy(group string) error {
+	s.autoSelectMu.Lock()
+	defer s.autoSelectMu.Unlock()
+	s.mu.Lock()
+	s.manualAutoLocked(group, "")
+	s.mu.Unlock()
 	if !s.running() {
 		return errCoreNotRunning
 	}

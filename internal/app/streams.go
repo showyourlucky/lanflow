@@ -393,6 +393,7 @@ func (s *Service) runLogStream(ctx context.Context, level string) {
 // stopStreams cancels the streams and waits for them to return.
 func (s *Service) stopStreams() {
 	s.mu.Lock()
+	s.resetAutoLocked()
 	cancel := s.streamCancel
 	trafficCancel := s.trafficCancel
 	logCancel := s.logsCancel
@@ -522,6 +523,7 @@ func (s *Service) onLog(l controller.Log) {
 	e := model.LogEntry{Time: s.d.now(), Level: logLevel(l.Type), Payload: l.Payload}
 	s.mu.Lock()
 	s.state.logs.Push(e)
+	s.autoLogLocked(e.Level, e.Payload)
 	s.mu.Unlock()
 	s.emitUI(TopicLogs)
 }
@@ -532,6 +534,7 @@ func (s *Service) onConnections(c controller.Connections) {
 	hadConns := len(s.state.conns) > 0
 	active, closed := s.state.tracker.update(c, now)
 	s.setConnsLocked(active)
+	s.autoObserveLocked(now, active)
 	for i := len(closed) - 1; i >= 0; i-- { // closed is newest first
 		s.state.closed.Push(closed[i])
 	}

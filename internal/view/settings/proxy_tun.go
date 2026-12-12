@@ -66,6 +66,7 @@ func (p *Page) proxy(c *ui.Context, t *ui.Theme, s model.Settings, st model.Stat
 		} else {
 			p.wifiSection(c, t, s) // 按 Wi-Fi 切换订阅 (wifi.go)
 		}
+		p.autoSwitchSection(c, t, s)
 	})
 }
 

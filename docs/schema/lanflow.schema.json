@@ -804,6 +804,60 @@
             "null"
           ]
         },
+        "autoSwitch": {
+          "additionalProperties": false,
+          "properties": {
+            "confirmURL": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cooldownSeconds": {
+              "type": "integer"
+            },
+            "downloadCount": {
+              "type": "integer"
+            },
+            "downloadURL": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "failureCount": {
+              "type": "integer"
+            },
+            "groups": {
+              "items": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "lowSeconds": {
+              "type": "integer"
+            },
+            "lowSpeedKiB": {
+              "type": "integer"
+            },
+            "notify": {
+              "type": "boolean"
+            },
+            "slowCount": {
+              "type": "integer"
+            },
+            "slowDelayMs": {
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
         "autoSystemProxy": {
           "type": "boolean"
         },

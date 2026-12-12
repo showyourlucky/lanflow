@@ -243,6 +243,9 @@ func (s *Service) storeSettings(old, in model.Settings, running bool) error {
 	// view picked on another page since.
 	in.UI = s.state.settings.UI
 	s.state.settings = copySettings(in)
+	if !reflect.DeepEqual(old.AutoSwitch, in.AutoSwitch) || old.Mode != in.Mode || old.Language != in.Language {
+		s.resetAutoLocked()
+	}
 	i18n.SetLang(in.Language)
 	if !running {
 		s.state.st.Mode, s.state.st.MixedPort, s.state.st.AllowLAN = in.Mode, in.MixedPort, in.AllowLAN

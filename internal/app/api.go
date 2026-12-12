@@ -42,8 +42,13 @@ type Notice struct {
 	Subject string // e.g. subscription ID
 	// System asks the UI to also show the notice as a system notification,
 	// so it reaches the user while the window is hidden. Only for core
-	// crashes and failed subscription auto-updates (docs/design.md §9).
+	// crashes, failed subscription auto-updates and automatic node switching
+	// with 「切换后通知」 on (docs/design.md §9).
 	System bool
+	// NoToast keeps the notice out of the in-app toast list: for a background
+	// event the user did not just cause, where the system notification alone
+	// is the message (automatic node switching).
+	NoToast bool
 }
 
 // API is everything the UI may call.

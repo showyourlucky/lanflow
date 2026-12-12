@@ -9,6 +9,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"lanflow/internal/app"
 	"lanflow/internal/i18n"
 	"lanflow/internal/model"
 	"lanflow/internal/profile"
@@ -378,6 +379,9 @@ func (p *Page) group(c *ui.Context, g model.ProxyGroup, nodes []string, matched 
 				if g.CanFix() && fixed != "" && !inForce {
 					k.Tag(c, i18n.T("已固定"), "accent")
 				}
+				if slices.Contains(p.e.API.Settings().AutoSwitch.Groups, g.Name) {
+					k.Tag(c, i18n.T("自动切换"), "accent")
+				}
 				meta := groupTypeName(g.Type)
 				if now != "" && !inForce {
 					meta = i18n.Tf("%s · 当前 %s", meta, now)
@@ -448,6 +452,18 @@ func (p *Page) group(c *ui.Context, g model.ProxyGroup, nodes []string, matched 
 					if m.Item(i18n.T("复制组名")).Chosen() {
 						c.WriteClipboard(g.Name)
 						p.e.Toast(i18n.T("已复制"), false)
+					}
+					enabled := slices.Contains(p.e.API.Settings().AutoSwitch.Groups, g.Name)
+					if m.Item(i18n.T("自动切换")).Checked(enabled).Chosen() {
+						name := g.Name
+						p.e.Run(func() error {
+							return app.EditSettings(p.e.API, func(s *model.Settings) {
+								s.AutoSwitch.Groups = slices.DeleteFunc(slices.Clone(s.AutoSwitch.Groups), func(n string) bool { return n == name })
+								if !enabled {
+									s.AutoSwitch.Groups = append(s.AutoSwitch.Groups, name)
+								}
+							})
+						}, "")
 					}
 				})
 			})

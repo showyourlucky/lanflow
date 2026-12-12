@@ -7,6 +7,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/mobile"
 
+	"lanflow/internal/app"
 	"lanflow/internal/i18n"
 	"lanflow/internal/view/env"
 )
@@ -185,4 +186,20 @@ func TestPhoneToastSwipeAway(t *testing.T) {
 			t.Fatal("a short swipe should leave the toast")
 		}
 	})
+}
+
+// 守门：要求"仅系统通知"的服务消息不再重复弹应用内提示条。
+func TestToastsForSkipsSystemOnlyNotices(t *testing.T) {
+	ns := []app.Notice{
+		{Kind: "toast", Title: "aTrust 兼容模式已关闭"},
+		{Kind: "toast", Title: "分组「自动选择」已自动切换到 东京 03", NoToast: true},
+		{Kind: "core-crash", Title: "内核意外退出", System: true},
+	}
+	got := toastsFor(ns)
+	if len(got) != 2 || got[0].Title != "aTrust 兼容模式已关闭" || got[1].Title != "内核意外退出" {
+		t.Fatalf("NoToast 消息必须只走系统通知：%+v", got)
+	}
+	if len(toastsFor(nil)) != 0 {
+		t.Fatal("没有消息时不应产生提示条")
+	}
 }

@@ -123,6 +123,9 @@ type ProxyGroup struct {
 	// data: URL or inline SVG; "" when the group has none. API.IconData
 	// turns it into image bytes.
 	Icon string
+
+	// AutoSwitchStatus 是运行时说明，不写入核心配置。
+	AutoSwitchStatus string `json:",omitempty"`
 }
 
 // CanFix 返回该代理组是否支持手动固定节点（Mihomo 原生支持 url-test 与 fallback）。
@@ -606,6 +609,8 @@ type Settings struct {
 	// DisconnectOnSwitch closes the connections going through a group when
 	// its selection changes (API.SelectProxy); off by default.
 	DisconnectOnSwitch bool
+	// AutoSwitch 通过业务连接发现可疑节点，再主动确认并固定切换。
+	AutoSwitch AutoSwitchSettings
 
 	DNS     DNSSettings
 	Sniffer SnifferSettings

@@ -94,6 +94,9 @@ type Page struct {
 	// 延迟测试 (delay.go)
 	delayURL, delayMs       field
 	delayURLErr, delayMsErr string
+	// 自动切换表单按字段保存输入状态，错误不会覆盖已保存的规则。
+	autoFields map[string]*field
+	autoErrors map[string]string
 
 	// 内核更新与设置导出 (kernel.go)
 	export exportDialog

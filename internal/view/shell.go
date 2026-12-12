@@ -504,16 +504,17 @@ func (s *Shell) onChange(t app.Topic) {
 		s.sbCapDirty.Store(true)
 	case app.TopicNotice:
 		ns := s.api.TakeNotices()
-		if len(ns) > 0 {
+		if toasts := toastsFor(ns); len(toasts) > 0 {
 			s.mu.Lock()
-			s.notices = append(s.notices, ns...)
+			s.notices = append(s.notices, toasts...)
 			s.mu.Unlock()
 		}
 		for _, n := range ns {
 			if n.System && !s.opts.Remote { // the service process notifies itself
 				// Core crashes and failed auto-updates reach the user while
 				// the window is hidden (docs/design.md §9); the toast above
-				// still shows when the window is visible.
+				// still shows when the window is visible, unless the notice
+				// asked for the system notification only (Notice.NoToast).
 				s.systemNotice(n)
 			}
 		}
@@ -766,6 +767,21 @@ func systemNotify(title, body string, onClick func()) {
 			log.Printf("lanflow: notification %q: %v", title, err)
 		}
 	}()
+}
+
+// toastsFor picks the notices the window shows as toasts. A notice that asks
+// for the system notification only (Notice.NoToast, automatic node switching)
+// is left to systemNotice: it happened in the background, so a passing toast
+// would just repeat what the proxy page already shows.
+func toastsFor(ns []app.Notice) []app.Notice {
+	out := make([]app.Notice, 0, len(ns))
+	for _, n := range ns {
+		if n.NoToast {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 // systemNotice turns a service notice into a system notification.

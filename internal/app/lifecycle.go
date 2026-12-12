@@ -258,6 +258,7 @@ func (s *Service) commit(p prepared) error {
 	sum := sha256.Sum256(p.out.YAML)
 	s.mu.Lock()
 	s.state.runtimeHash = sum
+	s.resetAutoLocked()
 	s.state.hasRuntime = true
 	s.state.runtimeDNS = rd
 	s.state.runtimeLines = nil // annotated on demand (RuntimeConfig): one entry per line adds up

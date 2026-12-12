@@ -19,6 +19,8 @@ var plainSettings = strings.Fields(`
 	TailscaleCompat Tailscale.Domains Tailscale.Routes Tailscale.DNS
 	ProbeExits Mode HideTraySpeed TraySpeed TrayGraph TrayNode TrayMode GlobalShortcut DisableUpdateCheck
 	LogLevel CoreAutoCheck MainGroup DelayURL DelayTimeoutMs DisconnectOnSwitch
+ AutoSwitch.Groups AutoSwitch.LowSpeedKiB AutoSwitch.LowSeconds AutoSwitch.SlowDelayMs AutoSwitch.SlowCount
+ AutoSwitch.FailureCount AutoSwitch.DownloadCount AutoSwitch.CooldownSeconds AutoSwitch.DownloadURL AutoSwitch.ConfirmURL AutoSwitch.Notify
 	Sniffer.Enable Sniffer.TakeOver Sniffer.HTTP Sniffer.TLS Sniffer.QUIC Sniffer.HTTPPorts Sniffer.TLSPorts Sniffer.QUICPorts
 	Sniffer.OverrideDestination Sniffer.ParsePureIP Sniffer.ForceDomain Sniffer.SkipDomain Sniffer.SkipDstAddress
 	Geo.Mode Geo.AutoUpdate Geo.IntervalHours Geo.UpdatedAt Sites Shortcuts

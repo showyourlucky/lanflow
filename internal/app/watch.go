@@ -559,6 +559,11 @@ func (s *Service) recheck() {
 // the main exit are looked up again; the core is restarted only when it
 // has exited or does not answer.
 func (s *Service) recheckWith(info model.NetInfo, infoErr error, netChanged, wake bool, changes []netChange) recheckResult {
+	if netChanged || wake {
+		s.mu.Lock()
+		s.resetAutoLocked()
+		s.mu.Unlock()
+	}
 	var res recheckResult
 	s.mu.Lock()
 	running := s.state.st.Core == model.CoreRunning

@@ -116,6 +116,12 @@ var searchSections = []searchSection{
 	{tabProxy, "按 Wi-Fi 切换订阅", []searchRow{
 		{label: "其他网络", keywords: "wifi ssid subscription"},
 	}},
+	{tabProxy, "自动切换", []searchRow{
+		{label: "低速阈值（KiB/s）", keywords: "auto switch fallback"},
+		{label: "持续低速（秒）", keywords: "auto switch duration"},
+		{label: "下载测试地址", keywords: "auto switch download url"},
+		{label: "切换后通知", keywords: "auto switch notify"},
+	}},
 	// TUN
 	{tabTUN, "TUN 模式", []searchRow{
 		{label: "TUN 模式（增强模式）", keywords: "tun enhanced"},

@@ -122,6 +122,7 @@ var privateKeys = map[string]bool{
 // ("parent.key", normalised like privateKeys): their own names are too
 // plain to drop everywhere.
 var privatePairs = map[string]bool{
+	"autoswitch.groups":     true,                                // 自动切换分组名属于用户配置，不写入反馈报告。
 	"fallbackfilter.domain": true, "fallbackfilter.ipcidr": true, // dns.fallback-filter
 	"dnsfallbackfilter.domain": true, "dnsfallbackfilter.ipcidr": true, // Advanced.DNSFallbackFilter
 	"sync.dir": true, // the sync folder: a path of this machine

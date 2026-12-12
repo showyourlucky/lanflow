@@ -54,6 +54,11 @@ type Service struct {
 	shutdown   sync.Once
 
 	opMu sync.Mutex
+	// autoSelectMu 串行提交手动与自动选择；运行记录由 mu 保护。
+	autoSelectMu  sync.Mutex
+	autoRuns      map[string]*autoSwitchRun
+	autoDownloads map[string]autoDownloadResult
+	autoEpoch     uint64 // 重置后旧下载结果不得写回新一轮缓存。
 
 	// settingsMu serializes settings.json writes with the snapshot they
 	// write (persistSettings); taken before mu, never while mu is held.
@@ -975,6 +980,15 @@ func (s *Service) Proxies() model.ProxySnapshot {
 	defer s.mu.RUnlock()
 	out := copySnapshot(s.state.proxies)
 	for i := range out.Groups {
+		if slices.Contains(s.state.settings.AutoSwitch.Groups, out.Groups[i].Name) {
+			out.Groups[i].AutoSwitchStatus = i18n.T("监测中")
+			if r := s.autoRuns[out.Groups[i].Name]; r != nil && r.status != "" {
+				out.Groups[i].AutoSwitchStatus = r.status
+				if r.status == i18n.T("手动操作后冷却中") && !s.d.now().Before(r.cooldown) {
+					out.Groups[i].AutoSwitchStatus = i18n.T("监测中")
+				}
+			}
+		}
 		out.Groups[i].Icon = s.state.groupIcons[out.Groups[i].Name] // icons.go
 	}
 	hideCaptureProxies(&out) // capture.go
@@ -1131,6 +1145,7 @@ func (s *Service) Settings() model.Settings {
 
 func copySettings(in model.Settings) model.Settings {
 	out := in
+	out.AutoSwitch.Groups = append([]string(nil), in.AutoSwitch.Groups...)
 	out.Bypass = append([]string(nil), in.Bypass...)
 	out.Sites = append([]model.Site(nil), in.Sites...)
 	out.DNS.Nameserver = append([]string(nil), in.DNS.Nameserver...)

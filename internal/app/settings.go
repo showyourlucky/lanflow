@@ -50,6 +50,7 @@ func defaultSettings() model.Settings {
 
 		DelayURL:       defaultDelayURL,
 		DelayTimeoutMs: int(defaultDelayTimeout / time.Millisecond),
+		AutoSwitch:     defaultAutoSwitch(),
 		// unified-delay on: without it Mihomo's delay counts the TCP, proxy
 		// and TLS handshakes too, about twice what other Clash clients show.
 		Advanced: model.AdvancedSettings{UnifiedDelay: true},
@@ -247,6 +248,7 @@ func normalizeSettings(s model.Settings) model.Settings {
 		s.Language = d.Language
 	}
 	s.Advanced = normalizeAdvanced(s.Advanced, s.MixedPort)
+	s.AutoSwitch = normalizeAutoSwitch(s.AutoSwitch)
 	s.Tailscale = cleanTailscaleConfig(s.Tailscale)
 	s.TailscaleBuiltin, _ = CheckTailscaleBuiltin(s.TailscaleBuiltin)
 	s.Android = normalizeAndroidSettings(s.Android)
