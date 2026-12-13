@@ -74,7 +74,18 @@ type autoSwitchRun struct {
 	status                                       string
 	retryReason                                  string
 	retryProbeNode                               string // 与 retryReason 绑定的确认时实际探测节点，防止子组换点后沿用旧故障
+	lastDownloadProbeNode                        string // 与 lastDownload 绑定的实际探测节点，子组换点后清空旧节点组内配额
 	cancel                                       context.CancelFunc
+}
+
+// autoCheckDispatch 保存调度锁内捕获的触发来源，防止派发到取锁间隙丢失触发源或吞掉同帧真实日志。
+type autoCheckDispatch struct {
+	low            bool   // 本轮是否由持续低速窗口触发
+	fromLog        bool   // 本轮是否消费了独立到达的拨号失败日志
+	retryReason    string // 派发时已有的重试原因
+	retryProbeNode string // 与 retryReason 绑定的确认时实际节点
+	lowGen         uint64 // 派发时的低速窗口代次
+	logSeq         uint64 // 派发时的拨号失败日志序号
 }
 
 type autoDownloadResult struct {
@@ -210,9 +221,19 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 		if r != nil && r.commitTarget != "" && (g.Now == r.node || g.Now == r.commitTarget) {
 			continue
 		}
-		// 取消固定后尚未收到有效代理刷新前，普通连接帧跳过该记录，避免旧代理快照提前消耗标记。
+		// 取消固定后尚未收到有效代理刷新前：未到冷却期继续跳过普通连接帧回填；
+		// 冷却到期时结束待回填并清理冷却状态发一次 TopicProxies，避免刷新持续失败导致观察永久停摆。
 		if r != nil && r.unfixPending {
-			continue
+			if now.Before(r.cooldown) {
+				continue
+			}
+			r.unfixPending = false
+			r.unfixAfterSeq = 0
+			r.unfixOrig = ""
+			if r.status == i18n.T("手动操作后冷却中") {
+				r.status = i18n.T("监测中")
+				emitProxies = true
+			}
 		}
 		// 取消固定后若首次刷新仍返回旧成员，原冷却到期后结束修正期并恢复正常观察。
 		if r != nil && r.unfixAfterSeq > 0 && !now.Before(r.cooldown) {
@@ -234,18 +255,24 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 			}
 			s.autoRuns[g.Name] = r
 		}
-		low := r.observe(now, g, conns, cfg)
-		// 嵌套子组实际节点变化后丢弃旧重试原因与旧节点配额；若无独立新日志事件则不再触发旧重试。
-		if r.retryReason != "" && r.retryProbeNode != "" {
-			if curProbe, ok := resolveAutoProbeNodeLocked(s.state.proxies, g.Now); !ok || curProbe != r.retryProbeNode {
+		// 嵌套子组实际节点变化时统一清空旧节点下载配额与旧故障重试原因（保留旧节点的共享下载缓存）。
+		if r.lastDownloadProbeNode != "" || (r.retryReason != "" && r.retryProbeNode != "") {
+			curProbe, ok := resolveAutoProbeNodeLocked(s.state.proxies, g.Now)
+			if r.lastDownloadProbeNode != "" && (!ok || curProbe != r.lastDownloadProbeNode) {
+				r.lastDownload = time.Time{}
+				r.lastDownloadProbeNode = ""
+			}
+			if r.retryReason != "" && r.retryProbeNode != "" && (!ok || curProbe != r.retryProbeNode) {
 				r.retryReason = ""
 				r.retryProbeNode = ""
 				r.lastDownload = time.Time{}
+				r.lastDownloadProbeNode = ""
 				if !r.logPending {
 					r.errorPending = false
 				}
 			}
 		}
+		low := r.observe(now, g, conns, cfg)
 		fromError := r.errorPending && !r.busy && !now.Before(r.cooldown)
 		// 带宽备用重试沿用业务连接门槛；空闲时保留待重试状态但不发送下载请求（新拨号日志不受此限）。
 		if r.retryReason == i18n.T("下载速度持续低于阈值") && r.lowSince.IsZero() && !r.logPending {
@@ -254,15 +281,21 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 		if !low && !fromError {
 			continue
 		}
-		// 在调度锁内捕获低速代次与日志序号随任务传递，避免派发到任务取锁间隙的恢复或新日志被漏检。
-		startLowGen := r.lowGen
-		startLogSeq := r.logSeq
+		// 在调度锁内完整捕获触发来源随任务传递，避免派发到任务取锁间隙丢失来源或吞掉同帧真实日志。
+		dispatch := autoCheckDispatch{
+			low:            low,
+			fromLog:        r.logPending && fromError,
+			retryReason:    r.retryReason,
+			retryProbeNode: r.retryProbeNode,
+			lowGen:         r.lowGen,
+			logSeq:         r.logSeq,
+		}
 		r.busy = true
 		r.errorPending = false
 		r.logPending = false
 		r.status = i18n.T("正在确认节点状态")
 		name := g.Name
-		s.goBackground(func() { s.autoCheckWith(name, r, cfg, low, startLowGen, startLogSeq) })
+		s.goBackground(func() { s.autoCheckWith(name, r, cfg, dispatch) })
 	}
 	return emitProxies
 }

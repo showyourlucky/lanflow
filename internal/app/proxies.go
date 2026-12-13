@@ -280,6 +280,12 @@ func (s *Service) refreshProxiesCtx(parent context.Context) bool {
 		return false
 	}
 	s.mu.Lock()
+	// 拒绝早于已落地序号的乱序旧响应回退代理快照，避免已回填的新成员被覆盖回旧成员。
+	if reqSeq < s.proxyAppliedSeq {
+		s.mu.Unlock()
+		return true
+	}
+	s.proxyAppliedSeq = reqSeq
 	s.state.rawProxy = raw
 	snap := buildSnapshot(raw, s.state.testing, s.state.settings.MainGroup)
 	changed := !proxySnapshotEqual(snap, s.state.proxies)

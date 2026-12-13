@@ -62,6 +62,7 @@ type Service struct {
 	autoHistorySince time.Time            // 网络或配置变化后，不再采用核心保留的旧延迟。
 	autoEpoch        uint64               // 重置后旧下载结果不得写回新一轮缓存。
 	proxyRefreshSeq  uint64               // 代理快照刷新发起序号，供取消固定回填区分先后（由 mu 保护）。
+	proxyAppliedSeq  uint64               // 已成功落地到 state.proxies 的最大刷新序号，拒绝乱序旧响应回退快照（由 mu 保护）。
 
 	// settingsMu serializes settings.json writes with the snapshot they
 	// write (persistSettings); taken before mu, never while mu is held.
