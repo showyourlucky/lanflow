@@ -2214,3 +2214,200 @@ func TestAutoSwitchUnfixPendingExpiresAndResumesObservation(t *testing.T) {
 		t.Fatalf("冷却到期后的后续帧不应重复发 TopicProxies，实际 %d 次", emits.Load())
 	}
 }
+
+// 守门（第 4 轮 AS-010）：高速帧清理旧非带宽重试原因时，必须保留独立到达的拨号失败日志待办。
+func TestAutoSwitchHighSpeedPreservesLogPending(t *testing.T) {
+	h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, _ *http.Request) {
+		h.ctrl.mu.Lock()
+		node := h.ctrl.proxies[probeGroup].Now
+		h.ctrl.mu.Unlock()
+		if node == "香港 01" {
+			autoFailConnection(w)
+			return
+		}
+		w.WriteHeader(204)
+	})
+	now := time.Now()
+	h.s.mu.Lock()
+	r.busy = false
+	r.retryReason = "响应延迟持续超过阈值"
+	r.retryProbeNode = "香港 01"
+	r.errorPending = true
+	r.logPending = true
+	r.cooldown = now.Add(30 * time.Second)
+	fast := []model.Connection{{Download: 4096, DownSpeed: int64(cfg.LowSpeedKiB)*1024 + 1024, Chains: []string{"自动选择", "香港 01"}}}
+	h.s.autoObserveLocked(now, fast)
+	reasonAfter := r.retryReason
+	errPendingAfter := r.errorPending
+	logPendingAfter := r.logPending
+	h.s.mu.Unlock()
+
+	if reasonAfter != "" || !errPendingAfter || !logPendingAfter {
+		t.Fatalf("高速帧应清旧重试原因但保留独立日志待办：reason=%q errorPending=%v logPending=%v", reasonAfter, errPendingAfter, logPendingAfter)
+	}
+
+	// 冷却结束后即便业务空闲，保留的日志待办仍必须触发连接确认并切走故障节点。
+	h.s.mu.Lock()
+	h.s.autoObserveLocked(now.Add(35*time.Second), nil)
+	h.s.mu.Unlock()
+	h.s.wg.Wait()
+
+	h.ctrl.mu.Lock()
+	got := h.ctrl.proxies["自动选择"].Now
+	h.ctrl.mu.Unlock()
+	if got != "东京 03" {
+		t.Fatalf("保留的日志待办在冷却后应触发切换：当前=%q", got)
+	}
+}
+
+// 守门（第 4 轮 AS-012）：低速窗口在下载途中已失效后即使测试源返回 503，也应按撤销收尾，不写 Warning、不清除新窗口、不追加冷却。
+func TestAutoSwitchStaleDownloadErrorDoesNotResetNewWindow(t *testing.T) {
+	var injected atomic.Bool
+	var newWindowStart time.Time
+	var h *harness
+	var cfg model.AutoSwitchSettings
+	var r *autoSwitchRun
+	h, cfg, r = autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/file" && injected.CompareAndSwap(false, true) {
+			now := time.Now()
+			newWindowStart = now.Add(2 * time.Second)
+			fast := []model.Connection{{Download: 4096, DownSpeed: int64(cfg.LowSpeedKiB)*1024 + 1024, Chains: []string{"自动选择", "香港 01"}}}
+			slow := []model.Connection{{Download: 4096, DownSpeed: 100, Chains: []string{"自动选择", "香港 01"}}}
+			h.s.mu.Lock()
+			h.s.autoObserveLocked(now, fast)
+			h.s.autoObserveLocked(newWindowStart, slow)
+			h.s.mu.Unlock()
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(204)
+	})
+	now := time.Now()
+	h.s.mu.Lock()
+	r.lowSince = now.Add(-30 * time.Second)
+	r.cooldown = now.Add(-time.Second)
+	origCD := r.cooldown
+	h.s.mu.Unlock()
+
+	beforeLogs := len(h.s.AppLogs())
+	h.s.autoCheck("自动选择", r, cfg, true)
+
+	for _, entry := range h.s.AppLogs()[beforeLogs:] {
+		if entry.Level == "warning" && strings.Contains(entry.Payload, "自动切换检测未完成") {
+			t.Fatalf("失效窗口的下载错误不应写 Warning 日志：%s", entry.Payload)
+		}
+	}
+	h.s.mu.RLock()
+	_, cached := h.s.autoDownloads["香港 01"]
+	lowSince := r.lowSince
+	cd := r.cooldown
+	status := r.status
+	h.s.mu.RUnlock()
+	if cached {
+		t.Fatal("失效窗口的下载错误不应写入共享缓存")
+	}
+	if !lowSince.Equal(newWindowStart) {
+		t.Fatalf("失效窗口的下载错误不应清除新建低速窗口：got=%v want=%v", lowSince, newWindowStart)
+	}
+	if !cd.Equal(origCD) || status != "监测中" {
+		t.Fatalf("失效窗口的下载错误不应追加完整冷却或报错状态：cdChanged=%v status=%q", !cd.Equal(origCD), status)
+	}
+}
+
+// 守门（第 4 轮 AS-014）：多个分组针对同一实际节点并发进入下载轮次时，后者按忙退让不重复耗流，结束后直接复用缓存。
+func TestAutoSwitchConcurrentSameNodeDownloadSerialized(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var fileHits atomic.Int32
+	h, cfg, _ := autoHarness(t, func(_ *harness, w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/file" {
+			fileHits.Add(1)
+			close(entered)
+			<-release
+			_, _ = w.Write(make([]byte, autoDownloadBytes))
+			return
+		}
+		w.WriteHeader(204)
+	})
+	cfg.DownloadCount = 1
+
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := h.s.autoDownload(h.s.rootCtx, "香港 01", cfg)
+		done1 <- err
+	}()
+	<-entered
+
+	// 第二组在第一组下载在飞期间尝试对同一节点下载：必须立即返回 errAutoProbeBusy。
+	if _, err := h.s.autoDownload(h.s.rootCtx, "香港 01", cfg); !errors.Is(err, errAutoProbeBusy) {
+		t.Fatalf("同节点已有在飞下载时应返回 errAutoProbeBusy，实际：%v", err)
+	}
+	close(release)
+	if err := <-done1; err != nil {
+		t.Fatalf("首轮下载失败：%v", err)
+	}
+	if fileHits.Load() != 1 {
+		t.Fatalf("同节点并发下载只应发起 1 次真实下载，实际 %d 次", fileHits.Load())
+	}
+
+	// 首轮完成后，第二组在 30 秒内再次调用直接复用缓存，不新增下载。
+	if _, err := h.s.autoDownload(h.s.rootCtx, "香港 01", cfg); err != nil {
+		t.Fatalf("复用缓存失败：%v", err)
+	}
+	if fileHits.Load() != 1 {
+		t.Fatalf("缓存复用期间不应新增下载，实际 %d 次", fileHits.Load())
+	}
+}
+
+// 守门（第 4 轮 AS-015）：主测速地址与备用确认地址相同时，主请求失败不得计为双独立来源节点故障。
+func TestAutoSwitchSamePrimaryAndConfirmURLNotNodeFault(t *testing.T) {
+	h, cfg, r := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) {
+		autoFailConnection(w)
+	})
+	h.s.mu.Lock()
+	cfg.ConfirmURL = h.s.state.settings.DelayURL
+	h.s.state.settings.AutoSwitch = cfg
+	h.s.mu.Unlock()
+
+	if _, err := h.s.autoResponse(h.s.rootCtx, "香港 01", cfg); err == nil || !strings.Contains(err.Error(), "相同") {
+		t.Fatalf("主备地址相同时应返回明确的非节点故障错误，实际：%v", err)
+	}
+	h.s.autoCheck("自动选择", r, cfg, false)
+	h.ctrl.mu.Lock()
+	got := h.ctrl.proxies["自动选择"].Now
+	h.ctrl.mu.Unlock()
+	if got != "香港 01" {
+		t.Fatalf("主备地址相同时不应触发节点切换：当前=%q", got)
+	}
+}
+
+// 守门（第 4 轮 AS-017）：网络变化或唤醒重置自动切换运行记录时，仅在原有记录存在时发一次 TopicProxies 刷新远端缓存。
+func TestAutoSwitchRecheckResetEmitsProxiesOnce(t *testing.T) {
+	h, _, _ := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	var emits atomic.Int32
+	unsub := h.s.OnChange(func(tp Topic) {
+		if tp == TopicProxies {
+			emits.Add(1)
+		}
+	})
+	defer unsub()
+
+	// 设为非运行态以避免 recheckWith 触发核心重启干扰，聚焦验证 resetAutoLocked 的事件发出。
+	h.s.mu.Lock()
+	h.s.state.st.Core = model.CoreStopped
+	h.s.autoRuns = map[string]*autoSwitchRun{"自动选择": {node: "香港 01", status: "手动操作后冷却中"}}
+	h.s.mu.Unlock()
+
+	h.s.recheckWith(model.NetInfo{}, nil, true, false, nil)
+	time.Sleep(80 * time.Millisecond)
+	if emits.Load() != 1 {
+		t.Fatalf("网络变化清空运行记录后应发一次 TopicProxies，实际 %d 次", emits.Load())
+	}
+
+	// 再次网络变化时已无运行记录，不应重复发 TopicProxies。
+	h.s.recheckWith(model.NetInfo{}, nil, true, false, nil)
+	time.Sleep(80 * time.Millisecond)
+	if emits.Load() != 1 {
+		t.Fatalf("无运行记录时重置不应重复发 TopicProxies，实际 %d 次", emits.Load())
+	}
+}

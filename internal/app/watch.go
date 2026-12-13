@@ -561,8 +561,11 @@ func (s *Service) recheck() {
 func (s *Service) recheckWith(info model.NetInfo, infoErr error, netChanged, wake bool, changes []netChange) recheckResult {
 	if netChanged || wake {
 		s.mu.Lock()
-		s.resetAutoLocked()
+		cleared := s.resetAutoLocked()
 		s.mu.Unlock()
+		if cleared {
+			s.em.emit(TopicProxies)
+		}
 	}
 	var res recheckResult
 	s.mu.Lock()

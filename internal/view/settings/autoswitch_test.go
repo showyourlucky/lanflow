@@ -241,3 +241,54 @@ func TestAutoSwitchSlowDelayThresholdBounds(t *testing.T) {
 		t.Fatal("合法值保存后应显示常规范围与超时说明")
 	}
 }
+
+// 守门（第 4 轮 AS-015 + AS-016）：前后端 URL 校验统一拒绝无主机地址，且设置页拒绝将备用确认地址设为主测速地址。
+func TestAutoSwitchURLValidationMatchesService(t *testing.T) {
+	for _, bad := range []string{"https://?x=1", "https://#x", "http://", "ftp://example.com/a"} {
+		if validDelayURL(bad) {
+			t.Fatalf("无主机或非法协议 URL 应被拒绝：%q", bad)
+		}
+	}
+	if !validDelayURL("https://example.com/test") {
+		t.Fatal("合法 https URL 应通过校验")
+	}
+
+	f := fake.NewInstant()
+	base := f.Settings()
+	s := model.CloneSettings(base)
+	s.DelayURL = "https://primary.example/204"
+	s.AutoSwitch.DownloadURL = "https://custom.example/file"
+	s.AutoSwitch.ConfirmURL = "https://confirm.example/204"
+	if err := f.UpdateSettings(base, s); err != nil {
+		t.Fatalf("预置自定义 URL 失败：%v", err)
+	}
+	e, _ := testEnv(f)
+	p := New(e)
+	tt := ui.NewTester(func(c *ui.Context) { p.autoSwitchSection(c, c.Theme(), p.current()) }, 1000, 2000)
+
+	// 提交无主机 DownloadURL 必须被拦截，不得静默回退默认值。
+	clickRole(t, tt, ui.RoleTextField, "下载测试地址")
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("https://?x=1")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if p.autoErrors[autoKeyDownloadURL] != autoErrInvalid {
+		t.Fatal("无主机下载测试地址应被前端标记为无效")
+	}
+	if f.Settings().AutoSwitch.DownloadURL != "https://custom.example/file" {
+		t.Fatalf("无效下载测试地址不应改写或重置原配置：%q", f.Settings().AutoSwitch.DownloadURL)
+	}
+
+	// 提交与主测速地址相同的 ConfirmURL 必须被拦截。
+	clickRole(t, tt, ui.RoleTextField, "备用确认地址")
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("https://primary.example/204")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if p.autoErrors[autoKeyConfirmURL] != autoErrInvalid {
+		t.Fatal("与主测速地址相同的备用确认地址应被拒绝")
+	}
+	if f.Settings().AutoSwitch.ConfirmURL != "https://confirm.example/204" {
+		t.Fatalf("与主测速地址相同的输入不应改写原备用地址：%q", f.Settings().AutoSwitch.ConfirmURL)
+	}
+}

@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -19,14 +20,10 @@ const (
 	maxDelayMs = 20000
 )
 
-// validDelayURL mirrors the service's check: an http(s) URL with a host.
+// validDelayURL mirrors the service's check: an http(s) URL with a non-empty host.
 func validDelayURL(u string) bool {
-	u = strings.TrimSpace(u)
-	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-		return false
-	}
-	rest := u[strings.Index(u, "://")+3:]
-	return rest != "" && !strings.HasPrefix(rest, "/")
+	p, err := url.Parse(strings.TrimSpace(u))
+	return err == nil && (p.Scheme == "http" || p.Scheme == "https") && p.Host != ""
 }
 
 func (p *Page) delaySection(c *ui.Context, t *ui.Theme, s model.Settings) {

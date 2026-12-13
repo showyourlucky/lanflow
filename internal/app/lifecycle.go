@@ -258,13 +258,16 @@ func (s *Service) commit(p prepared) error {
 	sum := sha256.Sum256(p.out.YAML)
 	s.mu.Lock()
 	s.state.runtimeHash = sum
-	s.resetAutoLocked()
+	clearedAuto := s.resetAutoLocked()
 	s.state.hasRuntime = true
 	s.state.runtimeDNS = rd
 	s.state.runtimeLines = nil // annotated on demand (RuntimeConfig): one entry per line adds up
 	s.state.groupIcons = icons
 	s.state.dialers = dialers
 	s.mu.Unlock()
+	if clearedAuto {
+		s.em.emit(TopicProxies)
+	}
 	s.noteChainWarnings(p.out.ChainNotes)
 	return nil
 }

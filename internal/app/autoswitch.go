@@ -127,8 +127,9 @@ func (r *autoSwitchRun) observe(now time.Time, g model.ProxyGroup, conns []model
 		r.lowSince = time.Time{}
 		r.lowGen++
 		if active {
+			// 高速帧仅清除旧重试原因及其待重试标记；若存在独立到达的拨号失败日志，须保留 errorPending。
 			if r.retryReason != "" {
-				r.errorPending = false
+				r.errorPending = r.logPending
 			}
 			r.retryReason = ""
 			r.retryProbeNode = ""
@@ -383,15 +384,17 @@ func (s *Service) backfillUnfixAutoRunsLocked(reqSeq uint64) {
 	}
 }
 
-// resetAutoLocked 通过替换运行记录撤销旧结果，不改变用户保存的启用列表。
-func (s *Service) resetAutoLocked() {
-	s.resetAutoRunsLocked()
+// resetAutoLocked 通过替换运行记录撤销旧结果，不改变用户保存的启用列表；返回清理前是否存在运行记录。
+func (s *Service) resetAutoLocked() bool {
+	hadRuns := s.resetAutoRunsLocked()
 	s.autoFaults = nil
 	s.autoHistorySince = s.d.now()
+	return hadRuns
 }
 
-// 设置变化时只撤销旧任务和下载缓存，保留同一网络与核心下仍有效的选点依据。
-func (s *Service) resetAutoRunsLocked() {
+// 设置变化时只撤销旧任务和下载缓存，保留同一网络与核心下仍有效的选点依据；返回清理前是否存在运行记录。
+func (s *Service) resetAutoRunsLocked() bool {
+	hadRuns := len(s.autoRuns) > 0
 	for _, r := range s.autoRuns {
 		if r.cancel != nil {
 			r.cancel()
@@ -399,7 +402,9 @@ func (s *Service) resetAutoRunsLocked() {
 	}
 	s.autoRuns = nil
 	s.autoDownloads = nil
+	s.autoDownloading = nil
 	s.autoEpoch++
+	return hadRuns
 }
 
 // manualAutoLocked 手动操作后继续开启，只重置计数并给予用户选择冷却期。

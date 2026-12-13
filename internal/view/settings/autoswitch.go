@@ -71,7 +71,18 @@ func (p *Page) autoSwitchSection(c *ui.Context, t *ui.Theme, s model.Settings) {
 		p.autoNumber(c, t, s, autoKeyDownloadCount, i18n.T("下载慢确认次数"), "", cfg.DownloadCount, 1, 10, func(v int, a *model.AutoSwitchSettings) { a.DownloadCount = v })
 		p.autoNumber(c, t, s, autoKeyCooldownSeconds, i18n.T("切换冷却（秒）"), "", cfg.CooldownSeconds, 1, 3600, func(v int, a *model.AutoSwitchSettings) { a.CooldownSeconds = v })
 		p.autoText(c, t, s, autoKeyDownloadURL, i18n.T("下载测试地址"), cfg.DownloadURL, func(v string, a *model.AutoSwitchSettings) { a.DownloadURL = v })
-		p.autoText(c, t, s, autoKeyConfirmURL, i18n.T("备用确认地址"), cfg.ConfirmURL, func(v string, a *model.AutoSwitchSettings) { a.ConfirmURL = v })
+		p.autoInput(c, t, autoKeyConfirmURL, i18n.T("备用确认地址"), "", cfg.ConfirmURL, func(text string) bool {
+			text = strings.TrimSpace(text)
+			// 备用确认地址须合法且与主测速地址不同，确保双源独立确认。
+			if !validDelayURL(text) || text == strings.TrimSpace(app.NormalizeSettings(s).DelayURL) {
+				return false
+			}
+			next := model.CloneSettings(s)
+			next.AutoSwitch = app.NormalizeSettings(s).AutoSwitch
+			next.AutoSwitch.ConfirmURL = text
+			p.save(next, "", nil)
+			return true
+		})
 		p.switchRow(c, i18n.T("切换后通知"), i18n.T("自动切换成功后发系统通知，窗口隐藏或托盘时也能看到"), cfg.Notify, func(on bool) {
 			next := model.CloneSettings(s)
 			next.AutoSwitch = cfg

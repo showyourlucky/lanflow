@@ -40,6 +40,7 @@ func init() {
 			"控制器不可用，暂不判断节点状态：%w":             "Controller unavailable. Node health cannot be assessed: %w",
 			"确认测试地址无效：%w":                    "Invalid confirmation test URL: %w",
 			"确认测试地址返回无效状态（HTTP %d），暂不判断节点故障": "Confirmation URL returned an invalid status (HTTP %d). Node failure cannot be assessed.",
+			"备用确认地址与主测速地址相同，无法独立确认节点故障":        "Secondary confirmation URL matches the primary test URL. Node failure cannot be independently confirmed.",
 			"多个测试地址连续连接失败":                   "Repeated connection failures to multiple test URLs",
 			"响应延迟持续超过阈值":                     "Response latency stayed above the threshold",
 			"节点「%s」：%w":                      "Node [%s]: %w",

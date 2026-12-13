@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"lanflow/internal/i18n"
@@ -41,12 +42,18 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 	retrySoon := false
 	retryReason := ""
 	stale := false
+	switched := false
 	download := dispatch.low
 	var probeNode, oldNode string
 	defer func() {
 		s.mu.Lock()
 		if s.autoRuns[group] == r {
 			r.busy = false
+			// 纯带宽非切换收尾时在同一把锁内复核代次，避免锁外校验到收尾加锁间隙清除新建窗口或追加冷却。
+			if !stale && !retrySoon && !switched && download && !dispatch.fromLog &&
+				!s.autoCheckValidLocked(group, r, cfg, probeNode, true, dispatch.lowGen) {
+				stale = true
+			}
 			if stale {
 				// 状态撤销（如低速窗口恢复）仅结束忙态并恢复中性文案，不清撤销后新建立的低速窗口，也不追加完整冷却。
 				r.status = i18n.T("监测中")
@@ -235,6 +242,7 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 			}
 			return
 		}
+		switched = true
 		status = fmt.Sprintf(i18n.T("已切换至 %s：%s"), node, reason)
 		s.alog.Infof(i18n.T("分组「%s」自动固定切换：%s → %s，原因：%s"), group, oldNode, node, reason)
 		s.autoNotify(group, node, reason)
@@ -283,6 +291,10 @@ func (s *Service) autoResponse(ctx context.Context, node string, cfg model.AutoS
 	}
 	if delay >= 0 {
 		return delay, nil
+	}
+	// 主备测试地址相同时无法构成两个独立失败来源，按配置不足处理、不计节点故障。
+	if strings.TrimSpace(primary) == strings.TrimSpace(cfg.ConfirmURL) {
+		return 0, i18n.Error("备用确认地址与主测速地址相同，无法独立确认节点故障")
 	}
 	// 两个独立地址都失败才计为失败，单一站点异常不能直接切换。
 	confirmed, confirmErr := autoResponseTime(ctx, client, cfg.ConfirmURL)
@@ -417,21 +429,36 @@ func (s *Service) autoDownload(ctx context.Context, node string, cfg model.AutoS
 
 func (s *Service) autoDownloadWith(ctx context.Context, node string, cfg model.AutoSwitchSettings, valid, validLocked func() bool) (int64, error) {
 	now := s.d.now()
-	s.mu.RLock()
+	s.mu.Lock()
 	cached, ok := s.autoDownloads[node]
 	epoch := s.autoEpoch
-	s.mu.RUnlock()
 	if ok && now.Sub(cached.at) < 30*time.Second {
+		s.mu.Unlock()
 		return cached.speed, cached.err
 	}
 	// 只有有效样本才进入 5 分钟冷却；错误结果只做 30 秒短复用，否则「冷却中」会掩盖测试源错误。
 	if ok && cached.err == nil && now.Sub(cached.at) < 5*time.Minute {
+		s.mu.Unlock()
 		return 0, fmt.Errorf(i18n.T("节点「%s」：%w"), node, errAutoDownloadCooling)
 	}
+	// 同一个实际节点同时只允许一轮下载测试在飞，其他分组按忙退让以复用本轮结果、避免重复耗流。
+	if s.autoDownloading[node] != nil {
+		s.mu.Unlock()
+		return 0, errAutoProbeBusy
+	}
+	if s.autoDownloading == nil {
+		s.autoDownloading = map[string]*struct{}{}
+	}
+	token := new(struct{})
+	s.autoDownloading[node] = token
+	s.mu.Unlock()
 	result := autoDownloadResult{at: now}
 	defer func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if s.autoDownloading[node] == token {
+			delete(s.autoDownloading, node)
+		}
 		// 手动切换、服务重载或低速窗口恢复撤销的任务不应让其他分组进入下载冷却。
 		// 通道占用不是节点属性，不写进共享缓存，免得其他分组跟着误判。
 		if epoch != s.autoEpoch || ctx.Err() != nil || errors.Is(result.err, errAutoProbeBusy) || errors.Is(result.err, errAutoStale) {
@@ -444,6 +471,10 @@ func (s *Service) autoDownloadWith(ctx context.Context, node string, cfg model.A
 			s.autoDownloads = map[string]autoDownloadResult{}
 		}
 		result.at = s.d.now()
+		// 不允许覆盖已存在的更新有效样本。
+		if existing, exists := s.autoDownloads[node]; exists && existing.err == nil && !existing.at.Before(result.at) {
+			return
+		}
 		s.autoDownloads[node] = result
 	}()
 	for i := 0; i < cfg.DownloadCount; i++ {
@@ -452,13 +483,13 @@ func (s *Service) autoDownloadWith(ctx context.Context, node string, cfg model.A
 			return 0, errAutoStale
 		}
 		result.speed, result.err = s.autoMeasure(ctx, node, cfg)
-		if result.err != nil {
-			return 0, result.err
-		}
-		// 末次采样途中若低速窗口已恢复，立即按撤销返回，不写入共享缓存、不占本组配额。
+		// 无论本次采样成功或失败，均先复核低速窗口有效性；已失效的任务按撤销返回，不写错误告警或清除新窗口。
 		if valid != nil && !valid() {
 			result.err = errAutoStale
 			return 0, errAutoStale
+		}
+		if result.err != nil {
+			return 0, result.err
 		}
 		if result.speed >= int64(cfg.LowSpeedKiB)*1024 {
 			return result.speed, nil
