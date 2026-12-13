@@ -244,7 +244,7 @@ func (s *Service) storeSettings(old, in model.Settings, running bool) error {
 	in.UI = s.state.settings.UI
 	s.state.settings = copySettings(in)
 	if !reflect.DeepEqual(old.AutoSwitch, in.AutoSwitch) || old.Mode != in.Mode || old.Language != in.Language {
-		s.resetAutoLocked()
+		s.resetAutoRunsLocked()
 	}
 	i18n.SetLang(in.Language)
 	if !running {

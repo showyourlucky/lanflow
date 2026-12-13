@@ -263,15 +263,16 @@ func (s *Service) refreshProxies() {
 
 // refreshProxiesCtx is refreshProxies bounded by parent (nil = rootCtx).
 // TopicProxies and the routes are only redone when the snapshot changed.
-func (s *Service) refreshProxiesCtx(parent context.Context) {
+// 返回值表示是否成功从控制器获取最新代理快照。
+func (s *Service) refreshProxiesCtx(parent context.Context) bool {
 	if !s.running() {
-		return
+		return false
 	}
 	ctx, cancel := s.ctrlCtx(parent, ctrlTimeout)
 	raw, err := s.d.ctrl.Proxies(ctx)
 	cancel()
 	if err != nil {
-		return
+		return false
 	}
 	s.mu.Lock()
 	s.state.rawProxy = raw
@@ -292,6 +293,7 @@ func (s *Service) refreshProxiesCtx(parent context.Context) {
 	if changed {
 		s.rebuildRoutes()
 	}
+	return true
 }
 
 // setTesting marks names as being tested (or not) and emits.
@@ -404,10 +406,15 @@ func (s *Service) isSelectGroup(group string) bool {
 func (s *Service) SelectProxy(group, name string) error {
 	s.autoSelectMu.Lock()
 	defer s.autoSelectMu.Unlock()
+	// 仅在控制器实际切换成功后才写入手动冷却，失败保留原任务、状态与截止时间。
+	if err := s.selectProxy(group, name); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	s.manualAutoLocked(group, name)
 	s.mu.Unlock()
-	return s.selectProxy(group, name)
+	s.em.emit(TopicProxies)
+	return nil
 }
 
 // selectProxy 复用现有切换流程；调用方决定这是手动操作还是自动操作。
@@ -438,9 +445,6 @@ func (s *Service) selectProxy(group, name string) error {
 func (s *Service) UnfixProxy(group string) error {
 	s.autoSelectMu.Lock()
 	defer s.autoSelectMu.Unlock()
-	s.mu.Lock()
-	s.manualAutoLocked(group, "")
-	s.mu.Unlock()
 	if !s.running() {
 		return errCoreNotRunning
 	}
@@ -450,7 +454,25 @@ func (s *Service) UnfixProxy(group string) error {
 	if err != nil {
 		return fmt.Errorf(i18n.T("取消「%s」固定节点失败：%v"), group, err)
 	}
-	s.refreshProxies()
+	// 控制器成功后记录一次冷却起点，标记待回填；避免刷新失败把旧快照误当最新成员。
+	s.mu.Lock()
+	run := s.setManualAutoLocked(group, "", true)
+	s.mu.Unlock()
+	var parent context.Context
+	if s.refreshProxiesCtx(parent) {
+		s.mu.Lock()
+		if s.autoRuns[group] == run && run.unfixPending {
+			for _, g := range s.state.proxies.Groups {
+				if g.Name == group && g.Now != "" {
+					run.node = g.Now
+					run.unfixPending = false
+					break
+				}
+			}
+		}
+		s.mu.Unlock()
+	}
+	s.em.emit(TopicProxies)
 	s.scheduleMainProbe()
 	s.disconnectGroup(group)
 	s.pushAndroidNotification(true)

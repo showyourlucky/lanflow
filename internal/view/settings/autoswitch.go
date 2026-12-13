@@ -11,44 +11,61 @@ import (
 	"lanflow/internal/model"
 )
 
+// 稳定 ASCII 字段键，避免界面切换语言后产生重复表单状态或残留旧语言错误。
+const (
+	autoKeyLowSpeedKiB     = "LowSpeedKiB"
+	autoKeyLowSeconds      = "LowSeconds"
+	autoKeySlowDelayMs     = "SlowDelayMs"
+	autoKeySlowCount       = "SlowCount"
+	autoKeyFailureCount    = "FailureCount"
+	autoKeyDownloadCount   = "DownloadCount"
+	autoKeyCooldownSeconds = "CooldownSeconds"
+	autoKeyDownloadURL     = "DownloadURL"
+	autoKeyConfirmURL      = "ConfirmURL"
+	autoErrInvalid         = "invalid"
+)
+
 // autoSwitchSection 显示所有分组，不按分组类型隐藏用户的配置。
 func (p *Page) autoSwitchSection(c *ui.Context, t *ui.Theme, s model.Settings) {
 	cfg := app.NormalizeSettings(s).AutoSwitch
-	p.e.Kit.Section(c, i18n.T("自动切换"), i18n.T("平时观察已有连接，持续低速或连接异常时才主动复测；确认异常后按分组原始顺序切换。手动操作后仍保持开启。"), func() {
+	p.e.Kit.Section(c, i18n.T("自动切换"), i18n.T("持续低速或连接异常时才主动复测。确认异常后，优先检查近 15 分钟内延迟达标且较低的节点，近 10 分钟内确认异常的节点最后检查。手动切换后仍保持开启。"), func() {
 		groups := p.e.API.Proxies().Groups
-		if len(groups) == 0 {
-			ui.Text(c, i18n.T("暂无分组，请先加载配置"))
-		}
+		live := make(map[string]bool, len(groups))
 		for _, g := range groups {
-			on := slices.Contains(cfg.Groups, g.Name)
-			desc := i18n.T("未开启")
-			if on {
-				desc = i18n.T("监测中")
-				if g.AutoSwitchStatus != "" {
-					desc = g.AutoSwitchStatus
-				}
+			live[g.Name] = true
+		}
+		// 收集已启用但当前配置中未找到的分组名，支持用户在界面手动关闭，不在后台静默删改。
+		var missing []string
+		for _, name := range cfg.Groups {
+			if !live[name] {
+				missing = append(missing, name)
 			}
-			p.e.Kit.Row(c, g.Name, desc, func() {
-				if ui.Switch(c.Key("auto-group:"+g.Name), &on).Label(i18n.Tf("自动切换 %s", g.Name)).Disabled(p.saving).Changed() {
-					next := model.CloneSettings(s)
-					next.AutoSwitch = cfg
-					next.AutoSwitch.Groups = slices.DeleteFunc(slices.Clone(cfg.Groups), func(n string) bool { return n == g.Name })
-					if on {
-						next.AutoSwitch.Groups = append(next.AutoSwitch.Groups, g.Name)
-					}
-					p.save(next, "", nil)
+		}
+		if len(groups) == 0 && len(missing) == 0 {
+			ui.Text(c, i18n.T("暂无分组，请先加载配置"))
+		} else {
+			// 短列表按内容收起，长列表独立滚动，避免分组把下方的共用设置推得太远。
+			ui.Scroll(c.Key("auto-groups")).MaxHeight(260).Shrink(0).KeepScrollbars(true).Dividers(1, t.Border).Children(func() {
+				for _, g := range groups {
+					p.autoGroupRow(c, s, cfg, g)
+				}
+				for _, name := range missing {
+					p.autoGroupRow(c, s, cfg, model.ProxyGroup{
+						Name:             name,
+						AutoSwitchStatus: i18n.T("当前配置中未找到"),
+					})
 				}
 			})
 		}
-		p.autoNumber(c, t, s, i18n.T("低速阈值（KiB/s）"), cfg.LowSpeedKiB, 1, 1048576, func(v int, a *model.AutoSwitchSettings) { a.LowSpeedKiB = v })
-		p.autoNumber(c, t, s, i18n.T("持续低速（秒）"), cfg.LowSeconds, 1, 3600, func(v int, a *model.AutoSwitchSettings) { a.LowSeconds = v })
-		p.autoNumber(c, t, s, i18n.T("响应慢阈值（毫秒）"), cfg.SlowDelayMs, 1, 20000, func(v int, a *model.AutoSwitchSettings) { a.SlowDelayMs = v })
-		p.autoNumber(c, t, s, i18n.T("响应慢确认次数"), cfg.SlowCount, 1, 10, func(v int, a *model.AutoSwitchSettings) { a.SlowCount = v })
-		p.autoNumber(c, t, s, i18n.T("失败确认轮数"), cfg.FailureCount, 1, 10, func(v int, a *model.AutoSwitchSettings) { a.FailureCount = v })
-		p.autoNumber(c, t, s, i18n.T("下载慢确认次数"), cfg.DownloadCount, 1, 10, func(v int, a *model.AutoSwitchSettings) { a.DownloadCount = v })
-		p.autoNumber(c, t, s, i18n.T("切换冷却（秒）"), cfg.CooldownSeconds, 1, 3600, func(v int, a *model.AutoSwitchSettings) { a.CooldownSeconds = v })
-		p.autoText(c, t, s, i18n.T("下载测试地址"), cfg.DownloadURL, func(v string, a *model.AutoSwitchSettings) { a.DownloadURL = v })
-		p.autoText(c, t, s, i18n.T("备用确认地址"), cfg.ConfirmURL, func(v string, a *model.AutoSwitchSettings) { a.ConfirmURL = v })
+		p.autoNumber(c, t, s, autoKeyLowSpeedKiB, i18n.T("低速阈值（KiB/s）"), cfg.LowSpeedKiB, 1, 1048576, func(v int, a *model.AutoSwitchSettings) { a.LowSpeedKiB = v })
+		p.autoNumber(c, t, s, autoKeyLowSeconds, i18n.T("持续低速（秒）"), cfg.LowSeconds, 1, 3600, func(v int, a *model.AutoSwitchSettings) { a.LowSeconds = v })
+		p.autoNumber(c, t, s, autoKeySlowDelayMs, i18n.T("响应慢阈值（毫秒）"), cfg.SlowDelayMs, 1, 20000, func(v int, a *model.AutoSwitchSettings) { a.SlowDelayMs = v })
+		p.autoNumber(c, t, s, autoKeySlowCount, i18n.T("响应慢确认次数"), cfg.SlowCount, 1, 10, func(v int, a *model.AutoSwitchSettings) { a.SlowCount = v })
+		p.autoNumber(c, t, s, autoKeyFailureCount, i18n.T("失败确认轮数"), cfg.FailureCount, 1, 10, func(v int, a *model.AutoSwitchSettings) { a.FailureCount = v })
+		p.autoNumber(c, t, s, autoKeyDownloadCount, i18n.T("下载慢确认次数"), cfg.DownloadCount, 1, 10, func(v int, a *model.AutoSwitchSettings) { a.DownloadCount = v })
+		p.autoNumber(c, t, s, autoKeyCooldownSeconds, i18n.T("切换冷却（秒）"), cfg.CooldownSeconds, 1, 3600, func(v int, a *model.AutoSwitchSettings) { a.CooldownSeconds = v })
+		p.autoText(c, t, s, autoKeyDownloadURL, i18n.T("下载测试地址"), cfg.DownloadURL, func(v string, a *model.AutoSwitchSettings) { a.DownloadURL = v })
+		p.autoText(c, t, s, autoKeyConfirmURL, i18n.T("备用确认地址"), cfg.ConfirmURL, func(v string, a *model.AutoSwitchSettings) { a.ConfirmURL = v })
 		p.switchRow(c, i18n.T("切换后通知"), i18n.T("自动切换成功后发系统通知，窗口隐藏或托盘时也能看到"), cfg.Notify, func(on bool) {
 			next := model.CloneSettings(s)
 			next.AutoSwitch = cfg
@@ -59,33 +76,62 @@ func (p *Page) autoSwitchSection(c *ui.Context, t *ui.Theme, s model.Settings) {
 	})
 }
 
-// autoInput 复用现有失焦或回车保存模式；输入错误时保留原值并展示原因。
-func (p *Page) autoInput(c *ui.Context, t *ui.Theme, label, value string, commit func(string) bool) {
-	if p.autoFields == nil {
-		p.autoFields = map[string]*field{}
-		p.autoErrors = map[string]string{}
-	}
-	f := p.autoFields[label]
-	if f == nil {
-		f = &field{}
-		p.autoFields[label] = f
-	}
-	p.e.Kit.Row(c, i18n.T(label), p.autoErrors[label], func() {
-		if p.autoErrors[label] == "" {
-			f.show(value)
+// 分组开关按名称绑定，滚动后仍只更新用户点击的分组。
+func (p *Page) autoGroupRow(c *ui.Context, s model.Settings, cfg model.AutoSwitchSettings, g model.ProxyGroup) {
+	on := slices.Contains(cfg.Groups, g.Name)
+	desc := i18n.T("未开启")
+	if on {
+		desc = i18n.T("监测中")
+		if g.AutoSwitchStatus != "" {
+			desc = g.AutoSwitchStatus
 		}
-		in := ui.TextInput(c.Key("auto-input:"+label), &f.text).Width(240).Label(i18n.T(label)).Invalid(p.autoErrors[label] != "").Disabled(p.saving)
-		if in.Changed() {
-			p.autoErrors[label] = ""
-		}
-		if f.commit(in) && !commit(f.text) {
-			p.autoErrors[label] = i18n.T("输入无效，请检查地址或数值范围")
+	}
+	p.e.Kit.Row(c, g.Name, desc, func() {
+		if ui.Switch(c.Key("auto-group:"+g.Name), &on).Label(i18n.Tf("自动切换 %s", g.Name)).Disabled(p.saving).Changed() {
+			next := model.CloneSettings(s)
+			next.AutoSwitch = cfg
+			next.AutoSwitch.Groups = slices.DeleteFunc(slices.Clone(cfg.Groups), func(n string) bool { return n == g.Name })
+			if on {
+				next.AutoSwitch.Groups = append(next.AutoSwitch.Groups, g.Name)
+			}
+			p.save(next, "", nil)
 		}
 	})
 }
 
-func (p *Page) autoNumber(c *ui.Context, t *ui.Theme, s model.Settings, label string, value, minValue, maxValue int, set func(int, *model.AutoSwitchSettings)) {
-	p.autoInput(c, t, label, strconv.Itoa(value), func(text string) bool {
+// autoInput 复用现有失焦或回车保存模式；使用稳定字段键隔离状态，错误按种类在渲染时翻译。
+func (p *Page) autoInput(c *ui.Context, t *ui.Theme, key, label, value string, commit func(string) bool) {
+	if p.autoFields == nil {
+		p.autoFields = map[string]*field{}
+	}
+	if p.autoErrors == nil {
+		p.autoErrors = map[string]string{}
+	}
+	f := p.autoFields[key]
+	if f == nil {
+		f = &field{}
+		p.autoFields[key] = f
+	}
+	errText := ""
+	if p.autoErrors[key] == autoErrInvalid {
+		errText = i18n.T("输入无效，请检查地址或数值范围")
+	}
+	p.e.Kit.Row(c, label, errText, func() {
+		if p.autoErrors[key] == "" {
+			f.show(value)
+		}
+		in := ui.TextInput(c.Key("auto-input:"+key), &f.text).Width(240).Label(label).Invalid(p.autoErrors[key] != "").Disabled(p.saving)
+		if in.Changed() {
+			p.autoErrors[key] = ""
+		}
+		if f.commit(in) && !commit(f.text) {
+			p.autoErrors[key] = autoErrInvalid
+		}
+	})
+}
+
+func (p *Page) autoNumber(c *ui.Context, t *ui.Theme, s model.Settings, key, label string, value, minValue, maxValue int, set func(int, *model.AutoSwitchSettings)) {
+	p.autoInput(c, t, key, label, strconv.Itoa(value), func(text string) bool {
 		n, err := strconv.Atoi(text)
 		if err != nil || n < minValue || n > maxValue {
 			return false
@@ -98,8 +144,8 @@ func (p *Page) autoNumber(c *ui.Context, t *ui.Theme, s model.Settings, label st
 	})
 }
 
-func (p *Page) autoText(c *ui.Context, t *ui.Theme, s model.Settings, label, value string, set func(string, *model.AutoSwitchSettings)) {
-	p.autoInput(c, t, label, value, func(text string) bool {
+func (p *Page) autoText(c *ui.Context, t *ui.Theme, s model.Settings, key, label, value string, set func(string, *model.AutoSwitchSettings)) {
+	p.autoInput(c, t, key, label, value, func(text string) bool {
 		text = strings.TrimSpace(text)
 		if !validDelayURL(text) {
 			return false

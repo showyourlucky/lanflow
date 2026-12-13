@@ -1,11 +1,73 @@
 package settings
 
 import (
-	"github.com/egoist/mygo/ui"
-	"lanflow/internal/app/fake"
+	"fmt"
 	"slices"
 	"testing"
+
+	"github.com/egoist/mygo/ui"
+	"lanflow/internal/app/fake"
+	"lanflow/internal/i18n"
+	"lanflow/internal/model"
 )
+
+// 只替换分组列表，开关保存仍走原有的设置接口。
+type autoGroupAPI struct {
+	*fake.Fake
+	groups []model.ProxyGroup
+}
+
+func (a *autoGroupAPI) Proxies() model.ProxySnapshot {
+	return model.ProxySnapshot{Groups: a.groups}
+}
+
+// 守门：短列表不占满高度，长列表独立滚动，末行开关可用且不带动下方阈值。
+func TestAutoSwitchGroupScroll(t *testing.T) {
+	f := fake.NewInstant()
+	e, _ := testEnv(f)
+	api := &autoGroupAPI{Fake: f}
+	e.API = api
+	p := New(e)
+	for i := 1; i <= 30; i++ {
+		api.groups = append(api.groups, model.ProxyGroup{Name: fmt.Sprintf("测试分组%02d", i)})
+	}
+	view := func(c *ui.Context) {
+		ui.Scroll(c.Key("settings")).Fill().Children(func() { p.autoSwitchSection(c, c.Theme(), p.current()) })
+	}
+	groups := api.groups
+	api.groups = groups[:1]
+	tt := ui.NewTester(view, 900, 650)
+	threshold := func() float32 {
+		t.Helper()
+		r, ok := tt.Find("低速阈值（KiB/s）")
+		if !ok {
+			t.Fatal("未找到低速阈值")
+		}
+		return r.Y
+	}
+	shortY := threshold()
+	api.groups = groups
+	tt.Frame()
+	first, ok := tt.Find(groups[0].Name)
+	if !ok {
+		t.Fatal("未找到首个分组")
+	}
+	y := threshold()
+	if y <= shortY || y-first.Y > 280 {
+		t.Fatalf("分组区高度异常，首行位置 %.0f，单组和多组时阈值位置分别为 %.0f、%.0f", first.Y, shortY, y)
+	}
+	tt.Scroll(first.X+10, first.Y+10, 0, 2000)
+	tt.Frame()
+	if got := threshold(); got != y {
+		t.Fatalf("列表滚动带动了外层设置页，阈值位置从 %.0f 变为 %.0f", y, got)
+	}
+	last := groups[len(groups)-1].Name
+	clickRole(t, tt, ui.RoleSwitch, "自动切换 "+last)
+	tt.Frame()
+	if !slices.Equal(f.Settings().AutoSwitch.Groups, []string{last}) {
+		t.Fatalf("滚动后未正确保存末行开关：%v", f.Settings().AutoSwitch.Groups)
+	}
+}
 
 // 守门：设置区直接显示所有分组，开关只更改目标分组，不影响其他配置。
 func TestAutoSwitchGroupSettings(t *testing.T) {
@@ -57,5 +119,69 @@ func TestAutoSwitchNotifyToggle(t *testing.T) {
 	tt.Frame()
 	if f.Settings().AutoSwitch.Notify {
 		t.Fatal("开关没有关闭")
+	}
+}
+
+// 守门（Q2-04）：已启用但当前配置中未找到的分组在空快照与非空快照下均可关闭，且分组恢复后不重复显示。
+func TestAutoSwitchMissingGroupsCanDisable(t *testing.T) {
+	f := fake.NewInstant()
+	base := f.Settings()
+	s := model.CloneSettings(base)
+	s.AutoSwitch.Groups = []string{"已消失组", "保留残留组"}
+	if err := f.UpdateSettings(base, s); err != nil {
+		t.Fatalf("预置残留分组设置失败：%v", err)
+	}
+	e, _ := testEnv(f)
+	api := &autoGroupAPI{Fake: f, groups: nil}
+	e.API = api
+	p := New(e)
+	tt := ui.NewTester(func(c *ui.Context) { p.autoSwitchSection(c, c.Theme(), p.current()) }, 1000, 2000)
+
+	if !tt.HasText("已消失组") || !tt.HasText("当前配置中未找到") {
+		t.Fatal("空快照下应展示已启用的残留分组与中性提示")
+	}
+	clickRole(t, tt, ui.RoleSwitch, "自动切换 已消失组")
+	tt.Frame()
+	if got := f.Settings().AutoSwitch.Groups; !slices.Equal(got, []string{"保留残留组"}) {
+		t.Fatalf("关闭单个残留分组不应影响其他分组：%v", got)
+	}
+
+	// 分组重新出现后不应重复渲染。
+	api.groups = []model.ProxyGroup{{Name: "保留残留组"}}
+	tt.Frame()
+	count := 0
+	for _, n := range tt.AccessAll() {
+		if n.Role == ui.RoleSwitch && n.Name == "自动切换 保留残留组" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("分组重新出现后开关数量应为 1，实际：%d", count)
+	}
+}
+
+// 守门（Q3-04）：输入框使用稳定 ASCII 字段键，切换中英文后不产生重复键且错误文案随语言变化。
+func TestAutoSwitchInputStableKeyAcrossLocale(t *testing.T) {
+	prev := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prev) })
+	i18n.SetLang(i18n.ZH)
+
+	f := fake.NewInstant()
+	e, _ := testEnv(f)
+	p := New(e)
+	p.autoErrors = map[string]string{autoKeyLowSpeedKiB: autoErrInvalid}
+	tt := ui.NewTester(func(c *ui.Context) { p.autoSwitchSection(c, c.Theme(), p.current()) }, 1000, 2000)
+	if !tt.HasText("输入无效，请检查地址或数值范围") {
+		t.Fatal("中文界面下应显示中文错误提示")
+	}
+	keysZH := len(p.autoFields)
+
+	i18n.SetLang(i18n.EN)
+	tt.Frame()
+	if !tt.HasText("Invalid input. Check the URL or value range.") {
+		t.Fatal("切换英文后错误提示应随之更新为英文")
+	}
+	if len(p.autoFields) != keysZH {
+		t.Fatalf("切换语言后字段映射不应新增重复键：zh=%d en=%d", keysZH, len(p.autoFields))
 	}
 }

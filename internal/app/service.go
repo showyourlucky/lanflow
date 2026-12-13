@@ -55,10 +55,12 @@ type Service struct {
 
 	opMu sync.Mutex
 	// autoSelectMu 串行提交手动与自动选择；运行记录由 mu 保护。
-	autoSelectMu  sync.Mutex
-	autoRuns      map[string]*autoSwitchRun
-	autoDownloads map[string]autoDownloadResult
-	autoEpoch     uint64 // 重置后旧下载结果不得写回新一轮缓存。
+	autoSelectMu     sync.Mutex
+	autoRuns         map[string]*autoSwitchRun
+	autoDownloads    map[string]autoDownloadResult
+	autoFaults       map[string]time.Time // 仅记录当前节点被主动确认异常的时间，跨组共享。
+	autoHistorySince time.Time            // 网络或配置变化后，不再采用核心保留的旧延迟。
+	autoEpoch        uint64               // 重置后旧下载结果不得写回新一轮缓存。
 
 	// settingsMu serializes settings.json writes with the snapshot they
 	// write (persistSettings); taken before mu, never while mu is held.
@@ -979,20 +981,57 @@ func (s *Service) Proxies() model.ProxySnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := copySnapshot(s.state.proxies)
+	var onGlobal map[string]bool
+	var globalOK bool
+	if s.state.settings.Mode == model.ModeGlobal {
+		onGlobal, globalOK = globalRouteGroups(out.Groups)
+	}
+	now := s.d.now()
 	for i := range out.Groups {
-		if slices.Contains(s.state.settings.AutoSwitch.Groups, out.Groups[i].Name) {
-			out.Groups[i].AutoSwitchStatus = i18n.T("监测中")
-			if r := s.autoRuns[out.Groups[i].Name]; r != nil && r.status != "" {
-				out.Groups[i].AutoSwitchStatus = r.status
-				if r.status == i18n.T("手动操作后冷却中") && !s.d.now().Before(r.cooldown) {
-					out.Groups[i].AutoSwitchStatus = i18n.T("监测中")
+		g := out.Groups[i]
+		if slices.Contains(s.state.settings.AutoSwitch.Groups, g.Name) {
+			// 默认状态如实区分无法按单节点监测的负载均衡组与不在全局选择链上的分组。
+			base := i18n.T("监测中")
+			if g.Type == model.GroupLoadBalance && g.Now == "" {
+				base = i18n.T("负载均衡分组无单一节点，无法自动切换")
+			} else if globalOK && !onGlobal[g.Name] {
+				base = i18n.T("当前全局路径未经过此分组")
+			}
+			out.Groups[i].AutoSwitchStatus = base
+			if r := s.autoRuns[g.Name]; r != nil && r.status != "" && r.status != i18n.T("监测中") {
+				if !(r.status == i18n.T("手动操作后冷却中") && !now.Before(r.cooldown)) {
+					out.Groups[i].AutoSwitchStatus = r.status
 				}
 			}
 		}
-		out.Groups[i].Icon = s.state.groupIcons[out.Groups[i].Name] // icons.go
+		out.Groups[i].Icon = s.state.groupIcons[g.Name] // icons.go
 	}
 	hideCaptureProxies(&out) // capture.go
 	return out
+}
+
+// globalRouteGroups 沿 GLOBAL 的当前选择追踪全局模式实际经过的分组集合。
+// 找不到 GLOBAL 或尚未选中成员时返回 false，避免在快照缺失时做绝对判断。
+func globalRouteGroups(groups []model.ProxyGroup) (map[string]bool, bool) {
+	byName := make(map[string]model.ProxyGroup, len(groups))
+	for _, g := range groups {
+		byName[g.Name] = g
+	}
+	g, ok := byName["GLOBAL"]
+	if !ok || g.Now == "" {
+		return nil, false
+	}
+	onPath := map[string]bool{"GLOBAL": true}
+	cur := g.Now
+	for i := 0; i < 16 && cur != ""; i++ {
+		next, isGroup := byName[cur]
+		if !isGroup || onPath[cur] {
+			break
+		}
+		onPath[cur] = true
+		cur = next.Now
+	}
+	return onPath, true
 }
 
 func copySnapshot(p model.ProxySnapshot) model.ProxySnapshot {

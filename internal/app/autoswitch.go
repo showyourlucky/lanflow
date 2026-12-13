@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -62,6 +63,9 @@ func normalizeAutoSwitch(c model.AutoSwitchSettings) model.AutoSwitchSettings {
 // autoSwitchRun 属于一个分组，由 Service.mu 保护；指针身份用来使旧任务失效。
 type autoSwitchRun struct {
 	node                                         string
+	commitTarget                                 string // autoCommit 提交期间的目标节点，防止快照回调误判外部变更
+	unfixPending                                 bool   // 仅标识取消固定后等待首次有效快照回填实际节点
+	lowGen                                       uint64 // 低速窗口中断或业务恢复时递增，用于阻止带宽旧任务提交
 	lowSince, lastSample, cooldown, lastDownload time.Time
 	busy, errorPending                           bool
 	status                                       string
@@ -81,7 +85,10 @@ func (r *autoSwitchRun) observe(now time.Time, g model.ProxyGroup, conns []model
 		*r = autoSwitchRun{node: g.Now, cooldown: now.Add(time.Duration(cfg.CooldownSeconds) * time.Second)}
 	}
 	if !r.lastSample.IsZero() && now.Sub(r.lastSample) > 15*time.Second {
-		r.lowSince = time.Time{}
+		if !r.lowSince.IsZero() {
+			r.lowSince = time.Time{}
+			r.lowGen++
+		}
 	}
 	r.lastSample = now
 	var speed int64
@@ -103,7 +110,9 @@ func (r *autoSwitchRun) observe(now time.Time, g model.ProxyGroup, conns []model
 		speed += max(0, c.DownSpeed)
 	}
 	if !active || speed >= int64(cfg.LowSpeedKiB)*1024 {
+		// 业务空闲或带宽恢复后立即中断当前低速窗口，使进行中的带宽切换任务失效。
 		r.lowSince = time.Time{}
+		r.lowGen++
 		if active {
 			if r.retryReason != "" {
 				r.errorPending = false
@@ -121,17 +130,58 @@ func (r *autoSwitchRun) observe(now time.Time, g model.ProxyGroup, conns []model
 // autoCandidates 保留核心提供的成员顺序，只选择可以直接固定的具体节点。
 func autoCandidates(g model.ProxyGroup, px model.ProxySnapshot) []string {
 	var out []string
+	seen := make(map[string]bool, len(g.All))
 	start := slices.Index(g.All, g.Now)
 	for i := 1; i <= len(g.All); i++ {
 		name := g.All[(start+i)%len(g.All)]
 		p, ok := px.Proxies[name]
 		_, group := groupTypes[p.Type]
-		if !ok || group || name == g.Now || name == "DIRECT" || name == "REJECT" || slices.Contains(out, name) {
+		if !ok || group || name == g.Now || name == "DIRECT" || name == "REJECT" || seen[name] {
 			continue
 		}
+		seen[name] = true
 		out = append(out, name)
 	}
 	return out
+}
+
+// autoRankLocked 返回候选检查顺序的排序值，越小越优先。调用方持有 mu。
+// 最近确认的故障优先于旧的低延迟成绩，但仍保留该节点作为最后的备选。
+func (s *Service) autoRankLocked(node string, now time.Time, maxDelay int) int {
+	if at, ok := s.autoFaults[node]; ok && now.Sub(at) < 10*time.Minute {
+		return maxDelay + 2
+	}
+	// 只取核心或手动测速的最后一条，最新测速失败时不回翻更早的好成绩。
+	history := s.state.rawProxy[node].History
+	if len(history) > 0 {
+		last := history[len(history)-1]
+		age := now.Sub(last.Time)
+		if age >= 0 && age < 15*time.Minute && !last.Time.Before(s.autoHistorySince) && last.Delay > 0 && last.Delay <= maxDelay {
+			return last.Delay
+		}
+	}
+	return maxDelay + 1
+}
+
+// rankedAutoCandidates 只在锁内取本组候选和排序值，排序与后续网络验证均在锁外进行。
+func (s *Service) rankedAutoCandidates(group string, maxDelay int) []string {
+	s.mu.RLock()
+	var nodes []string
+	for _, g := range s.state.proxies.Groups {
+		if g.Name == group {
+			nodes = autoCandidates(g, s.state.proxies)
+			break
+		}
+	}
+	now := s.d.now()
+	rank := make(map[string]int, len(nodes))
+	for _, node := range nodes {
+		rank[node] = s.autoRankLocked(node, now, maxDelay)
+	}
+	s.mu.RUnlock()
+	// 同延迟、未知或全部降权时，稳定排序保留从当前节点下一位开始的循环顺序。
+	slices.SortStableFunc(nodes, func(a, b string) int { return cmp.Compare(rank[a], rank[b]) })
+	return nodes
 }
 
 // autoObserveLocked 在连接快照更新时运行，不增加定时网络请求；调用方持有 mu。
@@ -151,6 +201,15 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) {
 			continue
 		}
 		r := s.autoRuns[g.Name]
+		// 提交窗口内快照可能先看到旧节点或刚切换到的目标节点，跳过本次观察以免误撤销切换状态。
+		if r != nil && r.commitTarget != "" && (g.Now == r.node || g.Now == r.commitTarget) {
+			continue
+		}
+		// 取消固定后若刷新尚未拿到新成员，仅在首次有效快照上回填节点名，保留原冷却与状态。
+		if r != nil && r.unfixPending && g.Now != "" {
+			r.node = g.Now
+			r.unfixPending = false
+		}
 		if r == nil || r.node != g.Now {
 			if r != nil && r.cancel != nil {
 				r.cancel()
@@ -207,6 +266,13 @@ func (s *Service) autoLogLocked(level, payload string) {
 
 // resetAutoLocked 通过替换运行记录撤销旧结果，不改变用户保存的启用列表。
 func (s *Service) resetAutoLocked() {
+	s.resetAutoRunsLocked()
+	s.autoFaults = nil
+	s.autoHistorySince = s.d.now()
+}
+
+// 设置变化时只撤销旧任务和下载缓存，保留同一网络与核心下仍有效的选点依据。
+func (s *Service) resetAutoRunsLocked() {
 	for _, r := range s.autoRuns {
 		if r.cancel != nil {
 			r.cancel()
@@ -219,16 +285,51 @@ func (s *Service) resetAutoLocked() {
 
 // manualAutoLocked 手动操作后继续开启，只重置计数并给予用户选择冷却期。
 func (s *Service) manualAutoLocked(group, node string) {
+	s.setManualAutoLocked(group, node, false)
+}
+
+// setManualAutoLocked 统一处理手动选点与取消固定的冷却记录；仅取消固定允许待回填标记。
+func (s *Service) setManualAutoLocked(group, node string, unfixPending bool) *autoSwitchRun {
 	if s.autoRuns == nil {
 		s.autoRuns = map[string]*autoSwitchRun{}
 	}
 	if r := s.autoRuns[group]; r != nil && r.cancel != nil {
 		r.cancel()
 	}
-	s.autoRuns[group] = &autoSwitchRun{node: node, cooldown: s.d.now().Add(time.Duration(s.state.settings.AutoSwitch.CooldownSeconds) * time.Second), status: i18n.T("手动操作后冷却中")}
+	r := &autoSwitchRun{
+		node:         node,
+		unfixPending: unfixPending,
+		cooldown:     s.d.now().Add(time.Duration(s.state.settings.AutoSwitch.CooldownSeconds) * time.Second),
+		status:       i18n.T("手动操作后冷却中"),
+	}
+	s.autoRuns[group] = r
+	return r
 }
 
-// autoCurrent 检测耗时期间可以发生手动操作、重载或关闭设置，提交前必须重查。
+// resolveAutoProbeNodeLocked 把外组当前成员沿选择链解析为探测组可直接选择的实际节点。
+// 普通子组名不在 LANFLOW-PROBE 成员中；若停留在无单一成员的分组或拦截策略上则返回 false。
+func resolveAutoProbeNodeLocked(snap model.ProxySnapshot, member string) (string, bool) {
+	if member == "" {
+		return "", false
+	}
+	byName := groupIndex(snap)
+	resolved := resolveNodeMap(byName, member)
+	if resolved == "" || resolved == "REJECT" || resolved == "REJECT-DROP" || resolved == "PASS" {
+		return "", false
+	}
+	// 解析结果仍是分组（如负载均衡子组或环路）时，探测组无法直接选择。
+	if _, stillGroup := byName[resolved]; stillGroup {
+		return "", false
+	}
+	if p, ok := snap.Proxies[resolved]; ok {
+		if _, isGroup := groupTypes[p.Type]; isGroup {
+			return "", false
+		}
+	}
+	return resolved, true
+}
+
+// autoCurrent 检测耗时期间可以发生手动操作、重载、子组换点或关闭设置，提交前必须重查。
 func (s *Service) autoCurrent(group string, r *autoSwitchRun, cfg model.AutoSwitchSettings) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -244,6 +345,29 @@ func (s *Service) autoCurrentLocked(group string, r *autoSwitchRun, cfg model.Au
 		}
 	}
 	return false
+}
+
+// autoCheckValidLocked 在基础任务校验之外，复核嵌套子组解析链未变，并在带宽原因下复核低速窗口未中断。
+func (s *Service) autoCheckValidLocked(group string, r *autoSwitchRun, cfg model.AutoSwitchSettings, probeNode string, checkLow bool, lowGen uint64) bool {
+	if !s.autoCurrentLocked(group, r, cfg) {
+		return false
+	}
+	if checkLow && r.lowGen != lowGen {
+		return false
+	}
+	if probeNode != "" {
+		resolved, ok := resolveAutoProbeNodeLocked(s.state.proxies, r.node)
+		if !ok || resolved != probeNode {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) autoCheckValid(group string, r *autoSwitchRun, cfg model.AutoSwitchSettings, probeNode string, checkLow bool, lowGen uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.autoCheckValidLocked(group, r, cfg, probeNode, checkLow, lowGen)
 }
 
 // autoWait 只用于可疑节点的确认轮次，服务停止时立即取消。

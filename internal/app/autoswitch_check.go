@@ -21,6 +21,7 @@ var errAutoProbeBusy = i18n.Error("其他检测占用通道，稍后重试")
 func (s *Service) autoCheck(group string, r *autoSwitchRun, cfg model.AutoSwitchSettings, download bool) {
 	status := i18n.T("监测中")
 	retrySoon := false
+	retryReason := ""
 	defer func() {
 		s.mu.Lock()
 		if s.autoRuns[group] == r {
@@ -28,7 +29,13 @@ func (s *Service) autoCheck(group string, r *autoSwitchRun, cfg model.AutoSwitch
 			r.status = status
 			if retrySoon {
 				r.cooldown = s.d.now().Add(2 * time.Second)
-				r.errorPending = !download
+				// 候选阶段遇忙时保留已确认原因与短重试标记，避免退化回 5 分钟下载配额。
+				if retryReason != "" {
+					r.retryReason = retryReason
+					r.errorPending = true
+				} else {
+					r.errorPending = !download
+				}
 			} else {
 				r.lowSince = time.Time{}
 				r.cooldown = s.d.now().Add(time.Duration(cfg.CooldownSeconds) * time.Second)
@@ -47,30 +54,52 @@ func (s *Service) autoCheck(group string, r *autoSwitchRun, cfg model.AutoSwitch
 	defer cancel()
 	s.mu.Lock()
 	current := s.autoCurrentLocked(group, r, cfg)
+	var probeNode string
+	var probeOK bool
+	var lowGen uint64
 	if current {
 		r.cancel = cancel
+		lowGen = r.lowGen
+		probeNode, probeOK = resolveAutoProbeNodeLocked(s.state.proxies, r.node)
 	}
 	reason := r.retryReason
 	s.mu.Unlock()
 	if !current {
 		return
 	}
+	if !probeOK {
+		status = i18n.T("当前成员无法解析到可探测节点，暂不自动切换")
+		return
+	}
 	s.em.emit(TopicProxies)
 	var err error
-	if reason == "" {
-		reason, err = s.autoConfirm(ctx, r.node, cfg, download)
+	var usedDownload bool
+	confirming := reason == ""
+	if confirming {
+		reason, usedDownload, err = s.autoConfirm(ctx, probeNode, cfg, download)
 	}
-	// 只有实际执行或复用过下载结果才消耗本组配额。
+	// 仅在本轮确实使用或复用了有效带宽结果时才更新本组 5 分钟配额，错误缓存不占位。
 	s.mu.Lock()
-	if cached, ok := s.autoDownloads[r.node]; ok && s.autoRuns[group] == r {
-		r.lastDownload = cached.at
+	if usedDownload && s.autoRuns[group] == r {
+		if cached, ok := s.autoDownloads[probeNode]; ok && cached.err == nil {
+			r.lastDownload = cached.at
+		}
+	}
+	// 仅本轮新确认的异常才记入故障历史。重试不续期，已撤销的任务不能污染新记录。
+	if confirming && err == nil && reason != "" && ctx.Err() == nil && s.autoCheckValidLocked(group, r, cfg, probeNode, reason == i18n.T("下载速度持续低于阈值"), lowGen) {
+		if s.autoFaults == nil {
+			s.autoFaults = make(map[string]time.Time)
+		}
+		s.autoFaults[probeNode] = s.d.now()
 	}
 	s.mu.Unlock()
 	if err != nil {
-		// 通道被占用不是节点问题：让出本轮并静默重试，避免刷警告日志。
+		// 通道被占用或任务主动撤销均不视为故障：让出本轮或静默结束，避免刷警告日志。
 		retrySoon = errors.Is(err, errAutoProbeBusy)
-		status = err.Error()
-		if !retrySoon {
+		if ctx.Err() == nil {
+			status = err.Error()
+		}
+		if !retrySoon && ctx.Err() == nil {
 			s.alog.Warnf(i18n.T("分组「%s」自动切换检测未完成：%v"), group, err)
 		}
 		return
@@ -78,38 +107,40 @@ func (s *Service) autoCheck(group string, r *autoSwitchRun, cfg model.AutoSwitch
 	if reason == "" {
 		return
 	}
-	s.mu.RLock()
-	var g model.ProxyGroup
-	for _, item := range s.state.proxies.Groups {
-		if item.Name == group {
-			g = item
-			break
-		}
-	}
-	px := copySnapshot(s.state.proxies)
-	s.mu.RUnlock()
-	for _, node := range autoCandidates(g, px) {
-		if !s.autoCurrent(group, r, cfg) || ctx.Err() != nil {
+	bandwidthReason := reason == i18n.T("下载速度持续低于阈值")
+	for _, node := range s.rankedAutoCandidates(group, cfg.SlowDelayMs) {
+		if !s.autoCheckValid(group, r, cfg, probeNode, bandwidthReason, lowGen) || ctx.Err() != nil {
 			return
 		}
-		ok, checkErr := s.autoCandidate(ctx, node, cfg, reason == i18n.T("下载速度持续低于阈值"))
+		ok, checkErr := s.autoCandidate(ctx, node, cfg, bandwidthReason)
 		if checkErr != nil {
-			// 通道占用同样只是退让，不算候选失败。
+			// 通道占用只是退让并保留已确认原因；任务取消则静默结束。
 			retrySoon = errors.Is(checkErr, errAutoProbeBusy)
-			status = checkErr.Error()
+			if retrySoon {
+				retryReason = reason
+			}
+			if ctx.Err() == nil {
+				status = checkErr.Error()
+			}
 			return
 		}
 		if !ok {
 			continue
 		}
 		old := r.node
-		if err := s.autoCommit(group, node, r, cfg); err != nil {
-			status = err.Error()
+		if err := s.autoCommit(group, node, probeNode, r, cfg, bandwidthReason, lowGen); err != nil {
+			if ctx.Err() == nil {
+				status = err.Error()
+			}
 			return
 		}
 		status = fmt.Sprintf(i18n.T("已切换至 %s：%s"), node, reason)
 		s.alog.Infof(i18n.T("分组「%s」自动固定切换：%s → %s，原因：%s"), group, old, node, reason)
 		s.autoNotify(group, node, reason)
+		return
+	}
+	// 带宽异常在候选验证期间若业务已恢复或空闲，不再保留重试原因。
+	if !s.autoCheckValid(group, r, cfg, probeNode, bandwidthReason, lowGen) || ctx.Err() != nil {
 		return
 	}
 	status = i18n.T("没有检测通过的备用节点，保留当前节点")
@@ -141,11 +172,17 @@ func (s *Service) autoResponse(ctx context.Context, node string, cfg model.AutoS
 	}
 	primary, _ := s.delayParams()
 	delay, sourceErr := autoResponseTime(ctx, client, primary)
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
 	if delay >= 0 {
 		return delay, nil
 	}
 	// 两个独立地址都失败才计为失败，单一站点异常不能直接切换。
 	confirmed, confirmErr := autoResponseTime(ctx, client, cfg.ConfirmURL)
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
 	if confirmed >= 0 {
 		return confirmed, nil
 	}
@@ -156,9 +193,9 @@ func (s *Service) autoResponse(ctx context.Context, node string, cfg model.AutoS
 }
 
 func autoResponseTime(ctx context.Context, client *http.Client, address string) (int, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, address, nil)
 	if err != nil {
 		return -1, fmt.Errorf(i18n.T("确认测试地址无效：%w"), err)
 	}
@@ -166,6 +203,10 @@ func autoResponseTime(ctx context.Context, client *http.Client, address string) 
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
+		// 区分父任务取消与单次 5 秒超时/网络故障：取消必须立即向上传播。
+		if ctx.Err() != nil {
+			return -1, ctx.Err()
+		}
 		return -1, nil
 	}
 	resp.Body.Close()
@@ -176,15 +217,16 @@ func autoResponseTime(ctx context.Context, client *http.Client, address string) 
 }
 
 // autoConfirm 的计数只属于本轮异常确认，避免历史偶发错误累积成切换。
-func (s *Service) autoConfirm(ctx context.Context, node string, cfg model.AutoSwitchSettings, download bool) (string, error) {
+// 返回值中的 downloaded 表示本轮是否实际执行或复用了有效带宽下载样本。
+func (s *Service) autoConfirm(ctx context.Context, node string, cfg model.AutoSwitchSettings, download bool) (string, bool, error) {
 	failures, slow := 0, 0
 	for i := 0; i < max(cfg.FailureCount, cfg.SlowCount); i++ {
 		delay, err := s.autoResponse(ctx, node, cfg)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", false, ctx.Err()
 		}
 		switch {
 		case delay < 0:
@@ -198,29 +240,29 @@ func (s *Service) autoConfirm(ctx context.Context, node string, cfg model.AutoSw
 			slow = 0
 		}
 		if failures >= cfg.FailureCount {
-			return i18n.T("多个测试地址连续连接失败"), nil
+			return i18n.T("多个测试地址连续连接失败"), false, nil
 		}
 		if slow >= cfg.SlowCount {
-			return i18n.T("响应延迟持续超过阈值"), nil
+			return i18n.T("响应延迟持续超过阈值"), false, nil
 		}
 		if delay >= 0 && delay <= cfg.SlowDelayMs {
 			break
 		}
 		if i+1 < max(cfg.FailureCount, cfg.SlowCount) && !autoWait(ctx, 5*time.Second) {
-			return "", ctx.Err()
+			return "", false, ctx.Err()
 		}
 	}
 	if !download {
-		return "", nil
+		return "", false, nil
 	}
 	speed, err := s.autoDownload(ctx, node, cfg)
 	if err != nil {
-		return "", err
+		return "", errors.Is(err, errAutoDownloadCooling), err
 	}
 	if speed < int64(cfg.LowSpeedKiB)*1024 {
-		return i18n.T("下载速度持续低于阈值"), nil
+		return i18n.T("下载速度持续低于阈值"), true, nil
 	}
-	return "", nil
+	return "", true, nil
 }
 
 func (s *Service) autoCandidate(ctx context.Context, node string, cfg model.AutoSwitchSettings, download bool) (bool, error) {
@@ -307,25 +349,38 @@ func (s *Service) autoMeasure(ctx context.Context, node string, cfg model.AutoSw
 	return measureAutoDownload(ctx, client, cfg.DownloadURL)
 }
 
-// autoCommit 与手动选择互斥，并在配置操作锁内重新确认任务仍有效。
-func (s *Service) autoCommit(group, node string, r *autoSwitchRun, cfg model.AutoSwitchSettings) error {
+// autoCommit 与手动选择互斥，并在配置操作锁内重新确认任务、选择链与低速窗口仍有效。
+func (s *Service) autoCommit(group, node, probeNode string, r *autoSwitchRun, cfg model.AutoSwitchSettings, checkLow bool, lowGen uint64) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.autoSelectMu.Lock()
 	defer s.autoSelectMu.Unlock()
-	if !s.autoCurrent(group, r, cfg) {
+	s.mu.Lock()
+	if !s.autoCheckValidLocked(group, r, cfg, probeNode, checkLow, lowGen) {
+		s.mu.Unlock()
 		return i18n.Error("分组状态已变化，已撤销旧切换任务")
 	}
+	// 在调用控制器前登记提交目标，使 selectProxy 刷新快照期间的连接回调不会误替换本记录。
+	r.commitTarget = node
+	s.mu.Unlock()
 	if err := s.selectProxy(group, node); err != nil {
+		s.mu.Lock()
+		if s.autoRuns[group] == r {
+			r.commitTarget = ""
+		}
+		s.mu.Unlock()
 		return err
 	}
 	s.mu.Lock()
 	if s.autoRuns[group] == r {
 		r.node = node
+		r.commitTarget = ""
+		r.unfixPending = false
 		// 旧节点的重试原因和下载配额不能沿用到新节点。
 		r.retryReason = ""
 		r.errorPending = false
 		r.lastDownload = time.Time{}
+		r.lowSince = time.Time{}
 	}
 	s.mu.Unlock()
 	return nil

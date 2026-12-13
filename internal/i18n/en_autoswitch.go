@@ -6,7 +6,7 @@ func init() {
 		return map[string]string{
 			"自动切换":    "Automatic switching",
 			"自动切换 %s": "Automatic switching for %s",
-			"平时观察已有连接，持续低速或连接异常时才主动复测；确认异常后按分组原始顺序切换。手动操作后仍保持开启。": "Observes existing connections and tests only after sustained low speed or connection errors. Confirmed problems switch nodes in the group's original order. Manual changes keep this enabled.",
+			"持续低速或连接异常时才主动复测。确认异常后，优先检查近 15 分钟内延迟达标且较低的节点，近 10 分钟内确认异常的节点最后检查。手动切换后仍保持开启。": "Tests only after sustained low speed or connection errors. Once a problem is confirmed, nodes within the latency limit in the last 15 minutes are checked first, lowest latency first. Nodes with confirmed problems in the last 10 minutes are checked last. Manual changes keep this enabled.",
 			"暂无分组，请先加载配置": "No groups available. Load a configuration first.",
 			"监测中":         "Monitoring",
 			"低速阈值（KiB/s）":       "Low speed threshold (KiB/s)",
@@ -44,6 +44,10 @@ func init() {
 			"响应延迟持续超过阈值":                     "Response latency stayed above the threshold",
 			"节点「%s」：%w":                      "Node [%s]: %w",
 			"分组状态已变化，已撤销旧切换任务":               "Group state changed. The previous switching task was cancelled.",
+			"当前成员无法解析到可探测节点，暂不自动切换":           "Current member does not resolve to a probeable node. Automatic switching paused.",
+			"负载均衡分组无单一节点，无法自动切换":             "Load-balance groups have no single node and cannot be monitored for automatic switching.",
+			"当前全局路径未经过此分组":                   "Current global route does not pass through this group.",
+			"当前配置中未找到":                       "Not found in the current profile",
 		}
 	})
 }

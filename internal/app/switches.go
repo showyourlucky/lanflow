@@ -470,8 +470,16 @@ func (s *Service) SetMode(m model.Mode) (err error) {
 	}
 	s.mu.Lock()
 	s.state.st.Mode = m
+	// 模式实际变化时撤销在飞的自动切换任务，避免切往直连再切回后提交过时结果。
+	if m != old {
+		s.resetAutoRunsLocked()
+	}
 	s.mu.Unlock()
-	s.em.emit(TopicStatus, TopicSettings)
+	if m != old {
+		s.em.emit(TopicStatus, TopicSettings, TopicProxies)
+	} else {
+		s.em.emit(TopicStatus, TopicSettings)
+	}
 	s.rebuildRoutes()
 	s.pushAndroidNotification(true)
 	s.pushAndroidExternalState()
