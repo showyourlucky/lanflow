@@ -280,7 +280,11 @@ func (s *Service) refreshProxiesCtx(parent context.Context) {
 	countChanged := visibleGroupCount(snap.Groups) != visibleGroupCount(s.state.proxies.Groups)
 	s.state.proxies = snap
 	s.state.snapPending = false
+	fallbackNotices := s.collectFixedFallbackNoticesLocked(snap, raw)
 	s.mu.Unlock()
+	for _, n := range fallbackNotices {
+		s.notify(n)
+	}
 	if changed {
 		if countChanged {
 			s.em.emit(TopicProxies, TopicStatus)
@@ -292,6 +296,62 @@ func (s *Service) refreshProxiesCtx(parent context.Context) {
 	if changed {
 		s.rebuildRoutes()
 	}
+}
+
+// hasLoadedMembers 判断代理组是否已加载出除占位兜底（COMPATIBLE）之外的实际成员，
+// 用于在 proxy-provider 尚未拉取完成时跳过回退提醒，避免把未就绪占位态误判为不可用回退。
+func hasLoadedMembers(all []string) bool {
+	for _, m := range all {
+		if m != "" && m != "COMPATIBLE" && m != probeGroup {
+			return true
+		}
+	}
+	return false
+}
+
+// collectFixedFallbackNoticesLocked 检测自动选择分组的固定节点是否因不可用而回退到其他节点，
+// 仅在状态首次进入回退（或固定目标变化）时生成应用内 Toast 提醒，避免轮询重复刷屏。
+// 去重表 fixedFallbackNotified 故意跨内核启停生命周期保留（不随 StopCore/StartCore 清空），
+// 仅在有效快照确认恢复、原始内核取消固定、更换固定目标或分组消失时释放；
+// 若原始内核仍保留 Fixed，仅因当前部分成员快照暂缺该节点而被 buildSnapshot 过滤隐藏，则保留去重不误释放。
+func (s *Service) collectFixedFallbackNoticesLocked(snap model.ProxySnapshot, raw map[string]controller.Proxy) []Notice {
+	var notices []Notice
+	seen := make(map[string]bool, len(snap.Groups))
+	for _, g := range snap.Groups {
+		if !g.CanFix() || g.Hidden {
+			continue
+		}
+		seen[g.Name] = true
+		// 内核仍处于未选出/COMPATIBLE 占位态或成员尚未加载完成时，跳过回退提醒且不改动去重表。
+		if g.Now == "" || g.Now == "COMPATIBLE" || !hasLoadedMembers(g.All) {
+			continue
+		}
+		if g.Fixed != "" && g.Fixed != g.Now {
+			if s.state.fixedFallbackNotified == nil {
+				s.state.fixedFallbackNotified = map[string]string{}
+			}
+			if s.state.fixedFallbackNotified[g.Name] != g.Fixed {
+				s.state.fixedFallbackNotified[g.Name] = g.Fixed
+				notices = append(notices, Notice{
+					Kind:   "toast",
+					Title:  i18n.Tf("「%s」固定节点不可用", g.Name),
+					Detail: i18n.Tf("已固定节点「%s」当前不可用，暂自动回退到「%s」。", g.Fixed, g.Now),
+				})
+			}
+		} else if g.Fixed == "" && raw[g.Name].Fixed != "" {
+			// 多 provider 部分成员快照时，buildSnapshot 会暂清展示 Fixed；
+			// 此时原始内核固定目标仍在，不视为恢复或取消，保留既有去重记录。
+			continue
+		} else {
+			delete(s.state.fixedFallbackNotified, g.Name)
+		}
+	}
+	for name := range s.state.fixedFallbackNotified {
+		if !seen[name] {
+			delete(s.state.fixedFallbackNotified, name)
+		}
+	}
+	return notices
 }
 
 // setTesting marks names as being tested (or not) and emits.
