@@ -243,7 +243,8 @@ func (s *Service) storeSettings(old, in model.Settings, running bool) error {
 	// view picked on another page since.
 	in.UI = s.state.settings.UI
 	s.state.settings = copySettings(in)
-	if !reflect.DeepEqual(old.AutoSwitch, in.AutoSwitch) || old.Mode != in.Mode || old.Language != in.Language {
+	if !reflect.DeepEqual(old.AutoSwitch, in.AutoSwitch) || old.Mode != in.Mode || old.Language != in.Language ||
+		strings.TrimSpace(old.DelayURL) != strings.TrimSpace(in.DelayURL) || old.DelayTimeoutMs != in.DelayTimeoutMs {
 		s.resetAutoRunsLocked()
 	}
 	i18n.SetLang(in.Language)

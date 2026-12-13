@@ -43,6 +43,7 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 	retryReason := ""
 	stale := false
 	switched := false
+	deferCheckLow := false // 仅无独立真实错误且属于纯带宽收尾时启用 defer 锁内代次复核，保留控制器与非带宽错误文案
 	download := dispatch.low
 	var probeNode, oldNode string
 	defer func() {
@@ -50,7 +51,7 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 		if s.autoRuns[group] == r {
 			r.busy = false
 			// 纯带宽非切换收尾时在同一把锁内复核代次，避免锁外校验到收尾加锁间隙清除新建窗口或追加冷却。
-			if !stale && !retrySoon && !switched && download && !dispatch.fromLog &&
+			if !stale && !retrySoon && !switched && deferCheckLow &&
 				!s.autoCheckValidLocked(group, r, cfg, probeNode, true, dispatch.lowGen) {
 				stale = true
 			}
@@ -199,14 +200,22 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 		return
 	}
 	if reason == "" {
-		// 带宽下载途中窗口已中断而未确认异常时，按撤销收尾，不清除撤销后新建的 lowSince 也不追加完整冷却。
-		if download && !dispatch.fromLog && !lowStillValid {
-			stale = true
+		// 带宽下载途中窗口已中断而未确认异常时，启用 defer 锁内代次复核，不清除新建 lowSince 也不追加完整冷却。
+		if download && !dispatch.fromLog {
+			deferCheckLow = true
+			if !lowStillValid {
+				stale = true
+			}
 		}
 		return
 	}
 	bandwidthReason := reason == i18n.T("下载速度持续低于阈值")
+	deferCheckLow = bandwidthReason && !dispatch.fromLog
 	for _, node := range s.rankedAutoCandidates(group, cfg.SlowDelayMs) {
+		// 外组选子组且当前实际节点也在外组候选列表中时，跳过该节点避免固定到同一个实际节点。
+		if node == probeNode {
+			continue
+		}
 		if !s.autoCheckValid(group, r, cfg, probeNode, bandwidthReason, dispatch.lowGen) || ctx.Err() != nil {
 			if ctx.Err() == nil {
 				stale = true
@@ -223,6 +232,9 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 			retrySoon = errors.Is(checkErr, errAutoProbeBusy)
 			if retrySoon {
 				retryReason = reason
+			} else {
+				// 候选阶段遇到真实错误（如控制器不可用）时关闭带宽撤销覆写，保留错误文案与正常冷却。
+				deferCheckLow = false
 			}
 			if ctx.Err() == nil {
 				status = checkErr.Error()
@@ -237,6 +249,8 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 				stale = true
 				return
 			}
+			// 控制器提交失败属于真实错误，关闭带宽撤销覆写，保留错误文案与正常冷却。
+			deferCheckLow = false
 			if ctx.Err() == nil {
 				status = err.Error()
 			}
@@ -442,26 +456,31 @@ func (s *Service) autoDownloadWith(ctx context.Context, node string, cfg model.A
 		return 0, fmt.Errorf(i18n.T("节点「%s」：%w"), node, errAutoDownloadCooling)
 	}
 	// 同一个实际节点同时只允许一轮下载测试在飞，其他分组按忙退让以复用本轮结果、避免重复耗流。
-	if s.autoDownloading[node] != nil {
+	if s.autoDownloading[node] != 0 {
 		s.mu.Unlock()
 		return 0, errAutoProbeBusy
 	}
 	if s.autoDownloading == nil {
-		s.autoDownloading = map[string]*struct{}{}
+		s.autoDownloading = map[string]uint64{}
 	}
-	token := new(struct{})
+	s.autoDownloadSeq++
+	token := s.autoDownloadSeq
 	s.autoDownloading[node] = token
 	s.mu.Unlock()
 	result := autoDownloadResult{at: now}
 	defer func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		// 跨代重置后直接退出，绝不误删新一轮同节点的在飞占位，也不写入旧轮结果。
+		if epoch != s.autoEpoch {
+			return
+		}
 		if s.autoDownloading[node] == token {
 			delete(s.autoDownloading, node)
 		}
 		// 手动切换、服务重载或低速窗口恢复撤销的任务不应让其他分组进入下载冷却。
 		// 通道占用不是节点属性，不写进共享缓存，免得其他分组跟着误判。
-		if epoch != s.autoEpoch || ctx.Err() != nil || errors.Is(result.err, errAutoProbeBusy) || errors.Is(result.err, errAutoStale) {
+		if ctx.Err() != nil || errors.Is(result.err, errAutoProbeBusy) || errors.Is(result.err, errAutoStale) {
 			return
 		}
 		if validLocked != nil && !validLocked() {
@@ -540,6 +559,7 @@ func (s *Service) autoCommit(group, node, probeNode string, r *autoSwitchRun, cf
 	s.mu.Lock()
 	if s.autoRuns[group] == r {
 		r.node = node
+		r.probeNode = node
 		r.commitTarget = ""
 		r.unfixPending = false
 		r.unfixAfterSeq = 0

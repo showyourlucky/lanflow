@@ -72,6 +72,7 @@ type autoSwitchRun struct {
 	busy, errorPending, logPending               bool
 	logSeq                                       uint64 // 每次收到匹配的拨号失败日志时递增，防止旧任务收尾覆盖更晚到达的日志事件
 	status                                       string
+	probeNode                                    string // 最近观察到的实际探测节点，子组换点或失效时中断低速窗口并递代
 	retryReason                                  string
 	retryProbeNode                               string // 与 retryReason 绑定的确认时实际探测节点，防止子组换点后沿用旧故障
 	lastDownloadProbeNode                        string // 与 lastDownload 绑定的实际探测节点，子组换点后清空旧节点组内配额
@@ -256,21 +257,29 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 			}
 			s.autoRuns[g.Name] = r
 		}
-		// 嵌套子组实际节点变化时统一清空旧节点下载配额与旧故障重试原因（保留旧节点的共享下载缓存）。
-		if r.lastDownloadProbeNode != "" || (r.retryReason != "" && r.retryProbeNode != "") {
-			curProbe, ok := resolveAutoProbeNodeLocked(s.state.proxies, g.Now)
-			if r.lastDownloadProbeNode != "" && (!ok || curProbe != r.lastDownloadProbeNode) {
-				r.lastDownload = time.Time{}
-				r.lastDownloadProbeNode = ""
-			}
-			if r.retryReason != "" && r.retryProbeNode != "" && (!ok || curProbe != r.retryProbeNode) {
-				r.retryReason = ""
-				r.retryProbeNode = ""
-				r.lastDownload = time.Time{}
-				r.lastDownloadProbeNode = ""
-				if !r.logPending {
-					r.errorPending = false
-				}
+		// 嵌套子组实际节点变化或失去单一可解析节点时：中断低速窗口并递代，
+		// 同时清空旧节点组内下载配额与旧故障重试原因（保留旧节点的共享下载缓存）。
+		curProbe, probeOK := resolveAutoProbeNodeLocked(s.state.proxies, g.Now)
+		if r.probeNode != "" && (!probeOK || curProbe != r.probeNode) {
+			r.lowSince = time.Time{}
+			r.lowGen++
+		}
+		if probeOK {
+			r.probeNode = curProbe
+		} else {
+			r.probeNode = ""
+		}
+		if r.lastDownloadProbeNode != "" && (!probeOK || curProbe != r.lastDownloadProbeNode) {
+			r.lastDownload = time.Time{}
+			r.lastDownloadProbeNode = ""
+		}
+		if r.retryReason != "" && r.retryProbeNode != "" && (!probeOK || curProbe != r.retryProbeNode) {
+			r.retryReason = ""
+			r.retryProbeNode = ""
+			r.lastDownload = time.Time{}
+			r.lastDownloadProbeNode = ""
+			if !r.logPending {
+				r.errorPending = false
 			}
 		}
 		low := r.observe(now, g, conns, cfg)

@@ -705,6 +705,16 @@ type autoCtrlHook struct {
 	onUnfix   func(group string) error
 	onProxies func() (map[string]controller.Proxy, error)
 	onPatch   func(p controller.ConfigPatch) error
+	onVersion func() error
+}
+
+func (c *autoCtrlHook) Version(ctx context.Context) (string, error) {
+	if c.onVersion != nil {
+		if err := c.onVersion(); err != nil {
+			return "", err
+		}
+	}
+	return c.fakeCtrl.Version(ctx)
 }
 
 func (c *autoCtrlHook) SelectProxy(ctx context.Context, group, name string) error {
@@ -2410,4 +2420,234 @@ func TestAutoSwitchRecheckResetEmitsProxiesOnce(t *testing.T) {
 	if emits.Load() != 1 {
 		t.Fatalf("无运行记录时重置不应重复发 TopicProxies，实际 %d 次", emits.Load())
 	}
+}
+
+// 守门（第 5 轮 AS-014）：跨代重置后，旧下载轮次收尾不得误删新一轮同节点占位，也不得写回旧缓存。
+func TestAutoSwitchDownloadResetDoesNotClearNewEpochToken(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h, cfg, _ := autoHarness(t, func(_ *harness, w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/file" {
+			close(entered)
+			<-release
+			_, _ = w.Write(make([]byte, autoDownloadBytes))
+			return
+		}
+		w.WriteHeader(204)
+	})
+	cfg.DownloadCount = 1
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.s.autoDownload(h.s.rootCtx, "香港 01", cfg)
+		done <- err
+	}()
+	<-entered
+
+	// 旧下载在飞期间发生重置并登记新一轮同节点占位。
+	h.s.mu.Lock()
+	h.s.resetAutoRunsLocked()
+	h.s.autoDownloadSeq++
+	newToken := h.s.autoDownloadSeq
+	h.s.autoDownloading = map[string]uint64{"香港 01": newToken}
+	h.s.mu.Unlock()
+
+	close(release)
+	<-done
+
+	h.s.mu.RLock()
+	gotToken := h.s.autoDownloading["香港 01"]
+	_, cached := h.s.autoDownloads["香港 01"]
+	h.s.mu.RUnlock()
+	if gotToken != newToken {
+		t.Fatalf("跨代重置后旧下载收尾不得删除新代占位：got=%d want=%d", gotToken, newToken)
+	}
+	if cached {
+		t.Fatal("跨代重置后旧下载结果不得写回新代共享缓存")
+	}
+}
+
+// 守门（第 5 轮 AS-018）：子组实际节点切换时，外组立即中断低速窗口并递增 lowGen，阻断旧带宽窗口延续。
+func TestAutoSwitchSubgroupChangeResetsLowWindow(t *testing.T) {
+	h, cfg, _ := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	raw := map[string]controller.Proxy{
+		"外组":       {Name: "外组", Type: "Selector", Now: "子组", All: []string{"子组", "东京 03"}},
+		"子组":       {Name: "子组", Type: "Selector", Now: "香港 01", All: []string{"香港 01", "新加坡 04"}},
+		"香港 01":    {Name: "香港 01", Type: "Shadowsocks"},
+		"东京 03":    {Name: "东京 03", Type: "Shadowsocks"},
+		"新加坡 04":   {Name: "新加坡 04", Type: "Shadowsocks"},
+		probeGroup: {Name: probeGroup, Type: "Selector", Now: "香港 01", All: []string{"香港 01", "东京 03", "新加坡 04"}},
+	}
+	h.ctrl.mu.Lock()
+	h.ctrl.proxies = raw
+	h.ctrl.mu.Unlock()
+	cfg.Groups = []string{"外组"}
+	now := time.Now()
+	h.s.mu.Lock()
+	h.s.state.settings.AutoSwitch = cfg
+	h.s.state.proxies = buildSnapshot(raw, nil, "外组")
+	r := &autoSwitchRun{node: "子组", probeNode: "香港 01", lowSince: now.Add(-15 * time.Second), lastSample: now.Add(-time.Second)}
+	h.s.autoRuns = map[string]*autoSwitchRun{"外组": r}
+	lowGenBefore := r.lowGen
+	h.s.mu.Unlock()
+
+	// 用户将子组切到新加坡 04，随后收到空连接帧或旧连接帧时应立即断窗并递代。
+	if err := h.s.SelectProxy("子组", "新加坡 04"); err != nil {
+		t.Fatalf("子组切换失败：%v", err)
+	}
+	h.s.mu.Lock()
+	h.s.autoObserveLocked(now, nil)
+	lowSinceAfter := r.lowSince
+	lowGenAfter := r.lowGen
+	probeAfter := r.probeNode
+	h.s.mu.Unlock()
+
+	if !lowSinceAfter.IsZero() || lowGenAfter <= lowGenBefore || probeAfter != "新加坡 04" {
+		t.Fatalf("子组换点后外组应中断低速窗口并递代：lowSince=%v lowGen=%d->%d probe=%q", lowSinceAfter, lowGenBefore, lowGenAfter, probeAfter)
+	}
+}
+
+// 守门（第 5 轮 AS-019）：外组选择子组且子组当前实际节点也在外组候选列表中时，不得把当前实际节点当作备用节点固定。
+func TestAutoSwitchSkipsCurrentResolvedProbeNodeAsCandidate(t *testing.T) {
+	var confirmDone atomic.Bool
+	h, cfg, _ := autoHarness(t, func(h *harness, w http.ResponseWriter, _ *http.Request) {
+		h.ctrl.mu.Lock()
+		node := h.ctrl.proxies[probeGroup].Now
+		h.ctrl.mu.Unlock()
+		// 确认阶段让香港 01 失败一次后立刻恢复，若未跳过 probeNode 就会把外组固定到香港 01。
+		if node == "香港 01" && !confirmDone.Load() {
+			autoFailConnection(w)
+			return
+		}
+		if node == "东京 03" {
+			autoFailConnection(w)
+			return
+		}
+		w.WriteHeader(204)
+	})
+	raw := map[string]controller.Proxy{
+		"外组":       {Name: "外组", Type: "Selector", Now: "子组", All: []string{"子组", "香港 01", "东京 03"}},
+		"子组":       {Name: "子组", Type: "Selector", Now: "香港 01", All: []string{"香港 01"}},
+		"香港 01":    {Name: "香港 01", Type: "Shadowsocks"},
+		"东京 03":    {Name: "东京 03", Type: "Shadowsocks"},
+		probeGroup: {Name: probeGroup, Type: "Selector", Now: "香港 01", All: []string{"香港 01", "东京 03"}},
+	}
+	h.ctrl.mu.Lock()
+	h.ctrl.proxies = raw
+	h.ctrl.mu.Unlock()
+	cfg.Groups = []string{"外组"}
+	r := &autoSwitchRun{node: "子组", busy: true, retryReason: "多个测试地址连续连接失败", retryProbeNode: "香港 01"}
+	h.s.mu.Lock()
+	h.s.state.settings.AutoSwitch = cfg
+	h.s.state.proxies = buildSnapshot(raw, nil, "外组")
+	h.s.autoRuns = map[string]*autoSwitchRun{"外组": r}
+	h.s.mu.Unlock()
+	confirmDone.Store(true)
+
+	h.s.autoCheck("外组", r, cfg, false)
+	h.ctrl.mu.Lock()
+	got := h.ctrl.proxies["外组"].Now
+	h.ctrl.mu.Unlock()
+	if got != "子组" {
+		t.Fatalf("外组不应把当前子组实际节点香港 01 当作备用节点固定：当前=%q", got)
+	}
+}
+
+// 守门（第 5 轮 AS-020）：仅修改主测速地址 DelayURL 时，也必须重置旧自动切换运行记录与旧故障原因。
+func TestAutoSwitchDelayURLChangeResetsRuns(t *testing.T) {
+	h, _, r := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	var cancelled atomic.Bool
+	h.s.mu.Lock()
+	old := copySettings(h.s.state.settings)
+	r.cancel = func() { cancelled.Store(true) }
+	r.retryReason = "多个测试地址连续连接失败"
+	h.s.mu.Unlock()
+
+	next := copySettings(old)
+	next.DelayURL = "https://example.org/generate_204"
+	if err := h.s.storeSettings(old, next, true); err != nil {
+		t.Fatalf("保存 DelayURL 失败：%v", err)
+	}
+	if !cancelled.Load() {
+		t.Fatal("修改 DelayURL 后应取消在飞自动切换任务")
+	}
+	h.s.mu.RLock()
+	empty := len(h.s.autoRuns) == 0
+	h.s.mu.RUnlock()
+	if !empty {
+		t.Fatal("修改 DelayURL 后应清空旧 autoRuns")
+	}
+}
+
+// 守门（第 5 轮 AS-021）：带宽轮次中途窗口恢复时，控制器真实错误与非带宽候选全败收尾仍须保留错误文案与正常冷却。
+func TestAutoSwitchDeferPreservesRealErrorsWhenBandwidthRecovers(t *testing.T) {
+	t.Run("控制器真实错误保留错误文案与完整冷却", func(t *testing.T) {
+		h, cfg, r := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+		now := time.Now()
+		h.s.mu.Lock()
+		r.lowSince = now.Add(-30 * time.Second)
+		r.cooldown = now.Add(-time.Second)
+		h.s.mu.Unlock()
+
+		// 控制器 Version 报错前先注入业务高速恢复，递增 lowGen。
+		h.s.d.ctrl = &autoCtrlHook{
+			fakeCtrl: h.ctrl,
+			onVersion: func() error {
+				fast := []model.Connection{{Download: 4096, DownSpeed: int64(cfg.LowSpeedKiB)*1024 + 1024, Chains: []string{"自动选择", "香港 01"}}}
+				h.s.mu.Lock()
+				h.s.autoObserveLocked(now, fast)
+				h.s.mu.Unlock()
+				return errors.New("ctrl down")
+			},
+		}
+		h.s.autoCheck("自动选择", r, cfg, true)
+
+		h.s.mu.RLock()
+		status := r.status
+		cd := r.cooldown
+		h.s.mu.RUnlock()
+		if !strings.Contains(status, "ctrl down") {
+			t.Fatalf("控制器真实错误应保留错误文案，实际：%q", status)
+		}
+		if time.Until(cd) < 10*time.Second {
+			t.Fatalf("控制器真实错误应追加完整冷却，实际剩余：%v", time.Until(cd))
+		}
+	})
+
+	t.Run("非带宽失败候选全败保留收尾文案与完整冷却", func(t *testing.T) {
+		var injected atomic.Bool
+		var h *harness
+		var cfg model.AutoSwitchSettings
+		var r *autoSwitchRun
+		h, cfg, r = autoHarness(t, func(h *harness, w http.ResponseWriter, _ *http.Request) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			if node == "东京 03" && injected.CompareAndSwap(false, true) {
+				fast := []model.Connection{{Download: 4096, DownSpeed: int64(cfg.LowSpeedKiB)*1024 + 1024, Chains: []string{"自动选择", "香港 01"}}}
+				h.s.mu.Lock()
+				h.s.autoObserveLocked(time.Now(), fast)
+				h.s.mu.Unlock()
+			}
+			autoFailConnection(w)
+		})
+		now := time.Now()
+		h.s.mu.Lock()
+		r.lowSince = now.Add(-30 * time.Second)
+		r.cooldown = now.Add(-time.Second)
+		h.s.mu.Unlock()
+
+		h.s.autoCheck("自动选择", r, cfg, true)
+
+		h.s.mu.RLock()
+		status := r.status
+		cd := r.cooldown
+		h.s.mu.RUnlock()
+		if !strings.Contains(status, "没有检测通过的备用节点") {
+			t.Fatalf("非带宽原因候选全败应保留收尾文案，实际：%q", status)
+		}
+		if time.Until(cd) < 10*time.Second {
+			t.Fatalf("非带宽原因候选全败应追加完整冷却，实际剩余：%v", time.Until(cd))
+		}
+	})
 }
