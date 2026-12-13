@@ -61,6 +61,7 @@ type Service struct {
 	autoFaults       map[string]time.Time // 仅记录当前节点被主动确认异常的时间，跨组共享。
 	autoHistorySince time.Time            // 网络或配置变化后，不再采用核心保留的旧延迟。
 	autoEpoch        uint64               // 重置后旧下载结果不得写回新一轮缓存。
+	proxyRefreshSeq  uint64               // 代理快照刷新发起序号，供取消固定回填区分先后（由 mu 保护）。
 
 	// settingsMu serializes settings.json writes with the snapshot they
 	// write (persistSettings); taken before mu, never while mu is held.
@@ -990,17 +991,25 @@ func (s *Service) Proxies() model.ProxySnapshot {
 	for i := range out.Groups {
 		g := out.Groups[i]
 		if slices.Contains(s.state.settings.AutoSwitch.Groups, g.Name) {
-			// 默认状态如实区分无法按单节点监测的负载均衡组与不在全局选择链上的分组。
-			base := i18n.T("监测中")
-			if g.Type == model.GroupLoadBalance && g.Now == "" {
-				base = i18n.T("负载均衡分组无单一节点，无法自动切换")
-			} else if globalOK && !onGlobal[g.Name] {
-				base = i18n.T("当前全局路径未经过此分组")
-			}
-			out.Groups[i].AutoSwitchStatus = base
-			if r := s.autoRuns[g.Name]; r != nil && r.status != "" && r.status != i18n.T("监测中") {
-				if !(r.status == i18n.T("手动操作后冷却中") && !now.Before(r.cooldown)) {
-					out.Groups[i].AutoSwitchStatus = r.status
+			// 默认状态如实区分直连暂停、负载均衡无单一节点与不在全局选择链上的分组。
+			if s.state.settings.Mode == model.ModeDirect {
+				out.Groups[i].AutoSwitchStatus = i18n.T("直连模式不自动切换")
+			} else {
+				base := i18n.T("监测中")
+				outsideGlobal := globalOK && !onGlobal[g.Name]
+				if g.Type == model.GroupLoadBalance && g.Now == "" {
+					base = i18n.T("负载均衡分组无单一节点，无法自动切换")
+				} else if outsideGlobal {
+					base = i18n.T("当前全局路径未经过此分组")
+				}
+				out.Groups[i].AutoSwitchStatus = base
+				// 确定不在全局路径上时优先展示路径说明，避免陈旧切换结果遮盖；其余场景保留运行状态。
+				if !outsideGlobal {
+					if r := s.autoRuns[g.Name]; r != nil && r.status != "" && r.status != i18n.T("监测中") {
+						if !(r.status == i18n.T("手动操作后冷却中") && !now.Before(r.cooldown)) {
+							out.Groups[i].AutoSwitchStatus = r.status
+						}
+					}
 				}
 			}
 		}
@@ -1011,7 +1020,7 @@ func (s *Service) Proxies() model.ProxySnapshot {
 }
 
 // globalRouteGroups 沿 GLOBAL 的当前选择追踪全局模式实际经过的分组集合。
-// 找不到 GLOBAL 或尚未选中成员时返回 false，避免在快照缺失时做绝对判断。
+// 仅在追踪到可识别的具体终点时返回 true；找不到 GLOBAL、中间组无单一选择、环路或超过 16 层上限时均返回 false。
 func globalRouteGroups(groups []model.ProxyGroup) (map[string]bool, bool) {
 	byName := make(map[string]model.ProxyGroup, len(groups))
 	for _, g := range groups {
@@ -1023,15 +1032,18 @@ func globalRouteGroups(groups []model.ProxyGroup) (map[string]bool, bool) {
 	}
 	onPath := map[string]bool{"GLOBAL": true}
 	cur := g.Now
-	for i := 0; i < 16 && cur != ""; i++ {
+	for i := 0; i < 16; i++ {
+		if cur == "" || onPath[cur] {
+			return nil, false
+		}
 		next, isGroup := byName[cur]
-		if !isGroup || onPath[cur] {
-			break
+		if !isGroup {
+			return onPath, true
 		}
 		onPath[cur] = true
 		cur = next.Now
 	}
-	return onPath, true
+	return nil, false
 }
 
 func copySnapshot(p model.ProxySnapshot) model.ProxySnapshot {

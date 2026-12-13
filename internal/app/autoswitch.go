@@ -64,12 +64,16 @@ func normalizeAutoSwitch(c model.AutoSwitchSettings) model.AutoSwitchSettings {
 type autoSwitchRun struct {
 	node                                         string
 	commitTarget                                 string // autoCommit 提交期间的目标节点，防止快照回调误判外部变更
-	unfixPending                                 bool   // 仅标识取消固定后等待首次有效快照回填实际节点
-	lowGen                                       uint64 // 低速窗口中断或业务恢复时递增，用于阻止带宽旧任务提交
+	unfixPending                                 bool   // 仅标识取消固定后等待本次操作之后首次有效代理刷新回填
+	unfixAfterSeq                                uint64 // 取消固定时记录的刷新序号基线，拒绝更早发出的刷新覆盖
+	unfixOrig                                    string // 取消固定前的旧成员名；若首次刷新仍为旧值，冷却期内允许后续有效刷新修正
+	lowGen                                       uint64 // 低速窗口中断或业务恢复时递增，用于阻止带宽旧任务继续下载与提交
 	lowSince, lastSample, cooldown, lastDownload time.Time
-	busy, errorPending                           bool
+	busy, errorPending, logPending               bool
+	logSeq                                       uint64 // 每次收到匹配的拨号失败日志时递增，防止旧任务收尾覆盖更晚到达的日志事件
 	status                                       string
 	retryReason                                  string
+	retryProbeNode                               string // 与 retryReason 绑定的确认时实际探测节点，防止子组换点后沿用旧故障
 	cancel                                       context.CancelFunc
 }
 
@@ -80,10 +84,8 @@ type autoDownloadResult struct {
 }
 
 // observe 只观察当前节点的真实业务连接；低流量从不直接执行切换。
+// 成员变化时的取消旧任务与替换指针由 autoObserveLocked 统一负责，此处不再原地覆写。
 func (r *autoSwitchRun) observe(now time.Time, g model.ProxyGroup, conns []model.Connection, cfg model.AutoSwitchSettings) bool {
-	if r.node != g.Now {
-		*r = autoSwitchRun{node: g.Now, cooldown: now.Add(time.Duration(cfg.CooldownSeconds) * time.Second)}
-	}
 	if !r.lastSample.IsZero() && now.Sub(r.lastSample) > 15*time.Second {
 		if !r.lowSince.IsZero() {
 			r.lowSince = time.Time{}
@@ -118,6 +120,7 @@ func (r *autoSwitchRun) observe(now time.Time, g model.ProxyGroup, conns []model
 				r.errorPending = false
 			}
 			r.retryReason = ""
+			r.retryProbeNode = ""
 		}
 		return false
 	}
@@ -185,17 +188,19 @@ func (s *Service) rankedAutoCandidates(group string, maxDelay int) []string {
 }
 
 // autoObserveLocked 在连接快照更新时运行，不增加定时网络请求；调用方持有 mu。
-func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) {
+// 返回值表示本帧是否有手动冷却首次到期需要合并发送一次 TopicProxies，通知远端缓存刷新。
+func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) bool {
 	if s.state.st.Core != model.CoreRunning || s.state.settings.Mode == model.ModeDirect {
-		return
+		return false
 	}
 	cfg := s.state.settings.AutoSwitch
 	if len(cfg.Groups) == 0 {
-		return
+		return false
 	}
 	if s.autoRuns == nil {
 		s.autoRuns = map[string]*autoSwitchRun{}
 	}
+	emitProxies := false
 	for _, g := range s.state.proxies.Groups {
 		if !slices.Contains(cfg.Groups, g.Name) {
 			continue
@@ -205,10 +210,19 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) {
 		if r != nil && r.commitTarget != "" && (g.Now == r.node || g.Now == r.commitTarget) {
 			continue
 		}
-		// 取消固定后若刷新尚未拿到新成员，仅在首次有效快照上回填节点名，保留原冷却与状态。
-		if r != nil && r.unfixPending && g.Now != "" {
-			r.node = g.Now
-			r.unfixPending = false
+		// 取消固定后尚未收到有效代理刷新前，普通连接帧跳过该记录，避免旧代理快照提前消耗标记。
+		if r != nil && r.unfixPending {
+			continue
+		}
+		// 取消固定后若首次刷新仍返回旧成员，原冷却到期后结束修正期并恢复正常观察。
+		if r != nil && r.unfixAfterSeq > 0 && !now.Before(r.cooldown) {
+			r.unfixAfterSeq = 0
+			r.unfixOrig = ""
+		}
+		// 手动冷却首次到期时清除状态并标记发送一次 TopicProxies，避免分体窗口远端缓存滞留。
+		if r != nil && r.status == i18n.T("手动操作后冷却中") && !now.Before(r.cooldown) {
+			r.status = i18n.T("监测中")
+			emitProxies = true
 		}
 		if r == nil || r.node != g.Now {
 			if r != nil && r.cancel != nil {
@@ -221,24 +235,43 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) {
 			s.autoRuns[g.Name] = r
 		}
 		low := r.observe(now, g, conns, cfg)
+		// 嵌套子组实际节点变化后丢弃旧重试原因与旧节点配额；若无独立新日志事件则不再触发旧重试。
+		if r.retryReason != "" && r.retryProbeNode != "" {
+			if curProbe, ok := resolveAutoProbeNodeLocked(s.state.proxies, g.Now); !ok || curProbe != r.retryProbeNode {
+				r.retryReason = ""
+				r.retryProbeNode = ""
+				r.lastDownload = time.Time{}
+				if !r.logPending {
+					r.errorPending = false
+				}
+			}
+		}
 		fromError := r.errorPending && !r.busy && !now.Before(r.cooldown)
-		// 带宽备用重试沿用业务连接门槛；空闲时保留待重试状态但不发送下载请求。
-		if r.retryReason == i18n.T("下载速度持续低于阈值") && r.lowSince.IsZero() {
+		// 带宽备用重试沿用业务连接门槛；空闲时保留待重试状态但不发送下载请求（新拨号日志不受此限）。
+		if r.retryReason == i18n.T("下载速度持续低于阈值") && r.lowSince.IsZero() && !r.logPending {
 			fromError = false
 		}
 		if !low && !fromError {
 			continue
 		}
+		// 在调度锁内捕获低速代次与日志序号随任务传递，避免派发到任务取锁间隙的恢复或新日志被漏检。
+		startLowGen := r.lowGen
+		startLogSeq := r.logSeq
 		r.busy = true
 		r.errorPending = false
+		r.logPending = false
 		r.status = i18n.T("正在确认节点状态")
 		name := g.Name
-		s.goBackground(func() { s.autoCheck(name, r, cfg, low) })
+		s.goBackground(func() { s.autoCheckWith(name, r, cfg, low, startLowGen, startLogSeq) })
 	}
+	return emitProxies
 }
 
 // autoLogLocked 仅接受带明确 group[node] 归属的拨号失败，普通日志不会触发探测。
 func (s *Service) autoLogLocked(level, payload string) {
+	if s.state.st.Core != model.CoreRunning || s.state.settings.Mode == model.ModeDirect {
+		return
+	}
 	if level != "warning" && level != "error" {
 		return
 	}
@@ -256,11 +289,64 @@ func (s *Service) autoLogLocked(level, payload string) {
 			s.autoRuns = map[string]*autoSwitchRun{}
 		}
 		r := s.autoRuns[g.Name]
+		// 节点已变化、待回填或正处于提交窗口时，不污染旧记录。
+		if r != nil && (r.node != g.Now || r.commitTarget != "" || r.unfixPending) {
+			continue
+		}
 		if r == nil {
 			r = &autoSwitchRun{node: g.Now}
 			s.autoRuns[g.Name] = r
 		}
+		// 真实拨号失败必须清除残留的旧带宽重试原因，避免空闲屏障吞掉故障或跳过连接确认。
+		if r.retryReason == i18n.T("下载速度持续低于阈值") {
+			r.retryReason = ""
+			r.retryProbeNode = ""
+		}
 		r.errorPending = true
+		r.logPending = true
+		r.logSeq++
+	}
+}
+
+// backfillUnfixAutoRunsLocked 仅接受取消固定之后发起并成功落地的代理刷新来回填成员，
+// 防止更早发出的刷新覆盖；若首次刷新仍返回旧成员，允许在原冷却期内由后续有效刷新修正而不重起冷却。
+func (s *Service) backfillUnfixAutoRunsLocked(reqSeq uint64) {
+	if len(s.autoRuns) == 0 {
+		return
+	}
+	now := s.d.now()
+	byName := make(map[string]string, len(s.state.proxies.Groups))
+	for _, g := range s.state.proxies.Groups {
+		byName[g.Name] = g.Now
+	}
+	for group, r := range s.autoRuns {
+		if r == nil || r.unfixAfterSeq == 0 || reqSeq <= r.unfixAfterSeq {
+			continue
+		}
+		cur := byName[group]
+		if r.unfixPending {
+			if cur == "" {
+				continue
+			}
+			r.node = cur
+			r.unfixPending = false
+			if cur != r.unfixOrig {
+				r.unfixAfterSeq = 0
+				r.unfixOrig = ""
+			}
+			continue
+		}
+		// 首次有效刷新仍返回旧成员：冷却期内若后续有效刷新出现新成员则原地修正，冷却到期则结束修正期。
+		if !now.Before(r.cooldown) {
+			r.unfixAfterSeq = 0
+			r.unfixOrig = ""
+			continue
+		}
+		if cur != "" && cur != r.unfixOrig {
+			r.node = cur
+			r.unfixAfterSeq = 0
+			r.unfixOrig = ""
+		}
 	}
 }
 

@@ -47,6 +47,9 @@ func init() {
 			"当前成员无法解析到可探测节点，暂不自动切换":           "Current member does not resolve to a probeable node. Automatic switching paused.",
 			"负载均衡分组无单一节点，无法自动切换":             "Load-balance groups have no single node and cannot be monitored for automatic switching.",
 			"当前全局路径未经过此分组":                   "Current global route does not pass through this group.",
+			"直连模式不自动切换":                       "Automatic switching is paused in Direct mode.",
+			"范围 1–4999 毫秒；单地址 5 秒超时按连接失败计":   "Range 1-4999 ms; a 5 s per-URL timeout counts as a connection failure.",
+			"当前已保存的值达到或超过 5000 毫秒请求超时，超时会按连接失败计，请调整为 1–4999": "The saved value meets or exceeds the 5000 ms request timeout (timeouts count as connection failures). Adjust it to 1-4999.",
 			"当前配置中未找到":                       "Not found in the current profile",
 		}
 	})

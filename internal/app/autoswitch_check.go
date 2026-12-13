@@ -17,28 +17,56 @@ var errAutoDownloadCooling = i18n.Error("下载检测冷却中")
 // 探测通道被其他动作占用时让出本轮，随业务快照重试，不惩罚节点。
 var errAutoProbeBusy = i18n.Error("其他检测占用通道，稍后重试")
 
+// 分组状态或低速窗口变化时撤销旧切换任务，区分于真实控制器错误。
+var errAutoStale = i18n.Error("分组状态已变化，已撤销旧切换任务")
+
 // autoCheck 仅由业务异常启动；复用独立通道，忙时放弃本轮而不惩罚节点。
 func (s *Service) autoCheck(group string, r *autoSwitchRun, cfg model.AutoSwitchSettings, download bool) {
+	s.mu.RLock()
+	var lowGen, startLogSeq uint64
+	if r != nil {
+		lowGen = r.lowGen
+		startLogSeq = r.logSeq
+	}
+	s.mu.RUnlock()
+	s.autoCheckWith(group, r, cfg, download, lowGen, startLogSeq)
+}
+
+func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSwitchSettings, download bool, lowGen, startLogSeq uint64) {
 	status := i18n.T("监测中")
 	retrySoon := false
 	retryReason := ""
+	stale := false
+	var probeNode, oldNode string
 	defer func() {
 		s.mu.Lock()
 		if s.autoRuns[group] == r {
 			r.busy = false
-			r.status = status
-			if retrySoon {
-				r.cooldown = s.d.now().Add(2 * time.Second)
-				// 候选阶段遇忙时保留已确认原因与短重试标记，避免退化回 5 分钟下载配额。
-				if retryReason != "" {
-					r.retryReason = retryReason
-					r.errorPending = true
-				} else {
-					r.errorPending = !download
-				}
+			if stale {
+				// 状态撤销（如低速窗口恢复）仅结束忙态并恢复中性文案，不清撤销后新建立的低速窗口，也不追加完整冷却。
+				r.status = i18n.T("监测中")
 			} else {
-				r.lowSince = time.Time{}
-				r.cooldown = s.d.now().Add(time.Duration(cfg.CooldownSeconds) * time.Second)
+				r.status = status
+				if retrySoon {
+					r.cooldown = s.d.now().Add(2 * time.Second)
+					// 候选阶段遇忙时在同一把锁内复核指针+实际节点+代次，且不得覆盖更晚到达的拨号失败日志。
+					if retryReason != "" {
+						if s.autoCheckValidLocked(group, r, cfg, probeNode, retryReason == i18n.T("下载速度持续低于阈值"), lowGen) {
+							if r.logSeq == startLogSeq {
+								r.retryReason = retryReason
+								r.retryProbeNode = probeNode
+								r.errorPending = true
+							}
+						} else {
+							r.status = i18n.T("监测中")
+						}
+					} else if r.logSeq == startLogSeq {
+						r.errorPending = !download
+					}
+				} else {
+					r.lowSince = time.Time{}
+					r.cooldown = s.d.now().Add(time.Duration(cfg.CooldownSeconds) * time.Second)
+				}
 			}
 		}
 		s.mu.Unlock()
@@ -54,17 +82,29 @@ func (s *Service) autoCheck(group string, r *autoSwitchRun, cfg model.AutoSwitch
 	defer cancel()
 	s.mu.Lock()
 	current := s.autoCurrentLocked(group, r, cfg)
-	var probeNode string
 	var probeOK bool
-	var lowGen uint64
+	var reason string
 	if current {
 		r.cancel = cancel
-		lowGen = r.lowGen
+		oldNode = r.node
 		probeNode, probeOK = resolveAutoProbeNodeLocked(s.state.proxies, r.node)
+		// 启动前若子组已切换实际节点，丢弃旧原因与旧节点配额，防止跳过新节点健康确认。
+		if r.retryReason != "" && r.retryProbeNode != "" && (!probeOK || r.retryProbeNode != probeNode) {
+			r.retryReason = ""
+			r.retryProbeNode = ""
+			r.lastDownload = time.Time{}
+		}
+		reason = r.retryReason
 	}
-	reason := r.retryReason
+	// 派发到任务取锁期间若带宽低速窗口已恢复，直接撤销本轮，避免对失效窗口继续探测或下载。
+	bandwidthStart := download || reason == i18n.T("下载速度持续低于阈值")
+	lowValid := !bandwidthStart || r.lowGen == lowGen
 	s.mu.Unlock()
 	if !current {
+		return
+	}
+	if !lowValid {
+		stale = true
 		return
 	}
 	if !probeOK {
@@ -72,11 +112,14 @@ func (s *Service) autoCheck(group string, r *autoSwitchRun, cfg model.AutoSwitch
 		return
 	}
 	s.em.emit(TopicProxies)
+	validDownload := func() bool {
+		return ctx.Err() == nil && s.autoCheckValid(group, r, cfg, probeNode, true, lowGen)
+	}
 	var err error
 	var usedDownload bool
 	confirming := reason == ""
 	if confirming {
-		reason, usedDownload, err = s.autoConfirm(ctx, probeNode, cfg, download)
+		reason, usedDownload, err = s.autoConfirm(ctx, probeNode, cfg, download, validDownload)
 	}
 	// 仅在本轮确实使用或复用了有效带宽结果时才更新本组 5 分钟配额，错误缓存不占位。
 	s.mu.Lock()
@@ -94,6 +137,15 @@ func (s *Service) autoCheck(group string, r *autoSwitchRun, cfg model.AutoSwitch
 	}
 	s.mu.Unlock()
 	if err != nil {
+		if errors.Is(err, errAutoStale) {
+			stale = true
+			return
+		}
+		// 共享下载冷却属于防刷流保护让出，不写故障级 Warning、不设短重试、不改变配额。
+		if errors.Is(err, errAutoDownloadCooling) {
+			status = i18n.T("下载检测冷却中")
+			return
+		}
 		// 通道被占用或任务主动撤销均不视为故障：让出本轮或静默结束，避免刷警告日志。
 		retrySoon = errors.Is(err, errAutoProbeBusy)
 		if ctx.Err() == nil {
@@ -110,10 +162,17 @@ func (s *Service) autoCheck(group string, r *autoSwitchRun, cfg model.AutoSwitch
 	bandwidthReason := reason == i18n.T("下载速度持续低于阈值")
 	for _, node := range s.rankedAutoCandidates(group, cfg.SlowDelayMs) {
 		if !s.autoCheckValid(group, r, cfg, probeNode, bandwidthReason, lowGen) || ctx.Err() != nil {
+			if ctx.Err() == nil {
+				stale = true
+			}
 			return
 		}
-		ok, checkErr := s.autoCandidate(ctx, node, cfg, bandwidthReason)
+		ok, checkErr := s.autoCandidateWith(ctx, node, cfg, bandwidthReason, validDownload)
 		if checkErr != nil {
+			if errors.Is(checkErr, errAutoStale) {
+				stale = true
+				return
+			}
 			// 通道占用只是退让并保留已确认原因；任务取消则静默结束。
 			retrySoon = errors.Is(checkErr, errAutoProbeBusy)
 			if retrySoon {
@@ -127,29 +186,37 @@ func (s *Service) autoCheck(group string, r *autoSwitchRun, cfg model.AutoSwitch
 		if !ok {
 			continue
 		}
-		old := r.node
 		if err := s.autoCommit(group, node, probeNode, r, cfg, bandwidthReason, lowGen); err != nil {
+			if errors.Is(err, errAutoStale) {
+				stale = true
+				return
+			}
 			if ctx.Err() == nil {
 				status = err.Error()
 			}
 			return
 		}
 		status = fmt.Sprintf(i18n.T("已切换至 %s：%s"), node, reason)
-		s.alog.Infof(i18n.T("分组「%s」自动固定切换：%s → %s，原因：%s"), group, old, node, reason)
+		s.alog.Infof(i18n.T("分组「%s」自动固定切换：%s → %s，原因：%s"), group, oldNode, node, reason)
 		s.autoNotify(group, node, reason)
 		return
 	}
-	// 带宽异常在候选验证期间若业务已恢复或空闲，不再保留重试原因。
-	if !s.autoCheckValid(group, r, cfg, probeNode, bandwidthReason, lowGen) || ctx.Err() != nil {
+	// 候选全部失败时在同一把锁内复核指针、实际节点与低速代次，且不得覆盖更晚到达的拨号失败日志。
+	s.mu.Lock()
+	valid := ctx.Err() == nil && s.autoCheckValidLocked(group, r, cfg, probeNode, bandwidthReason, lowGen)
+	if valid && r.logSeq == startLogSeq {
+		r.errorPending = true
+		r.retryReason = reason
+		r.retryProbeNode = probeNode
+	}
+	s.mu.Unlock()
+	if !valid {
+		if ctx.Err() == nil {
+			stale = true
+		}
 		return
 	}
 	status = i18n.T("没有检测通过的备用节点，保留当前节点")
-	s.mu.Lock()
-	if s.autoRuns[group] == r {
-		r.errorPending = true
-		r.retryReason = reason
-	}
-	s.mu.Unlock()
 	s.alog.Warnf(i18n.T("分组「%s」%s，原因：%s"), group, status, reason)
 }
 
@@ -218,7 +285,7 @@ func autoResponseTime(ctx context.Context, client *http.Client, address string) 
 
 // autoConfirm 的计数只属于本轮异常确认，避免历史偶发错误累积成切换。
 // 返回值中的 downloaded 表示本轮是否实际执行或复用了有效带宽下载样本。
-func (s *Service) autoConfirm(ctx context.Context, node string, cfg model.AutoSwitchSettings, download bool) (string, bool, error) {
+func (s *Service) autoConfirm(ctx context.Context, node string, cfg model.AutoSwitchSettings, download bool, validDownload func() bool) (string, bool, error) {
 	failures, slow := 0, 0
 	for i := 0; i < max(cfg.FailureCount, cfg.SlowCount); i++ {
 		delay, err := s.autoResponse(ctx, node, cfg)
@@ -255,7 +322,10 @@ func (s *Service) autoConfirm(ctx context.Context, node string, cfg model.AutoSw
 	if !download {
 		return "", false, nil
 	}
-	speed, err := s.autoDownload(ctx, node, cfg)
+	if validDownload != nil && !validDownload() {
+		return "", false, errAutoStale
+	}
+	speed, err := s.autoDownloadWith(ctx, node, cfg, validDownload)
 	if err != nil {
 		return "", errors.Is(err, errAutoDownloadCooling), err
 	}
@@ -266,6 +336,10 @@ func (s *Service) autoConfirm(ctx context.Context, node string, cfg model.AutoSw
 }
 
 func (s *Service) autoCandidate(ctx context.Context, node string, cfg model.AutoSwitchSettings, download bool) (bool, error) {
+	return s.autoCandidateWith(ctx, node, cfg, download, nil)
+}
+
+func (s *Service) autoCandidateWith(ctx context.Context, node string, cfg model.AutoSwitchSettings, download bool, validDownload func() bool) (bool, error) {
 	delay, err := s.autoResponse(ctx, node, cfg)
 	if err != nil {
 		return false, err
@@ -276,10 +350,16 @@ func (s *Service) autoCandidate(ctx context.Context, node string, cfg model.Auto
 	if !download {
 		return true, nil
 	}
-	speed, err := s.autoDownload(ctx, node, cfg)
-	// 取消任务必须立即结束，不能当成普通候选失败继续发请求。
+	if validDownload != nil && !validDownload() {
+		return false, errAutoStale
+	}
+	speed, err := s.autoDownloadWith(ctx, node, cfg, validDownload)
+	// 取消任务或低速窗口失效必须立即结束，不能当成普通候选失败继续发请求。
 	if ctx.Err() != nil {
 		return false, ctx.Err()
+	}
+	if errors.Is(err, errAutoStale) {
+		return false, errAutoStale
 	}
 	var networkErr *autoDownloadNetworkError
 	if errors.As(err, &networkErr) {
@@ -293,6 +373,10 @@ func (s *Service) autoCandidate(ctx context.Context, node string, cfg model.Auto
 
 // autoDownload 每个样本自行独占探测通道；同节点的短期结果可供多个分组共享。
 func (s *Service) autoDownload(ctx context.Context, node string, cfg model.AutoSwitchSettings) (int64, error) {
+	return s.autoDownloadWith(ctx, node, cfg, nil)
+}
+
+func (s *Service) autoDownloadWith(ctx context.Context, node string, cfg model.AutoSwitchSettings, valid func() bool) (int64, error) {
 	now := s.d.now()
 	s.mu.RLock()
 	cached, ok := s.autoDownloads[node]
@@ -309,9 +393,9 @@ func (s *Service) autoDownload(ctx context.Context, node string, cfg model.AutoS
 	defer func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		// 手动切换或服务重载撤销的任务不应让其他分组进入下载冷却。
+		// 手动切换、服务重载或低速窗口恢复撤销的任务不应让其他分组进入下载冷却。
 		// 通道占用不是节点属性，不写进共享缓存，免得其他分组跟着误判。
-		if epoch != s.autoEpoch || ctx.Err() != nil || errors.Is(result.err, errAutoProbeBusy) {
+		if epoch != s.autoEpoch || ctx.Err() != nil || errors.Is(result.err, errAutoProbeBusy) || errors.Is(result.err, errAutoStale) {
 			return
 		}
 		if s.autoDownloads == nil {
@@ -321,6 +405,10 @@ func (s *Service) autoDownload(ctx context.Context, node string, cfg model.AutoS
 		s.autoDownloads[node] = result
 	}()
 	for i := 0; i < cfg.DownloadCount; i++ {
+		if valid != nil && !valid() {
+			result.err = errAutoStale
+			return 0, errAutoStale
+		}
 		result.speed, result.err = s.autoMeasure(ctx, node, cfg)
 		if result.err != nil {
 			return 0, result.err
@@ -358,7 +446,7 @@ func (s *Service) autoCommit(group, node, probeNode string, r *autoSwitchRun, cf
 	s.mu.Lock()
 	if !s.autoCheckValidLocked(group, r, cfg, probeNode, checkLow, lowGen) {
 		s.mu.Unlock()
-		return i18n.Error("分组状态已变化，已撤销旧切换任务")
+		return errAutoStale
 	}
 	// 在调用控制器前登记提交目标，使 selectProxy 刷新快照期间的连接回调不会误替换本记录。
 	r.commitTarget = node
@@ -376,9 +464,13 @@ func (s *Service) autoCommit(group, node, probeNode string, r *autoSwitchRun, cf
 		r.node = node
 		r.commitTarget = ""
 		r.unfixPending = false
+		r.unfixAfterSeq = 0
+		r.unfixOrig = ""
 		// 旧节点的重试原因和下载配额不能沿用到新节点。
 		r.retryReason = ""
+		r.retryProbeNode = ""
 		r.errorPending = false
+		r.logPending = false
 		r.lastDownload = time.Time{}
 		r.lowSince = time.Time{}
 	}

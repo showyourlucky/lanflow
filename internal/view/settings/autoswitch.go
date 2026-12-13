@@ -23,6 +23,8 @@ const (
 	autoKeyDownloadURL     = "DownloadURL"
 	autoKeyConfirmURL      = "ConfirmURL"
 	autoErrInvalid         = "invalid"
+	// 单地址响应确认超时固定为 5000ms，慢响应阈值须严格小于超时值才会生效。
+	autoMaxSlowDelayMs = 4999
 )
 
 // autoSwitchSection 显示所有分组，不按分组类型隐藏用户的配置。
@@ -57,13 +59,17 @@ func (p *Page) autoSwitchSection(c *ui.Context, t *ui.Theme, s model.Settings) {
 				}
 			})
 		}
-		p.autoNumber(c, t, s, autoKeyLowSpeedKiB, i18n.T("低速阈值（KiB/s）"), cfg.LowSpeedKiB, 1, 1048576, func(v int, a *model.AutoSwitchSettings) { a.LowSpeedKiB = v })
-		p.autoNumber(c, t, s, autoKeyLowSeconds, i18n.T("持续低速（秒）"), cfg.LowSeconds, 1, 3600, func(v int, a *model.AutoSwitchSettings) { a.LowSeconds = v })
-		p.autoNumber(c, t, s, autoKeySlowDelayMs, i18n.T("响应慢阈值（毫秒）"), cfg.SlowDelayMs, 1, 20000, func(v int, a *model.AutoSwitchSettings) { a.SlowDelayMs = v })
-		p.autoNumber(c, t, s, autoKeySlowCount, i18n.T("响应慢确认次数"), cfg.SlowCount, 1, 10, func(v int, a *model.AutoSwitchSettings) { a.SlowCount = v })
-		p.autoNumber(c, t, s, autoKeyFailureCount, i18n.T("失败确认轮数"), cfg.FailureCount, 1, 10, func(v int, a *model.AutoSwitchSettings) { a.FailureCount = v })
-		p.autoNumber(c, t, s, autoKeyDownloadCount, i18n.T("下载慢确认次数"), cfg.DownloadCount, 1, 10, func(v int, a *model.AutoSwitchSettings) { a.DownloadCount = v })
-		p.autoNumber(c, t, s, autoKeyCooldownSeconds, i18n.T("切换冷却（秒）"), cfg.CooldownSeconds, 1, 3600, func(v int, a *model.AutoSwitchSettings) { a.CooldownSeconds = v })
+		slowHint := i18n.T("范围 1–4999 毫秒；单地址 5 秒超时按连接失败计")
+		if cfg.SlowDelayMs > autoMaxSlowDelayMs {
+			slowHint = i18n.T("当前已保存的值达到或超过 5000 毫秒请求超时，超时会按连接失败计，请调整为 1–4999")
+		}
+		p.autoNumber(c, t, s, autoKeyLowSpeedKiB, i18n.T("低速阈值（KiB/s）"), "", cfg.LowSpeedKiB, 1, 1048576, func(v int, a *model.AutoSwitchSettings) { a.LowSpeedKiB = v })
+		p.autoNumber(c, t, s, autoKeyLowSeconds, i18n.T("持续低速（秒）"), "", cfg.LowSeconds, 1, 3600, func(v int, a *model.AutoSwitchSettings) { a.LowSeconds = v })
+		p.autoNumber(c, t, s, autoKeySlowDelayMs, i18n.T("响应慢阈值（毫秒）"), slowHint, cfg.SlowDelayMs, 1, autoMaxSlowDelayMs, func(v int, a *model.AutoSwitchSettings) { a.SlowDelayMs = v })
+		p.autoNumber(c, t, s, autoKeySlowCount, i18n.T("响应慢确认次数"), "", cfg.SlowCount, 1, 10, func(v int, a *model.AutoSwitchSettings) { a.SlowCount = v })
+		p.autoNumber(c, t, s, autoKeyFailureCount, i18n.T("失败确认轮数"), "", cfg.FailureCount, 1, 10, func(v int, a *model.AutoSwitchSettings) { a.FailureCount = v })
+		p.autoNumber(c, t, s, autoKeyDownloadCount, i18n.T("下载慢确认次数"), "", cfg.DownloadCount, 1, 10, func(v int, a *model.AutoSwitchSettings) { a.DownloadCount = v })
+		p.autoNumber(c, t, s, autoKeyCooldownSeconds, i18n.T("切换冷却（秒）"), "", cfg.CooldownSeconds, 1, 3600, func(v int, a *model.AutoSwitchSettings) { a.CooldownSeconds = v })
 		p.autoText(c, t, s, autoKeyDownloadURL, i18n.T("下载测试地址"), cfg.DownloadURL, func(v string, a *model.AutoSwitchSettings) { a.DownloadURL = v })
 		p.autoText(c, t, s, autoKeyConfirmURL, i18n.T("备用确认地址"), cfg.ConfirmURL, func(v string, a *model.AutoSwitchSettings) { a.ConfirmURL = v })
 		p.switchRow(c, i18n.T("切换后通知"), i18n.T("自动切换成功后发系统通知，窗口隐藏或托盘时也能看到"), cfg.Notify, func(on bool) {
@@ -100,7 +106,7 @@ func (p *Page) autoGroupRow(c *ui.Context, s model.Settings, cfg model.AutoSwitc
 }
 
 // autoInput 复用现有失焦或回车保存模式；使用稳定字段键隔离状态，错误按种类在渲染时翻译。
-func (p *Page) autoInput(c *ui.Context, t *ui.Theme, key, label, value string, commit func(string) bool) {
+func (p *Page) autoInput(c *ui.Context, t *ui.Theme, key, label, hint, value string, commit func(string) bool) {
 	if p.autoFields == nil {
 		p.autoFields = map[string]*field{}
 	}
@@ -112,11 +118,11 @@ func (p *Page) autoInput(c *ui.Context, t *ui.Theme, key, label, value string, c
 		f = &field{}
 		p.autoFields[key] = f
 	}
-	errText := ""
+	desc := hint
 	if p.autoErrors[key] == autoErrInvalid {
-		errText = i18n.T("输入无效，请检查地址或数值范围")
+		desc = i18n.T("输入无效，请检查地址或数值范围")
 	}
-	p.e.Kit.Row(c, label, errText, func() {
+	p.e.Kit.Row(c, label, desc, func() {
 		if p.autoErrors[key] == "" {
 			f.show(value)
 		}
@@ -130,8 +136,8 @@ func (p *Page) autoInput(c *ui.Context, t *ui.Theme, key, label, value string, c
 	})
 }
 
-func (p *Page) autoNumber(c *ui.Context, t *ui.Theme, s model.Settings, key, label string, value, minValue, maxValue int, set func(int, *model.AutoSwitchSettings)) {
-	p.autoInput(c, t, key, label, strconv.Itoa(value), func(text string) bool {
+func (p *Page) autoNumber(c *ui.Context, t *ui.Theme, s model.Settings, key, label, hint string, value, minValue, maxValue int, set func(int, *model.AutoSwitchSettings)) {
+	p.autoInput(c, t, key, label, hint, strconv.Itoa(value), func(text string) bool {
 		n, err := strconv.Atoi(text)
 		if err != nil || n < minValue || n > maxValue {
 			return false
@@ -145,7 +151,7 @@ func (p *Page) autoNumber(c *ui.Context, t *ui.Theme, s model.Settings, key, lab
 }
 
 func (p *Page) autoText(c *ui.Context, t *ui.Theme, s model.Settings, key, label, value string, set func(string, *model.AutoSwitchSettings)) {
-	p.autoInput(c, t, key, label, value, func(text string) bool {
+	p.autoInput(c, t, key, label, "", value, func(text string) bool {
 		text = strings.TrimSpace(text)
 		if !validDelayURL(text) {
 			return false

@@ -185,3 +185,59 @@ func TestAutoSwitchInputStableKeyAcrossLocale(t *testing.T) {
 		t.Fatalf("切换语言后字段映射不应新增重复键：zh=%d en=%d", keysZH, len(p.autoFields))
 	}
 }
+
+// 守门（AS-007）：慢响应阈值录入上限小于 5000ms，接受 4999、拒绝 5000/8000；超范围旧配置原样回显并显示可见提示。
+func TestAutoSwitchSlowDelayThresholdBounds(t *testing.T) {
+	f := fake.NewInstant()
+	base := f.Settings()
+	s := model.CloneSettings(base)
+	s.AutoSwitch.SlowDelayMs = 8000
+	if err := f.UpdateSettings(base, s); err != nil {
+		t.Fatalf("预置超范围旧配置失败：%v", err)
+	}
+	e, _ := testEnv(f)
+	p := New(e)
+	tt := ui.NewTester(func(c *ui.Context) { p.autoSwitchSection(c, c.Theme(), p.current()) }, 1000, 2000)
+
+	// 超范围旧配置 8000 必须原样回显且展示可见提示，不得静默重置。
+	if f.Settings().AutoSwitch.SlowDelayMs != 8000 {
+		t.Fatalf("超范围旧配置不应被静默重置：%d", f.Settings().AutoSwitch.SlowDelayMs)
+	}
+	if got := p.autoFields[autoKeySlowDelayMs].text; got != "8000" {
+		t.Fatalf("超范围旧配置应原样回显 8000，实际：%q", got)
+	}
+	if !tt.HasText("当前已保存的值达到或超过 5000 毫秒请求超时，超时会按连接失败计，请调整为 1–4999") {
+		t.Fatal("超范围旧配置应展示可见提示")
+	}
+
+	// 提交 5000 与 8000 均被拒绝。
+	for _, bad := range []string{"5000", "8000"} {
+		clickRole(t, tt, ui.RoleTextField, "响应慢阈值（毫秒）")
+		tt.Key(ui.Cmd, ui.KeyA)
+		tt.Type(bad)
+		tt.Key(0, ui.KeyEnter)
+		tt.Frame()
+		if p.autoErrors[autoKeySlowDelayMs] != autoErrInvalid {
+			t.Fatalf("输入 %s 应被拒绝并标记错误", bad)
+		}
+		if f.Settings().AutoSwitch.SlowDelayMs != 8000 {
+			t.Fatalf("非法输入 %s 不应改写已保存值：%d", bad, f.Settings().AutoSwitch.SlowDelayMs)
+		}
+	}
+
+	// 提交 4999 成功保存，并切换为常规范围提示。
+	clickRole(t, tt, ui.RoleTextField, "响应慢阈值（毫秒）")
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("4999")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if f.Settings().AutoSwitch.SlowDelayMs != 4999 {
+		t.Fatalf("输入 4999 应成功保存，实际：%d", f.Settings().AutoSwitch.SlowDelayMs)
+	}
+	if p.autoErrors[autoKeySlowDelayMs] != "" {
+		t.Fatalf("输入 4999 保存后不应残留错误：%q", p.autoErrors[autoKeySlowDelayMs])
+	}
+	if !tt.HasText("范围 1–4999 毫秒；单地址 5 秒超时按连接失败计") {
+		t.Fatal("合法值保存后应显示常规范围与超时说明")
+	}
+}

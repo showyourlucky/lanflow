@@ -268,6 +268,11 @@ func (s *Service) refreshProxiesCtx(parent context.Context) bool {
 	if !s.running() {
 		return false
 	}
+	// 在发起控制器请求前分配单调序号，供取消固定回填区分本次操作前后的刷新。
+	s.mu.Lock()
+	s.proxyRefreshSeq++
+	reqSeq := s.proxyRefreshSeq
+	s.mu.Unlock()
 	ctx, cancel := s.ctrlCtx(parent, ctrlTimeout)
 	raw, err := s.d.ctrl.Proxies(ctx)
 	cancel()
@@ -281,6 +286,7 @@ func (s *Service) refreshProxiesCtx(parent context.Context) bool {
 	countChanged := visibleGroupCount(snap.Groups) != visibleGroupCount(s.state.proxies.Groups)
 	s.state.proxies = snap
 	s.state.snapPending = false
+	s.backfillUnfixAutoRunsLocked(reqSeq)
 	s.mu.Unlock()
 	if changed {
 		if countChanged {
@@ -454,24 +460,23 @@ func (s *Service) UnfixProxy(group string) error {
 	if err != nil {
 		return fmt.Errorf(i18n.T("取消「%s」固定节点失败：%v"), group, err)
 	}
-	// 控制器成功后记录一次冷却起点，标记待回填；避免刷新失败把旧快照误当最新成员。
+	// 控制器成功后记录一次冷却起点与刷新序号基线，标记待回填；仅接受本次之后发起并成功落地的刷新。
 	s.mu.Lock()
-	run := s.setManualAutoLocked(group, "", true)
+	origNode := ""
+	for _, g := range s.state.proxies.Groups {
+		if g.Name == group {
+			origNode = g.Now
+			break
+		}
+	}
+	s.proxyRefreshSeq++
+	afterSeq := s.proxyRefreshSeq
+	run := s.setManualAutoLocked(group, origNode, true)
+	run.unfixAfterSeq = afterSeq
+	run.unfixOrig = origNode
 	s.mu.Unlock()
 	var parent context.Context
-	if s.refreshProxiesCtx(parent) {
-		s.mu.Lock()
-		if s.autoRuns[group] == run && run.unfixPending {
-			for _, g := range s.state.proxies.Groups {
-				if g.Name == group && g.Now != "" {
-					run.node = g.Now
-					run.unfixPending = false
-					break
-				}
-			}
-		}
-		s.mu.Unlock()
-	}
+	s.refreshProxiesCtx(parent)
 	s.em.emit(TopicProxies)
 	s.scheduleMainProbe()
 	s.disconnectGroup(group)

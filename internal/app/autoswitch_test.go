@@ -1088,9 +1088,88 @@ func TestAutoSwitchLoadBalanceAndGlobalStatus(t *testing.T) {
 			t.Fatalf("缺少 GLOBAL 快照时不应误判未经过：%q", g.AutoSwitchStatus)
 		}
 	}
+
+	// Q2-03：GLOBAL 经过无单一选择的中间负载均衡组时，路径不确定，下游组不得断言未经过。
+	rawLB := map[string]controller.Proxy{
+		"GLOBAL": {Name: "GLOBAL", Type: "Selector", Now: "均衡组", All: []string{"均衡组", "旁路组"}},
+		"均衡组":    {Name: "均衡组", Type: "LoadBalance", Now: "", All: []string{"旁路组", "香港 01"}},
+		"旁路组":    {Name: "旁路组", Type: "Selector", Now: "香港 01", All: []string{"香港 01"}},
+		"香港 01":  {Name: "香港 01", Type: "Shadowsocks"},
+	}
+	h.s.mu.Lock()
+	h.s.state.proxies = buildSnapshot(rawLB, nil, "旁路组")
+	h.s.mu.Unlock()
+	byName = map[string]string{}
+	for _, g := range h.s.Proxies().Groups {
+		byName[g.Name] = g.AutoSwitchStatus
+	}
+	if !strings.Contains(byName["均衡组"], "负载均衡") {
+		t.Fatalf("均衡组自身仍应显示负载均衡提示：%q", byName["均衡组"])
+	}
+	if byName["旁路组"] != "监测中" {
+		t.Fatalf("GLOBAL 经过负载均衡中间组时下游组不应断言未经过：%q", byName["旁路组"])
+	}
+
+	// Q2-03：环路与 16 层上限均应返回不确定。
+	cycle := []model.ProxyGroup{
+		{Name: "GLOBAL", Now: "G1"},
+		{Name: "G1", Now: "G2"},
+		{Name: "G2", Now: "G1"},
+	}
+	if _, ok := globalRouteGroups(cycle); ok {
+		t.Fatal("全局链存在环路时应返回不确定")
+	}
+	deep := make([]model.ProxyGroup, 0, 18)
+	deep = append(deep, model.ProxyGroup{Name: "GLOBAL", Now: "G0"})
+	for i := 0; i < 17; i++ {
+		next := fmt.Sprintf("G%d", i+1)
+		if i == 16 {
+			next = "香港 01"
+		}
+		deep = append(deep, model.ProxyGroup{Name: fmt.Sprintf("G%d", i), Now: next})
+	}
+	if _, ok := globalRouteGroups(deep); ok {
+		t.Fatal("全局链超过 16 层上限时应返回不确定")
+	}
+
+	// Q2-03 补充（含观察）：确定不在全局路径上时，优先显示路径说明而非陈旧切换结果。
+	rawOut := map[string]controller.Proxy{
+		"GLOBAL": {Name: "GLOBAL", Type: "Selector", Now: "香港 01", All: []string{"旁路组", "香港 01"}},
+		"旁路组":    {Name: "旁路组", Type: "Selector", Now: "香港 01", All: []string{"香港 01"}},
+		"香港 01":  {Name: "香港 01", Type: "Shadowsocks"},
+	}
+	h.s.mu.Lock()
+	h.s.state.proxies = buildSnapshot(rawOut, nil, "旁路组")
+	h.s.autoRuns = map[string]*autoSwitchRun{"旁路组": {node: "香港 01", status: "已切换至 香港 01：响应延迟持续超过阈值"}}
+	h.s.mu.Unlock()
+	for _, g := range h.s.Proxies().Groups {
+		if g.Name == "旁路组" && !strings.Contains(g.AutoSwitchStatus, "未经过") {
+			t.Fatalf("确定不在全局路径上时应优先显示未经过而非陈旧结果：%q", g.AutoSwitchStatus)
+		}
+	}
+
+	// Q2-03 补充：直连模式优先显示暂停说明，切回规则模式恢复正常显示。
+	h.s.mu.Lock()
+	h.s.state.settings.Mode = model.ModeDirect
+	h.s.mu.Unlock()
+	for _, g := range h.s.Proxies().Groups {
+		if g.Name == "旁路组" && g.AutoSwitchStatus != "直连模式不自动切换" {
+			t.Fatalf("直连模式下应显示暂停说明：%q", g.AutoSwitchStatus)
+		}
+	}
+	h.s.mu.Lock()
+	h.s.state.settings.Mode = model.ModeRule
+	h.s.autoRuns = nil
+	h.s.mu.Unlock()
+	for _, g := range h.s.Proxies().Groups {
+		if g.Name == "旁路组" && g.AutoSwitchStatus != "监测中" {
+			t.Fatalf("切回规则模式后应恢复监测中：%q", g.AutoSwitchStatus)
+		}
+	}
 }
 
-// 守门（Q2-01 + Q3-02）：手动操作失败保留原状态；UnfixProxy 成功后刷新或首次快照仅回填节点名、不重置冷却。
+// 守门（Q2-01 + Q3-02）：手动操作失败保留原状态；UnfixProxy 成功后待回填期跳过普通连接帧，
+// 仅接受本次取消固定之后成功落地的代理刷新；首次仍返回旧成员时允许后续有效刷新在冷却期内修正且不重起冷却。
 func TestAutoSwitchManualFailureAndUnfixBackfill(t *testing.T) {
 	h, _, r := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
 	origCD := time.Now().Add(5 * time.Second)
@@ -1098,6 +1177,8 @@ func TestAutoSwitchManualFailureAndUnfixBackfill(t *testing.T) {
 	r.cooldown = origCD
 
 	var failSelect, failUnfix, failProxies atomic.Bool
+	var curNow atomic.Value
+	curNow.Store("香港 01")
 	hook := &autoCtrlHook{
 		fakeCtrl: h.ctrl,
 		onSelect: func(string, string) error {
@@ -1116,7 +1197,13 @@ func TestAutoSwitchManualFailureAndUnfixBackfill(t *testing.T) {
 			if failProxies.Load() {
 				return nil, errors.New("proxies unavailable")
 			}
-			return h.ctrl.Proxies(context.Background())
+			out, err := h.ctrl.Proxies(context.Background())
+			if err == nil {
+				g := out["自动选择"]
+				g.Now = curNow.Load().(string)
+				out["自动选择"] = g
+			}
+			return out, err
 		},
 	}
 	h.s.d.ctrl = hook
@@ -1137,7 +1224,7 @@ func TestAutoSwitchManualFailureAndUnfixBackfill(t *testing.T) {
 		t.Fatal("手动操作失败后不应覆盖原运行记录或冷却")
 	}
 
-	// UnfixProxy 成功但刷新快照失败时，保留待回填标记；首次连接快照只回填节点名，保留状态和原冷却截止时间。
+	// 场景 1：刷新失败后注入旧 A 连接帧，普通连接帧必须跳过且不消费 unfixPending；随后有效刷新返回 B 才清标记且不重起冷却。
 	failUnfix.Store(false)
 	failProxies.Store(true)
 	if err := h.s.UnfixProxy("自动选择"); err != nil {
@@ -1154,14 +1241,76 @@ func TestAutoSwitchManualFailureAndUnfixBackfill(t *testing.T) {
 
 	h.s.mu.Lock()
 	h.s.autoObserveLocked(time.Now().Add(2*time.Second), nil)
+	stillPending := run.unfixPending
+	stillSame := h.s.autoRuns["自动选择"] == run
+	h.s.mu.Unlock()
+	if !stillSame || !stillPending {
+		t.Fatalf("待回填期间普通连接帧不得提前消费 unfixPending：same=%v pending=%v", stillSame, stillPending)
+	}
+
+	failProxies.Store(false)
+	curNow.Store("东京 03")
+	if !h.s.refreshProxiesCtx(nil) {
+		t.Fatal("预期代理刷新成功")
+	}
+	h.s.mu.RLock()
 	afterNode := run.node
 	afterPending := run.unfixPending
 	afterStatus := run.status
 	afterCD := run.cooldown
-	stillSame := h.s.autoRuns["自动选择"] == run
+	stillSame = h.s.autoRuns["自动选择"] == run
+	h.s.mu.RUnlock()
+	if !stillSame || afterNode != "东京 03" || afterPending || afterStatus != "手动操作后冷却中" || !afterCD.Equal(cdAfterUnfix) {
+		t.Fatalf("有效代理刷新回填异常：same=%v node=%q pending=%v status=%q cdChanged=%v", stillSame, afterNode, afterPending, afterStatus, !afterCD.Equal(cdAfterUnfix))
+	}
+
+	// 场景 2：首次有效刷新仍返回旧值 A，冷却期内后续有效刷新变为 B 时应原地修正且不重起冷却。
+	curNow.Store("香港 01")
+	h.s.refreshProxiesCtx(nil)
+	if err := h.s.UnfixProxy("自动选择"); err != nil {
+		t.Fatalf("第二次 UnfixProxy 失败：%v", err)
+	}
+	h.s.mu.RLock()
+	run2 := h.s.autoRuns["自动选择"]
+	cd2 := run2.cooldown
+	h.s.mu.RUnlock()
+	curNow.Store("美国 05")
+	if !h.s.refreshProxiesCtx(nil) {
+		t.Fatal("预期后续代理刷新成功")
+	}
+	h.s.mu.RLock()
+	same2 := h.s.autoRuns["自动选择"] == run2
+	node2 := run2.node
+	status2 := run2.status
+	cd2After := run2.cooldown
+	h.s.mu.RUnlock()
+	if !same2 || node2 != "美国 05" || status2 != "手动操作后冷却中" || !cd2After.Equal(cd2) {
+		t.Fatalf("首次旧值后由后续刷新修正异常：same=%v node=%q status=%q cdChanged=%v", same2, node2, status2, !cd2After.Equal(cd2))
+	}
+
+	// 场景 3：始终为 A 时，原冷却到期后正常观察且清除修正期；场景 4：另行手选 C 使旧回填失效。
+	curNow.Store("香港 01")
+	h.s.refreshProxiesCtx(nil)
+	if err := h.s.UnfixProxy("自动选择"); err != nil {
+		t.Fatalf("第三次 UnfixProxy 失败：%v", err)
+	}
+	h.s.mu.Lock()
+	run3 := h.s.autoRuns["自动选择"]
+	h.s.autoObserveLocked(run3.cooldown.Add(time.Second), nil)
+	seqCleared := run3.unfixAfterSeq == 0
 	h.s.mu.Unlock()
-	if !stillSame || afterNode != "香港 01" || afterPending || afterStatus != "手动操作后冷却中" || !afterCD.Equal(cdAfterUnfix) {
-		t.Fatalf("首次快照回填异常：same=%v node=%q pending=%v status=%q cdChanged=%v", stillSame, afterNode, afterPending, afterStatus, !afterCD.Equal(cdAfterUnfix))
+	if !seqCleared {
+		t.Fatal("始终为旧成员时，冷却到期后应结束修正期并恢复正常观察")
+	}
+	failSelect.Store(false)
+	if err := h.s.SelectProxy("自动选择", "新加坡 04"); err != nil {
+		t.Fatalf("手动选择失败：%v", err)
+	}
+	h.s.mu.RLock()
+	replaced := h.s.autoRuns["自动选择"] != run3 && h.s.autoRuns["自动选择"].unfixAfterSeq == 0
+	h.s.mu.RUnlock()
+	if !replaced {
+		t.Fatal("新手动操作应使旧取消固定回填失效")
 	}
 }
 
@@ -1250,5 +1399,468 @@ func TestAutoSwitchCommitObserveRaceKeepsStatus(t *testing.T) {
 	h.s.mu.RUnlock()
 	if !same || node != "东京 03" || !strings.Contains(status, "已切换至 东京 03") {
 		t.Fatalf("提交并发观察丢失了切换成功状态：same=%v node=%q status=%q", same, node, status)
+	}
+}
+
+// 守门（AS-002）：派发后取锁前或候选响应返回前业务空闲，后续下载次数、切换与通知均为零。
+func TestAutoSwitchBandwidthStaleBeforeLockAndCandidateDownload(t *testing.T) {
+	t.Run("任务取锁前已空闲", func(t *testing.T) {
+		var downloads atomic.Int32
+		h, cfg, r := autoHarness(t, func(_ *harness, w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/file" {
+				downloads.Add(1)
+			}
+			w.WriteHeader(204)
+		})
+		cfg.Notify = true
+		h.s.mu.Lock()
+		h.s.state.settings.AutoSwitch = cfg
+		r.lowSince = time.Now().Add(-30 * time.Second)
+		startLowGen := r.lowGen
+		startLogSeq := r.logSeq
+		// 模拟派发后、任务尚未取锁时收到空闲连接帧，递增 lowGen。
+		h.s.autoObserveLocked(time.Now(), nil)
+		h.s.mu.Unlock()
+		h.s.TakeNotices()
+
+		h.s.autoCheckWith("自动选择", r, cfg, true, startLowGen, startLogSeq)
+		if downloads.Load() != 0 {
+			t.Fatalf("任务取锁前已空闲不应发起任何下载，实际下载 %d 次", downloads.Load())
+		}
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"].Now
+		h.ctrl.mu.Unlock()
+		if got != "香港 01" {
+			t.Fatalf("取锁前已空闲不应切节点：当前=%q", got)
+		}
+		if ns := h.s.TakeNotices(); len(ns) != 0 {
+			t.Fatalf("取锁前已空闲不应发通知：%+v", ns)
+		}
+	})
+
+	t.Run("候选响应返回前已空闲不发起候选下载", func(t *testing.T) {
+		var candidateDownloads atomic.Int32
+		var injected atomic.Bool
+		var h *harness
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			if req.URL.Path == "/primary" && node == "东京 03" && injected.CompareAndSwap(false, true) {
+				h.s.mu.Lock()
+				h.s.autoObserveLocked(time.Now(), nil)
+				h.s.mu.Unlock()
+			}
+			if req.URL.Path == "/file" && node != "香港 01" {
+				candidateDownloads.Add(1)
+			}
+			w.WriteHeader(204)
+		})
+		cfg.Notify = true
+		h.s.mu.Lock()
+		h.s.state.settings.AutoSwitch = cfg
+		h.s.autoDownloads = map[string]autoDownloadResult{"香港 01": {at: time.Now(), speed: 1}}
+		r.lowSince = time.Now().Add(-30 * time.Second)
+		h.s.mu.Unlock()
+		h.s.TakeNotices()
+
+		h.s.autoCheck("自动选择", r, cfg, true)
+		if candidateDownloads.Load() != 0 {
+			t.Fatalf("候选响应期间业务已空闲，不应发起候选下载，实际 %d 次", candidateDownloads.Load())
+		}
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"].Now
+		h.ctrl.mu.Unlock()
+		if got != "香港 01" {
+			t.Fatalf("业务空闲后不应切节点：当前=%q", got)
+		}
+		if ns := h.s.TakeNotices(); len(ns) != 0 {
+			t.Fatalf("业务空闲后不应发通知：%+v", ns)
+		}
+	})
+}
+
+// 守门（AS-004 + AS-006 + AS-010）：统一验证重试原因生命周期、子组换点失效与真实拨号失败优先级。
+func TestAutoSwitchRetryReasonLifecycle(t *testing.T) {
+	t.Run("AS-004_恢复后遇忙不写回过期原因", func(t *testing.T) {
+		h, cfg, r := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+		now := time.Now()
+		h.s.mu.Lock()
+		h.s.autoDownloads = map[string]autoDownloadResult{"香港 01": {at: now, speed: 1}}
+		r.lowSince = now.Add(-30 * time.Second)
+		r.retryReason = "下载速度持续低于阈值"
+		r.retryProbeNode = "香港 01"
+		startLowGen := r.lowGen
+		startLogSeq := r.logSeq
+		// 模拟候选阶段业务恢复高速且通道忙。
+		fast := []model.Connection{{Download: 4096, DownSpeed: int64(cfg.LowSpeedKiB)*1024 + 1024, Chains: []string{"自动选择", "香港 01"}}}
+		h.s.autoObserveLocked(now, fast)
+		h.s.mu.Unlock()
+
+		h.s.probeExitMu.Lock()
+		h.s.autoCheckWith("自动选择", r, cfg, true, startLowGen, startLogSeq)
+		h.s.probeExitMu.Unlock()
+
+		h.s.mu.RLock()
+		reason := r.retryReason
+		errPending := r.errorPending
+		h.s.mu.RUnlock()
+		if reason != "" || errPending {
+			t.Fatalf("业务恢复后遇忙不得写回过期原因或待重试标记：reason=%q errorPending=%v", reason, errPending)
+		}
+	})
+
+	t.Run("AS-006_子组换点后外组丢弃旧故障原因不覆盖用户选择", func(t *testing.T) {
+		h, cfg, _ := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+		raw := map[string]controller.Proxy{
+			"外组":       {Name: "外组", Type: "Selector", Now: "子组", All: []string{"子组", "东京 03"}},
+			"子组":       {Name: "子组", Type: "Selector", Now: "香港 01", All: []string{"香港 01", "新加坡 04"}},
+			"香港 01":    {Name: "香港 01", Type: "Shadowsocks"},
+			"东京 03":    {Name: "东京 03", Type: "Shadowsocks"},
+			"新加坡 04":   {Name: "新加坡 04", Type: "Shadowsocks"},
+			probeGroup: {Name: probeGroup, Type: "Selector", Now: "香港 01", All: []string{"香港 01", "东京 03", "新加坡 04"}},
+		}
+		h.ctrl.mu.Lock()
+		h.ctrl.proxies = raw
+		h.ctrl.mu.Unlock()
+		cfg.Groups = []string{"外组"}
+		cfg.Notify = true
+		now := time.Now()
+		h.s.mu.Lock()
+		h.s.state.settings.AutoSwitch = cfg
+		h.s.state.proxies = buildSnapshot(raw, nil, "外组")
+		h.s.autoRuns = map[string]*autoSwitchRun{
+			"外组": {
+				node:           "子组",
+				errorPending:   true,
+				retryReason:    "多个测试地址连续连接失败",
+				retryProbeNode: "香港 01",
+				cooldown:       now.Add(-time.Second),
+			},
+		}
+		h.s.mu.Unlock()
+		h.s.TakeNotices()
+
+		// 用户将子组手动切换到健康的新加坡 04。
+		if err := h.s.SelectProxy("子组", "新加坡 04"); err != nil {
+			t.Fatalf("子组手动切换失败：%v", err)
+		}
+		// 冷却结束后通过观察器收到空连接快照，外组必须丢弃旧故障并保持选择子组。
+		h.s.mu.Lock()
+		h.s.autoObserveLocked(now.Add(time.Second), nil)
+		rOuter := h.s.autoRuns["外组"]
+		reason := rOuter.retryReason
+		pending := rOuter.errorPending
+		h.s.mu.Unlock()
+		h.s.wg.Wait()
+
+		h.ctrl.mu.Lock()
+		outerNow := h.ctrl.proxies["外组"].Now
+		h.ctrl.mu.Unlock()
+		if outerNow != "子组" || reason != "" || pending {
+			t.Fatalf("子组换点后外组应丢弃旧故障并保持子组：outerNow=%q reason=%q pending=%v", outerNow, reason, pending)
+		}
+		if ns := h.s.TakeNotices(); len(ns) != 0 {
+			t.Fatalf("子组换点后外组不应触发自动切换通知：%+v", ns)
+		}
+	})
+
+	t.Run("AS-010_正序与反序_真实拨号失败不被带宽原因吞掉或覆盖", func(t *testing.T) {
+		var primaryHits atomic.Int32
+		h, _, r := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			if req.URL.Path == "/primary" && node == "香港 01" {
+				primaryHits.Add(1)
+				autoFailConnection(w)
+				return
+			}
+			if req.URL.Path == "/confirm" && node == "香港 01" {
+				autoFailConnection(w)
+				return
+			}
+			w.WriteHeader(204)
+		})
+		now := time.Now()
+		h.s.mu.Lock()
+		r.busy = false
+		r.retryReason = "下载速度持续低于阈值"
+		r.retryProbeNode = "香港 01"
+		r.errorPending = true
+		r.lowSince = time.Time{}
+		r.cooldown = now.Add(-time.Second)
+		// 注入非当前成员日志与提交窗口日志不应污染记录。
+		h.s.autoLogLocked("warning", "using 自动选择[东京 03] dial tcp timeout")
+		// 注入当前成员真实拨号失败日志：应清除旧带宽原因并标记新日志。
+		h.s.autoLogLocked("warning", "using 自动选择[香港 01] dial tcp timeout")
+		cleared := r.retryReason == "" && r.logPending
+		h.s.autoObserveLocked(now, nil)
+		h.s.mu.Unlock()
+		h.s.wg.Wait()
+
+		if !cleared {
+			t.Fatal("真实拨号失败日志到达后应清除旧带宽重试原因")
+		}
+		if primaryHits.Load() == 0 {
+			t.Fatal("真实拨号失败后应进入当前节点连接确认，不应被空闲屏障吞掉")
+		}
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"].Now
+		h.ctrl.mu.Unlock()
+		if got != "东京 03" {
+			t.Fatalf("真实拨号失败确认后应切到健康候选：当前=%q", got)
+		}
+
+		// 反序：带宽轮次候选全失败收尾前收到更晚的拨号失败日志，旧轮次不得覆盖新日志事件。
+		h2, cfg2, r2 := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			if req.URL.Path == "/primary" && node == "东京 03" {
+				// 候选检测期间收到新的真实拨号失败日志。
+				h.s.mu.Lock()
+				h.s.autoLogLocked("warning", "using 自动选择[香港 01] dial tcp error")
+				h.s.mu.Unlock()
+			}
+			autoFailConnection(w)
+		})
+		h2.s.mu.Lock()
+		r2.lowSince = time.Now().Add(-30 * time.Second)
+		r2.retryReason = "下载速度持续低于阈值"
+		r2.retryProbeNode = "香港 01"
+		startLowGen := r2.lowGen
+		startLogSeq := r2.logSeq
+		h2.s.mu.Unlock()
+
+		h2.s.autoCheckWith("自动选择", r2, cfg2, true, startLowGen, startLogSeq)
+		h2.s.mu.RLock()
+		reason2 := r2.retryReason
+		errPending2 := r2.errorPending
+		h2.s.mu.RUnlock()
+		if !errPending2 || reason2 == "下载速度持续低于阈值" {
+			t.Fatalf("在飞带宽轮次收尾不得覆盖更晚到达的拨号失败事件：errorPending=%v reason=%q", errPending2, reason2)
+		}
+	})
+}
+
+// 守门（AS-008）：手动冷却首次到期时清除状态并仅发一次 TopicProxies，后续连接帧不重复发。
+func TestAutoSwitchManualCooldownExpireEmitsProxiesOnce(t *testing.T) {
+	h, _, _ := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	var emits atomic.Int32
+	unsub := h.s.OnChange(func(tp Topic) {
+		if tp == TopicProxies {
+			emits.Add(1)
+		}
+	})
+	defer unsub()
+
+	now := time.Now()
+	h.s.mu.Lock()
+	r := h.s.setManualAutoLocked("自动选择", "香港 01", false)
+	r.cooldown = now.Add(10 * time.Second)
+	h.s.mu.Unlock()
+
+	// 冷却未到期：不发 TopicProxies。
+	h.s.d.now = func() time.Time { return now.Add(5 * time.Second) }
+	h.s.onConnections(controller.Connections{})
+	time.Sleep(80 * time.Millisecond)
+	if emits.Load() != 0 {
+		t.Fatalf("冷却未到期不应发送 TopicProxies，实际 %d 次", emits.Load())
+	}
+
+	// 冷却首次到期：清状态并发一次 TopicProxies。
+	h.s.d.now = func() time.Time { return now.Add(11 * time.Second) }
+	h.s.onConnections(controller.Connections{})
+	time.Sleep(80 * time.Millisecond)
+	if emits.Load() != 1 {
+		t.Fatalf("冷却首次到期应合并发一次 TopicProxies，实际 %d 次", emits.Load())
+	}
+	if got := h.s.Proxies().Groups[0].AutoSwitchStatus; got != "监测中" {
+		t.Fatalf("冷却到期后应恢复监测中：%q", got)
+	}
+
+	// 后续连接帧不再重复发 TopicProxies。
+	h.s.d.now = func() time.Time { return now.Add(12 * time.Second) }
+	h.s.onConnections(controller.Connections{})
+	time.Sleep(80 * time.Millisecond)
+	if emits.Load() != 1 {
+		t.Fatalf("冷却到期后的后续连接帧不应重复发 TopicProxies，实际 %d 次", emits.Load())
+	}
+}
+
+// 守门（AS-009）：成员变化只在 autoObserveLocked 中统一取消旧任务、替换指针并只计一次冷却。
+func TestAutoSwitchMemberChangeCancelsAndReplacesOnce(t *testing.T) {
+	h, cfg, r := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	var cancelled atomic.Bool
+	now := time.Now()
+	h.s.mu.Lock()
+	r.cancel = func() { cancelled.Store(true) }
+	h.s.state.proxies.Groups[0].Now = "东京 03"
+	h.s.autoObserveLocked(now, nil)
+	r2 := h.s.autoRuns["自动选择"]
+	h.s.mu.Unlock()
+
+	if !cancelled.Load() {
+		t.Fatal("成员变化后应取消旧任务")
+	}
+	if r2 == r || r2.node != "东京 03" {
+		t.Fatalf("成员变化后应替换运行记录指针：same=%v node=%q", r2 == r, r2.node)
+	}
+	wantCD := now.Add(time.Duration(cfg.CooldownSeconds) * time.Second)
+	if !r2.cooldown.Equal(wantCD) {
+		t.Fatalf("成员变化后冷却应仅计算一次：got=%v want=%v", r2.cooldown, wantCD)
+	}
+}
+
+// 守门（AS-011）：带宽任务在 autoCommit 前因窗口恢复被撤销时，恢复中性状态、保留新低速窗口且不追加完整冷却；
+// 真实控制器失败则继续保留错误状态文案。
+func TestAutoSwitchCommitStaleRestoresNeutralStatus(t *testing.T) {
+	t.Run("状态撤销恢复中性状态并保留新窗口", func(t *testing.T) {
+		var h *harness
+		var newWindowStart time.Time
+		var cfg model.AutoSwitchSettings
+		var r *autoSwitchRun
+		h, cfg, r = autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+		now := time.Now()
+		cfg.Notify = true
+		h.s.mu.Lock()
+		h.s.state.settings.AutoSwitch = cfg
+		h.s.autoDownloads = map[string]autoDownloadResult{
+			"香港 01": {at: now, speed: 1},
+			"东京 03": {at: now, speed: int64(cfg.LowSpeedKiB)*1024 + 1024},
+		}
+		r.lowSince = now.Add(-30 * time.Second)
+		r.cooldown = now.Add(-time.Second)
+		origCD := r.cooldown
+		h.s.mu.Unlock()
+		h.s.TakeNotices()
+
+		// 在候选全部通过后、autoCommit 内部复核前，经 hook 注入恢复高速再重新建立新低速窗口。
+		// 为稳定卡在 autoCommit 之前，直接在候选响应完成后的下一次下载前或 selectProxy 前不行，这里拦截 autoSelectMu。
+		h.s.autoSelectMu.Lock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.s.autoCheck("自动选择", r, cfg, true)
+		}()
+		// 等待任务走到候选通过并阻塞在 autoCommit 的 autoSelectMu。
+		time.Sleep(60 * time.Millisecond)
+		newWindowStart = now.Add(2 * time.Second)
+		fast := []model.Connection{{Download: 4096, DownSpeed: int64(cfg.LowSpeedKiB)*1024 + 1024, Chains: []string{"自动选择", "香港 01"}}}
+		slow := []model.Connection{{Download: 4096, DownSpeed: 100, Chains: []string{"自动选择", "香港 01"}}}
+		h.s.mu.Lock()
+		h.s.autoObserveLocked(now.Add(time.Second), fast)
+		h.s.autoObserveLocked(newWindowStart, slow)
+		h.s.mu.Unlock()
+		h.s.autoSelectMu.Unlock()
+		<-done
+
+		h.s.mu.RLock()
+		status := r.status
+		lowSince := r.lowSince
+		cd := r.cooldown
+		h.s.mu.RUnlock()
+		if status != "监测中" {
+			t.Fatalf("状态撤销应恢复中性文案监测中，实际：%q", status)
+		}
+		if !lowSince.Equal(newWindowStart) {
+			t.Fatalf("状态撤销不应清除撤销后新建立的低速窗口：got=%v want=%v", lowSince, newWindowStart)
+		}
+		if !cd.Equal(origCD) {
+			t.Fatalf("状态撤销不应追加完整冷却：got=%v orig=%v", cd, origCD)
+		}
+		if ns := h.s.TakeNotices(); len(ns) != 0 {
+			t.Fatalf("状态撤销不应发通知：%+v", ns)
+		}
+	})
+
+	t.Run("真实控制器失败仍保留错误状态", func(t *testing.T) {
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, _ *http.Request) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			if node == "香港 01" {
+				autoFailConnection(w)
+				return
+			}
+			w.WriteHeader(204)
+		})
+		h.s.d.ctrl = &autoCtrlHook{
+			fakeCtrl: h.ctrl,
+			onSelect: func(group, _ string) error {
+				if group == "自动选择" {
+					return errors.New("controller refused")
+				}
+				return nil
+			},
+		}
+		h.s.autoCheck("自动选择", r, cfg, false)
+		h.s.mu.RLock()
+		status := r.status
+		h.s.mu.RUnlock()
+		if !strings.Contains(status, "controller refused") {
+			t.Fatalf("真实控制器失败应保留错误文案：%q", status)
+		}
+	})
+}
+
+// 守门（Q2-02 补充）：共享下载冷却让出不写 Warning 日志、不设 2 秒短重试、沿用原样本时间记账；真实测试源故障仍写 Warning。
+func TestAutoSwitchDownloadCoolingNoWarning(t *testing.T) {
+	var downloads atomic.Int32
+	h, cfg, r := autoHarness(t, func(_ *harness, w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/file" {
+			downloads.Add(1)
+		}
+		w.WriteHeader(204)
+	})
+	sampleAt := time.Now().Add(-time.Minute)
+	h.s.mu.Lock()
+	// 模拟分组甲 1 分钟前取得有效样本（超过 30 秒共享复用期，落在 5 分钟冷却期内）。
+	h.s.autoDownloads = map[string]autoDownloadResult{"香港 01": {at: sampleAt, speed: 1}}
+	h.s.mu.Unlock()
+
+	beforeLogs := len(h.s.AppLogs())
+	h.s.autoCheck("自动选择", r, cfg, true)
+	if downloads.Load() != 0 {
+		t.Fatalf("命中共享下载冷却不应新增下载，实际 %d 次", downloads.Load())
+	}
+	for _, entry := range h.s.AppLogs()[beforeLogs:] {
+		if entry.Level == "warning" && strings.Contains(entry.Payload, "自动切换检测未完成") {
+			t.Fatalf("共享下载冷却让出不应写 Warning 日志：%s", entry.Payload)
+		}
+	}
+	h.s.mu.RLock()
+	lastDL := r.lastDownload
+	status := r.status
+	errPending := r.errorPending
+	cd := r.cooldown
+	h.s.mu.RUnlock()
+	if !lastDL.Equal(sampleAt) {
+		t.Fatalf("冷却让出应沿用原样本时间记账：got=%v want=%v", lastDL, sampleAt)
+	}
+	if status != "下载检测冷却中" || errPending || time.Until(cd) < 10*time.Second {
+		t.Fatalf("冷却让出状态/重试异常：status=%q errPending=%v cd=%v", status, errPending, time.Until(cd))
+	}
+
+	// 真实下载源 503 错误仍须写 Warning。
+	h2, cfg2, r2 := autoHarness(t, func(_ *harness, w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/file" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(204)
+	})
+	before2 := len(h2.s.AppLogs())
+	h2.s.autoCheck("自动选择", r2, cfg2, true)
+	foundWarn := false
+	for _, entry := range h2.s.AppLogs()[before2:] {
+		if entry.Level == "warning" && strings.Contains(entry.Payload, "自动切换检测未完成") {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Fatal("真实下载源故障应继续写入 Warning 日志")
 	}
 }

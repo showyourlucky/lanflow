@@ -534,7 +534,7 @@ func (s *Service) onConnections(c controller.Connections) {
 	hadConns := len(s.state.conns) > 0
 	active, closed := s.state.tracker.update(c, now)
 	s.setConnsLocked(active)
-	s.autoObserveLocked(now, active)
+	emitProxies := s.autoObserveLocked(now, active)
 	for i := len(closed) - 1; i >= 0; i-- { // closed is newest first
 		s.state.closed.Push(closed[i])
 	}
@@ -596,6 +596,9 @@ func (s *Service) onConnections(c controller.Connections) {
 		s.state.st.DirectUp != prevDUp || s.state.st.DirectDown != prevDDown ||
 		s.state.st.Memory != prevMem
 	s.mu.Unlock()
+	if emitProxies {
+		s.em.emit(TopicProxies)
+	}
 	if metricsChanged {
 		s.emitUI(TopicConns, TopicMetrics)
 	} else {

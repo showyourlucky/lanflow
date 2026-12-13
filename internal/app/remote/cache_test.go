@@ -101,6 +101,37 @@ func TestReadCachePerMethodGeneration(t *testing.T) {
 	}
 }
 
+// 守门（AS-008）：远端 Proxies 缓存不被 TopicConns 失效，仅在冷却到期触发 TopicProxies 时刷新。
+func TestAutoSwitchManualCooldownRemoteCache(t *testing.T) {
+	c := newReadCache()
+	gen := c.generation("Proxies")
+	cooling := model.ProxySnapshot{
+		Groups: []model.ProxyGroup{{Name: "自动选择", AutoSwitchStatus: "手动操作后冷却中"}},
+	}
+	c.putAt(gen, "Proxies", nil, []any{&cooling})
+
+	// 普通连接事件不失效 Proxies 缓存。
+	c.invalidate(app.TopicConns)
+	var got model.ProxySnapshot
+	if !c.get("Proxies", nil, []any{&got}) || got.Groups[0].AutoSwitchStatus != "手动操作后冷却中" {
+		t.Fatalf("TopicConns 不应失效 Proxies 缓存：got=%+v", got)
+	}
+
+	// 手动冷却到期合并发送 TopicProxies 后，远端缓存失效，重新读到「监测中」。
+	c.invalidate(app.TopicProxies)
+	if c.get("Proxies", nil, []any{&got}) {
+		t.Fatalf("TopicProxies 应使 Proxies 缓存失效：got=%+v", got)
+	}
+	gen2 := c.generation("Proxies")
+	normal := model.ProxySnapshot{
+		Groups: []model.ProxyGroup{{Name: "自动选择", AutoSwitchStatus: "监测中"}},
+	}
+	c.putAt(gen2, "Proxies", nil, []any{&normal})
+	if !c.get("Proxies", nil, []any{&got}) || got.Groups[0].AutoSwitchStatus != "监测中" {
+		t.Fatalf("刷新后应缓存新的监测中状态：got=%+v", got)
+	}
+}
+
 func TestReadCacheLookupIPBounded(t *testing.T) {
 	c := newReadCache()
 	c.lookupCap = 3
