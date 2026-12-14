@@ -304,3 +304,51 @@ func TestAutoSwitchURLValidationMatchesService(t *testing.T) {
 		t.Fatalf("改为独立地址后应允许保存：%s", p.delayURLErr)
 	}
 }
+
+func TestAutoSwitchTrimSavedDelayURL(t *testing.T) {
+	const main = "https://main.example/204"
+	const backup = "https://confirm.example/204"
+	for _, tc := range []struct {
+		stored, input string
+		reject        bool
+	}{
+		{" " + main + " ", main, false}, {" " + backup + " ", backup, false}, {main, backup, true},
+	} {
+		f := fake.NewInstant()
+		base := f.Settings()
+		s := model.CloneSettings(base)
+		s.DelayURL, s.AutoSwitch.ConfirmURL = tc.stored, backup
+		if err := f.UpdateSettings(base, s); err != nil {
+			t.Fatal(err)
+		}
+		e, _ := testEnv(f)
+		p := New(e)
+		tt := ui.NewTester(func(c *ui.Context) { p.autoSwitchSection(c, c.Theme(), p.current()) }, 1000, 2000)
+		p.delayURL.text = tc.input
+		p.commitDelayURL(p.current())
+		tt.Frame()
+		want := tc.input
+		if tc.reject {
+			want = tc.stored
+		}
+		if f.Settings().DelayURL != want || (p.delayURLErr != "") != tc.reject {
+			t.Errorf("存储 %q，输入 %q，实际保存 %q，提示 %q", tc.stored, tc.input, f.Settings().DelayURL, p.delayURLErr)
+		}
+	}
+}
+
+func TestAutoSwitchGlobalToggleReload(t *testing.T) {
+	f := fake.NewInstant()
+	e, _ := testEnv(f)
+	e.API = &autoGroupAPI{Fake: f, groups: []model.ProxyGroup{{Name: "GLOBAL"}}}
+	for _, on := range []bool{true, false} {
+		// 每次重建设置页，第二次点击必须能关闭上一次保存的开关。
+		p := New(e)
+		tt := ui.NewTester(func(c *ui.Context) { p.autoSwitchSection(c, c.Theme(), p.current()) }, 1000, 2000)
+		clickRole(t, tt, ui.RoleSwitch, "自动切换 GLOBAL")
+		tt.Frame()
+		if slices.Contains(f.Settings().AutoSwitch.Groups, "GLOBAL") != on {
+			t.Fatalf("重载后 GLOBAL 开关保存错误，预期 %v", on)
+		}
+	}
+}

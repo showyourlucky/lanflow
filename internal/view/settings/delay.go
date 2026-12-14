@@ -94,11 +94,12 @@ func (p *Page) commitDelayURL(s model.Settings) {
 		p.delayURLErr = i18n.T("请输入以 http:// 或 https:// 开头的完整地址")
 		return
 	}
-	if app.SameDelayURL(u, s.DelayURL) {
+	if u == s.DelayURL {
 		p.delayURLErr = ""
 		return
 	}
-	if app.SameDelayURL(u, app.NormalizeSettings(s).AutoSwitch.ConfirmURL) {
+	// 旧配置即使主备同址也允许单独清理空白，只拦截有效地址变化引入的冲突。
+	if !app.SameDelayURL(u, s.DelayURL) && app.SameDelayURL(u, app.NormalizeSettings(s).AutoSwitch.ConfirmURL) {
 		p.delayURLErr = i18n.T("备用确认地址与主测速地址相同，无法独立确认节点故障")
 		return
 	}

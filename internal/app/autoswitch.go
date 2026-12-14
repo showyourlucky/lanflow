@@ -57,6 +57,8 @@ func normalizeAutoSwitch(c model.AutoSwitchSettings) model.AutoSwitchSettings {
 		c.ConfirmURL = d.ConfirmURL
 	}
 	c.Groups = slices.Compact(slices.Sorted(slices.Values(c.Groups)))
+	// 排序已生成独立切片，只移除无名项和内部探测组，保留 GLOBAL 和暂缺的订阅分组。
+	c.Groups = slices.DeleteFunc(c.Groups, func(name string) bool { return name == "" || name == probeGroup })
 	return c
 }
 
@@ -97,7 +99,7 @@ type autoDownloadResult struct {
 
 // observe 只观察当前节点的真实业务连接；低流量从不直接执行切换。
 // 成员变化时的取消旧任务与替换指针由 autoObserveLocked 统一负责，此处不再原地覆写。
-func (r *autoSwitchRun) observe(now time.Time, g model.ProxyGroup, conns []model.Connection, cfg model.AutoSwitchSettings) bool {
+func (r *autoSwitchRun) observe(now time.Time, path []string, conns []model.Connection, cfg model.AutoSwitchSettings) bool {
 	if !r.lastSample.IsZero() && now.Sub(r.lastSample) > 15*time.Second {
 		if !r.lowSince.IsZero() {
 			r.lowSince = time.Time{}
@@ -108,16 +110,16 @@ func (r *autoSwitchRun) observe(now time.Time, g model.ProxyGroup, conns []model
 	var speed int64
 	active := false
 	for _, c := range conns {
-		if c.IsInner() || c.CaptureReturn || slices.Contains(c.Chains, probeGroup) {
+		if len(path) == 0 || c.IsInner() || c.CaptureReturn || slices.Contains(c.Chains, probeGroup) {
 			continue
 		}
 		chains := c.Chains
 		if c.CaptureLeg {
 			chains = c.CaptureReturnChains
 		}
-		// 链路已按外层分组到节点排列，紧邻成员才能代表该组当前选择；末位可能是子组的节点。
-		index := slices.Index(chains, g.Name)
-		if index < 0 || index+1 >= len(chains) || chains[index+1] != g.Now {
+		// 子组换点后旧连接仍可能存活。从本组起逐项核对到实际节点，排除旧连接的流量。
+		index := slices.Index(chains, path[0])
+		if index < 0 || len(chains)-index < len(path) || !slices.Equal(chains[index:index+len(path)], path) {
 			continue
 		}
 		active = active || c.Download > 0
@@ -214,6 +216,8 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 		s.autoRuns = map[string]*autoSwitchRun{}
 	}
 	emitProxies := false
+	byName := groupIndex(s.state.proxies)
+	var path []string // observe 同步读取，本帧所有组复用这段空间。
 	for _, g := range s.state.proxies.Groups {
 		if !slices.Contains(cfg.Groups, g.Name) {
 			continue
@@ -259,7 +263,7 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 		}
 		// 嵌套子组实际节点变化或失去单一可解析节点时：中断低速窗口并递代，
 		// 同时清空旧节点组内下载配额与旧故障重试原因（保留旧节点的共享下载缓存）。
-		curProbe, probeOK := resolveAutoProbeNodeLocked(s.state.proxies, g.Now)
+		curProbe, probeOK := resolveAutoProbeNode(s.state.proxies, byName, g.Now)
 		if r.probeNode != "" && (!probeOK || curProbe != r.probeNode) {
 			r.lowSince = time.Time{}
 			r.lowGen++
@@ -282,7 +286,16 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 				r.errorPending = false
 			}
 		}
-		low := r.observe(now, g, conns, cfg)
+		// 只有解析成功才沿用同一帧的索引展开路径，环路和无单一选择的组不累计带宽。
+		path = path[:0]
+		if probeOK {
+			path = append(path, g.Name, g.Now)
+			for member := g.Now; member != curProbe; {
+				member = byName[member].Now
+				path = append(path, member)
+			}
+		}
+		low := r.observe(now, path, conns, cfg)
 		fromError := r.errorPending && !r.busy && !now.Before(r.cooldown)
 		// 带宽备用重试沿用业务连接门槛；空闲时保留待重试状态但不发送下载请求（新拨号日志不受此限）。
 		if r.retryReason == i18n.T("下载速度持续低于阈值") && r.lowSince.IsZero() && !r.logPending {
@@ -310,9 +323,8 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 	return emitProxies
 }
 
-// autoDialTarget 从内核失败行中取出拨号目标。名称可能含空格，源地址后还可能带进程名，
-// 因此只在完整组名后接规则说明或源地址时匹配，避免把同前缀的节点归到短组名。
-func autoDialTarget(payload string, groups []model.ProxyGroup) string {
+// autoDialTarget 先在同一快照中确定完整的拨号目标，再处理规则和进程说明。
+func autoDialTarget(payload string, snap model.ProxySnapshot) string {
 	body, ok := strings.CutPrefix(payload, "[TCP] dial ")
 	if !ok {
 		body, ok = strings.CutPrefix(payload, "[UDP] dial ")
@@ -325,25 +337,28 @@ func autoDialTarget(payload string, groups []model.ProxyGroup) string {
 	if !ok || !failed || dest == "" || detail == "" {
 		return ""
 	}
+	// 名称允许含空格和括号。只查空格前的候选前缀，避免为每行日志遍历整个节点池。
 	var target string
-	for _, g := range groups {
-		if len(g.Name) <= len(target) || !strings.HasPrefix(left, g.Name) {
-			continue
+	for i, ch := range left {
+		if ch == ' ' {
+			if _, found := snap.Proxies[left[:i]]; found {
+				target = left[:i]
+			}
 		}
-		source, ok := strings.CutPrefix(left[len(g.Name):], " ")
-		if !ok || source == "" {
-			continue
-		}
-		if rule, match := strings.CutPrefix(source, "(match "); match {
-			_, source, _ = strings.Cut(rule, ") ")
-		}
-		// 只去掉源地址末尾的进程说明，不能把较长节点名后面的规则当成进程。
-		if strings.HasSuffix(source, ")") {
-			source, _, _ = strings.Cut(source, "(")
-		}
-		if source != "" && !strings.Contains(source, " ") {
-			target = g.Name
-		}
+	}
+	// 最长名称为叶节点时不能再退回较短的同前缀组名。
+	if target == "" || !slices.ContainsFunc(snap.Groups, func(g model.ProxyGroup) bool { return g.Name == target }) {
+		return ""
+	}
+	source := left[len(target)+1:]
+	if rule, match := strings.CutPrefix(source, "(match "); match {
+		_, source, _ = strings.Cut(rule, ") ")
+	}
+	if strings.HasSuffix(source, ")") {
+		source, _, _ = strings.Cut(source, "(")
+	}
+	if source == "" || strings.Contains(source, " ") {
+		return ""
 	}
 	return target
 }
@@ -360,7 +375,7 @@ func (s *Service) autoLogLocked(level, payload string) {
 		return
 	}
 	snap := s.state.proxies
-	target := autoDialTarget(payload, snap.Groups)
+	target := autoDialTarget(payload, snap)
 	if target == "" {
 		return
 	}
@@ -486,10 +501,14 @@ func (s *Service) setManualAutoLocked(group, node string, unfixPending bool) *au
 // resolveAutoProbeNodeLocked 把外组当前成员沿选择链解析为探测组可直接选择的实际节点。
 // 普通子组名不在 LANFLOW-PROBE 成员中；若停留在无单一成员的分组或拦截策略上则返回 false。
 func resolveAutoProbeNodeLocked(snap model.ProxySnapshot, member string) (string, bool) {
+	return resolveAutoProbeNode(snap, groupIndex(snap), member)
+}
+
+// 同一帧内所有启用组共用同一份分组索引。
+func resolveAutoProbeNode(snap model.ProxySnapshot, byName map[string]model.ProxyGroup, member string) (string, bool) {
 	if member == "" {
 		return "", false
 	}
-	byName := groupIndex(snap)
 	resolved := resolveNodeMap(byName, member)
 	if resolved == "" || resolved == "REJECT" || resolved == "REJECT-DROP" || resolved == "PASS" {
 		return "", false

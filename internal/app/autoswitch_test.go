@@ -336,7 +336,7 @@ func TestAutoDownloadSharedAndCoolingCandidate(t *testing.T) {
 // 守门：低流量只能启动复测，空闲、探测和已切走节点的旧连接不能触发。
 func TestAutoSwitchObservation(t *testing.T) {
 	cfg := defaultAutoSwitch()
-	g := model.ProxyGroup{Name: "组", Type: model.GroupSelect, Now: "A"}
+	g := []string{"组", "A"}
 	start := time.Unix(1000, 0)
 	r := autoSwitchRun{node: "A"}
 	idle := []model.Connection{{Chains: []string{"组", "A"}}}
@@ -367,21 +367,21 @@ func TestAutoSwitchObservation(t *testing.T) {
 // 守门：使用控制器的真实链路顺序，嵌套分组应累计低速，旧成员连接不能触发。
 func TestAutoSwitchNestedObservation(t *testing.T) {
 	for _, tc := range []struct {
-		name, member string
-		chains       []string
+		name         string
+		path, chains []string
 		want         bool
 	}{
-		{"嵌套成员", "子组", []string{"节点A", "子组", "外组"}, true},
-		{"深层成员", "子组", []string{"节点A", "内组", "子组", "外组"}, true},
-		{"旧成员连接", "节点B", []string{"节点A", "子组", "外组"}, false},
-		{"非紧邻成员", "节点A", []string{"节点A", "子组", "外组"}, false},
-		{"不含本组", "子组", []string{"节点A", "子组"}, false},
-		{"缺少成员", "子组", []string{"外组"}, false},
+		{"嵌套成员", []string{"外组", "子组", "节点A"}, []string{"节点A", "子组", "外组"}, true},
+		{"深层成员", []string{"外组", "子组", "内组", "节点A"}, []string{"节点A", "内组", "子组", "外组"}, true},
+		{"旧成员连接", []string{"外组", "节点B"}, []string{"节点A", "子组", "外组"}, false},
+		{"非紧邻成员", []string{"外组", "节点A"}, []string{"节点A", "子组", "外组"}, false},
+		{"不含本组", []string{"外组", "子组", "节点A"}, []string{"节点A", "子组"}, false},
+		{"缺少成员", []string{"外组", "子组", "节点A"}, []string{"外组"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := defaultAutoSwitch()
-			g := model.ProxyGroup{Name: "外组", Type: model.GroupSelect, Now: tc.member}
-			r := autoSwitchRun{node: tc.member}
+			g := tc.path
+			r := autoSwitchRun{node: tc.path[1]}
 			c := toConnection(controller.Connection{Download: 4096, Chains: tc.chains})
 			c.DownSpeed = 100
 			start := time.Unix(1000, 0)
@@ -931,7 +931,7 @@ func TestAutoSwitchDownloadErrorDoesNotConsumeGroupQuota(t *testing.T) {
 		t.Fatalf("下载源错误不应占用本组 5 分钟配额：lastDownload=%v", lastDL)
 	}
 	now := time.Now().Add(time.Minute + 5*time.Second)
-	g := model.ProxyGroup{Name: "自动选择", Now: "香港 01"}
+	g := []string{"自动选择", "香港 01"}
 	slow := []model.Connection{{Download: 4096, DownSpeed: 100, Chains: []string{"自动选择", "香港 01"}}}
 	r.cooldown = now.Add(-time.Second)
 	r.lowSince = now.Add(-time.Duration(cfg.LowSeconds) * time.Second)
@@ -2497,7 +2497,7 @@ func TestAutoSwitchSubgroupChangeResetsLowWindow(t *testing.T) {
 		t.Fatalf("子组切换失败：%v", err)
 	}
 	h.s.mu.Lock()
-	h.s.autoObserveLocked(now, nil)
+	h.s.autoObserveLocked(now, []model.Connection{{Chains: []string{"外组", "子组", "香港 01"}, Download: 4096, DownSpeed: 100}})
 	lowSinceAfter := r.lowSince
 	lowGenAfter := r.lowGen
 	probeAfter := r.probeNode
@@ -2665,6 +2665,9 @@ func TestAutoSwitchDialRoute(t *testing.T) {
 		{"warning", "[TCP] dial 香港" + tail, "香港 01", "香港"},
 		{"warning", "[TCP] dial 香港 01" + tail, "香港 01", ""},
 		{"warning", "[TCP] dial 香港 01 (match Match/)" + tail, "香港 01", ""},
+		{"warning", "[TCP] dial 香港 01(专线) (match Match/) 127.0.0.1:5000(browser.exe) --> example.com:443 error: timeout", "香港 01", ""},
+		{"warning", "[TCP] dial 香港 01(专线) [::1]:5000(示例 程序) --> example.com:443 error: timeout", "香港 01", ""},
+		{"error", "[UDP] dial 香港 组(专线) [::1]:5000(示例 程序) --> example.com:53 error: timeout", "香港 01", "香港 组(专线)"},
 		{"warning", "[UDP] dial 香港 组 [::1]:1234(示例 程序) --> example.com:53 error: timeout", "香港 01", "香港 组"},
 		{"warning", "[TCP] dial 香港 组外" + tail, "香港 01", ""},
 		{"warning", "[TCP] dial 外层" + tail, "丢失", ""},
@@ -2676,11 +2679,15 @@ func TestAutoSwitchDialRoute(t *testing.T) {
 	} {
 		s := &Service{}
 		s.state.st.Core = model.CoreRunning
-		s.state.settings.AutoSwitch.Groups = []string{"香港", "香港 组"}
+		s.state.settings.AutoSwitch.Groups = []string{"香港", "香港 组", "香港 组(专线)"}
 		s.state.proxies = model.ProxySnapshot{Groups: []model.ProxyGroup{
 			{Name: "GLOBAL", Now: "外层"}, {Name: "外层", Now: "香港 组", All: []string{"香港", "香港 组"}},
 			{Name: "香港", Now: "香港 01"}, {Name: "香港 组", Now: tc.now},
-		}, Proxies: map[string]model.Proxy{"香港 01": {Name: "香港 01"}}}
+			{Name: "香港 组(专线)", Now: tc.now},
+		}, Proxies: map[string]model.Proxy{"香港 01": {Name: "香港 01"}, "香港 01(专线)": {Name: "香港 01(专线)"}}}
+		for _, g := range s.state.proxies.Groups {
+			s.state.proxies.Proxies[g.Name] = model.Proxy{Name: g.Name, Type: "Selector"}
+		}
 		s.autoLogLocked(tc.level, tc.line)
 		r := s.autoRuns[tc.want]
 		if tc.want == "" && len(s.autoRuns) != 0 || tc.want != "" && (len(s.autoRuns) != 1 || r == nil || !r.logPending || !r.errorPending || r.logSeq != 1) {
@@ -2908,4 +2915,125 @@ func TestAutoSwitchLegacyURLConflict(t *testing.T) {
 	}
 	h.s.undoPlanSettings(p)
 	check(h.s)
+}
+
+// 只检查持锁派发时的窗口和忙态，避免后台确认的耗时影响采样断言。
+func TestAutoSwitchCurrentChainTraffic(t *testing.T) {
+	old := model.Connection{Chains: []string{"外组", "子组", "内组", "A"}, Download: 4096, DownSpeed: 100}
+	fast := old
+	fast.DownSpeed = 2 << 20
+	current := model.Connection{Chains: []string{"外组", "子组", "内组", "B"}, Download: 4096, DownSpeed: 100}
+	other := model.Connection{Chains: []string{"外组", "子组", "旧内组", "B"}, Download: 4096, DownSpeed: 100}
+	for _, tc := range []struct {
+		name  string
+		conns []model.Connection
+		want  bool
+	}{
+		{"仅旧连接", []model.Connection{old}, false},
+		{"旧高速不抵消新低速", []model.Connection{fast, current}, true},
+		{"仅新连接", []model.Connection{current}, true},
+		{"相同终点但中间组已变", []model.Connection{other}, false},
+		{"捕获连接使用回程链", []model.Connection{{CaptureLeg: true, Chains: old.Chains, CaptureReturnChains: current.Chains, Download: 4096}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Service{closing: true}
+			s.state.st.Core = model.CoreRunning
+			s.state.settings.AutoSwitch = defaultAutoSwitch()
+			s.state.settings.AutoSwitch.Groups = []string{"外组"}
+			s.state.proxies.Groups = []model.ProxyGroup{{Name: "外组", Now: "子组"}, {Name: "子组", Now: "内组"}, {Name: "内组", Now: "B"}}
+			now := time.Unix(1000, 0)
+			for i := 0; i <= 2; i++ {
+				s.autoObserveLocked(now.Add(time.Duration(i)*10*time.Second), tc.conns)
+				r := s.autoRuns["外组"]
+				if r.busy != (tc.want && i == 2) || r.lowSince.IsZero() == tc.want {
+					t.Fatalf("第 %d 帧的低速窗口或派发状态错误，记录为 %+v", i+1, r)
+				}
+			}
+		})
+	}
+}
+
+func TestAutoSwitchReservedGroupNames(t *testing.T) {
+	for _, tc := range []struct{ in, want []string }{
+		{[]string{"", probeGroup, "GLOBAL", "已消失组"}, []string{"GLOBAL", "已消失组"}},
+		{[]string{probeGroup, ""}, nil},
+		{[]string{"GLOBAL", " ", "GLOBAL", probeGroup + " "}, []string{" ", "GLOBAL", probeGroup + " "}},
+	} {
+		original := slices.Clone(tc.in)
+		cfg := normalizeAutoSwitch(model.AutoSwitchSettings{Groups: tc.in})
+		if !slices.Equal(cfg.Groups, tc.want) || !slices.Equal(original, tc.in) {
+			t.Errorf("组名过滤结果错误，输入 %q，原切片现值 %q，输出 %q", original, tc.in, cfg.Groups)
+		}
+	}
+}
+
+// 自动提交后关闭开关并重新加载同一订阅，合法选择仍可恢复，失效选择让默认出口接管。
+func TestAutoSwitchGlobalSelectionReload(t *testing.T) {
+	h, cfg, _ := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	cfg.Groups = []string{"GLOBAL"}
+	r := &autoSwitchRun{node: "节点选择"}
+	h.s.state.settings.AutoSwitch = cfg
+	h.s.autoRuns = map[string]*autoSwitchRun{"GLOBAL": r}
+	if err := h.s.autoCommit("GLOBAL", "美国 05", "东京 03", r, cfg, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := EditSettings(h.s, func(s *model.Settings) { s.AutoSwitch.Groups = nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, removed := range []bool{false, true} {
+		h.ctrl.mu.Lock()
+		g := h.ctrl.proxies["GLOBAL"]
+		g.Now = "DIRECT"
+		if removed {
+			g.All = slices.DeleteFunc(g.All, func(n string) bool { return n == "美国 05" })
+		}
+		h.ctrl.proxies["GLOBAL"] = g
+		h.ctrl.mu.Unlock()
+		h.s.selMu.Lock()
+		h.s.selections = nil
+		h.s.selMu.Unlock()
+		h.s.refreshProxies()
+		h.s.restoreSelections()
+		if removed && groupNowOf(h.s, "GLOBAL") != "DIRECT" {
+			t.Fatal("已移除的出口不应恢复")
+		}
+		h.s.ensureGlobalExit()
+		want := "美国 05"
+		if removed {
+			want = h.s.Proxies().MainGroup
+		}
+		if got := groupNowOf(h.s, "GLOBAL"); got != want {
+			t.Fatalf("全局出口为 %q，期望 %q", got, want)
+		}
+	}
+}
+
+// GLOBAL 可以作为路径起点，也可由用户单独启用。两条入口都只派发已启用的组。
+func TestAutoSwitchGlobalDispatch(t *testing.T) {
+	for _, groups := range [][]string{nil, {"GLOBAL"}, {"节点选择"}, {"GLOBAL", "节点选择"}} {
+		for _, fromLog := range []bool{false, true} {
+			s := &Service{closing: true}
+			s.state.st.Core = model.CoreRunning
+			s.state.settings.Mode = model.ModeGlobal
+			s.state.settings.AutoSwitch = normalizeAutoSwitch(model.AutoSwitchSettings{Groups: append(slices.Clone(groups), "", probeGroup)})
+			s.state.proxies = buildSnapshot(sampleProxies(), nil, "")
+			start := time.Unix(1000, 0)
+			if fromLog {
+				s.autoLogLocked("warning", "[TCP] dial GLOBAL 127.0.0.1:5000 --> example.com:443 error: timeout")
+				s.autoObserveLocked(start, nil)
+			} else {
+				for i := 0; i <= 2; i++ {
+					s.autoObserveLocked(start.Add(time.Duration(i)*10*time.Second), []model.Connection{{Chains: []string{"GLOBAL", "节点选择", "东京 03"}, Download: 4096, DownSpeed: 100}})
+				}
+			}
+			if len(s.autoRuns) != len(groups) {
+				t.Fatalf("启用 %v，日志触发 %v，实际任务 %v", groups, fromLog, s.autoRuns)
+			}
+			for _, name := range groups {
+				if r := s.autoRuns[name]; r == nil || !r.busy {
+					t.Fatalf("日志触发 %v，未派发 %s", fromLog, name)
+				}
+			}
+		}
+	}
 }
