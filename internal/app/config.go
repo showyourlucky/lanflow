@@ -74,6 +74,11 @@ func (s *Service) saveSettingsFrom(in model.Settings, remote bool) error {
 	return s.saveSettingsWith(func(model.Settings) model.Settings { return in }, remote)
 }
 
+// SameDelayURL 统一界面、保存和故障确认的判据，只忽略地址首尾空白。
+func SameDelayURL(a, b string) bool {
+	return strings.TrimSpace(a) == strings.TrimSpace(b)
+}
+
 // saveSettingsWith saves what edit makes of the stored settings. edit
 // runs with opMu held, so no other save comes between reading the
 // settings and storing the result; it gets a copy and must not block.
@@ -91,6 +96,11 @@ func (s *Service) saveSettingsWith(edit func(cur model.Settings) model.Settings,
 	s.mu.Unlock()
 
 	in := normalizeSettings(edit(copySettings(old)))
+	// 仅阻止本地编辑引入的新冲突。历史同址配置仍可修改其他项，也可导入、同步和回滚。
+	if !remote && SameDelayURL(in.DelayURL, in.AutoSwitch.ConfirmURL) &&
+		(!SameDelayURL(old.DelayURL, in.DelayURL) || !SameDelayURL(old.AutoSwitch.ConfirmURL, in.AutoSwitch.ConfirmURL)) {
+		return i18n.Error("备用确认地址与主测速地址相同，无法独立确认节点故障")
+	}
 	if err := s.checkSettingsChange(old, in); err != nil {
 		return err
 	}

@@ -74,7 +74,7 @@ func (p *Page) autoSwitchSection(c *ui.Context, t *ui.Theme, s model.Settings) {
 		p.autoInput(c, t, autoKeyConfirmURL, i18n.T("备用确认地址"), "", cfg.ConfirmURL, func(text string) bool {
 			text = strings.TrimSpace(text)
 			// 备用确认地址须合法且与主测速地址不同，确保双源独立确认。
-			if !validDelayURL(text) || text == strings.TrimSpace(app.NormalizeSettings(s).DelayURL) {
+			if !validDelayURL(text) || app.SameDelayURL(text, app.NormalizeSettings(s).DelayURL) {
 				return false
 			}
 			next := model.CloneSettings(s)

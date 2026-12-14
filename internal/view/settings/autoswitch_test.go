@@ -291,4 +291,16 @@ func TestAutoSwitchURLValidationMatchesService(t *testing.T) {
 	if f.Settings().AutoSwitch.ConfirmURL != "https://confirm.example/204" {
 		t.Fatalf("与主测速地址相同的输入不应改写原备用地址：%q", f.Settings().AutoSwitch.ConfirmURL)
 	}
+	// 主测速地址反向改成备用地址时，在提交给服务端之前就应显示错误。
+	p.delayURL.text = "  " + s.AutoSwitch.ConfirmURL + " "
+	p.commitDelayURL(p.current())
+	if p.delayURLErr == "" || f.Settings().DelayURL != s.DelayURL {
+		t.Fatal("主测速地址与备用地址相同时应即时拒绝保存")
+	}
+	p.delayURL.text = "https://other.example/204"
+	p.commitDelayURL(p.current())
+	tt.Frame()
+	if p.delayURLErr != "" || f.Settings().DelayURL != "https://other.example/204" {
+		t.Fatalf("改为独立地址后应允许保存：%s", p.delayURLErr)
+	}
 }

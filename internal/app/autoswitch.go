@@ -310,7 +310,45 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 	return emitProxies
 }
 
-// autoLogLocked 仅接受带明确 group[node] 归属的拨号失败，普通日志不会触发探测。
+// autoDialTarget 从内核失败行中取出拨号目标。名称可能含空格，源地址后还可能带进程名，
+// 因此只在完整组名后接规则说明或源地址时匹配，避免把同前缀的节点归到短组名。
+func autoDialTarget(payload string, groups []model.ProxyGroup) string {
+	body, ok := strings.CutPrefix(payload, "[TCP] dial ")
+	if !ok {
+		body, ok = strings.CutPrefix(payload, "[UDP] dial ")
+	}
+	if !ok {
+		return ""
+	}
+	left, right, ok := strings.Cut(body, " --> ")
+	dest, detail, failed := strings.Cut(right, " error: ")
+	if !ok || !failed || dest == "" || detail == "" {
+		return ""
+	}
+	var target string
+	for _, g := range groups {
+		if len(g.Name) <= len(target) || !strings.HasPrefix(left, g.Name) {
+			continue
+		}
+		source, ok := strings.CutPrefix(left[len(g.Name):], " ")
+		if !ok || source == "" {
+			continue
+		}
+		if rule, match := strings.CutPrefix(source, "(match "); match {
+			_, source, _ = strings.Cut(rule, ") ")
+		}
+		// 只去掉源地址末尾的进程说明，不能把较长节点名后面的规则当成进程。
+		if strings.HasSuffix(source, ")") {
+			source, _, _ = strings.Cut(source, "(")
+		}
+		if source != "" && !strings.Contains(source, " ") {
+			target = g.Name
+		}
+	}
+	return target
+}
+
+// autoLogLocked 只通知拨号目标及其当前选择路径上的启用组，不能从叶节点反推父组。
 func (s *Service) autoLogLocked(level, payload string) {
 	if s.state.st.Core != model.CoreRunning || s.state.settings.Mode == model.ModeDirect {
 		return
@@ -318,14 +356,20 @@ func (s *Service) autoLogLocked(level, payload string) {
 	if level != "warning" && level != "error" {
 		return
 	}
-	if !strings.Contains(payload, "dial") || (!strings.Contains(payload, "error") && !strings.Contains(payload, "failed") && !strings.Contains(payload, "timeout")) {
+	if len(s.state.settings.AutoSwitch.Groups) == 0 {
 		return
 	}
-	for _, g := range s.state.proxies.Groups {
-		if g.Now == "" || !slices.Contains(s.state.settings.AutoSwitch.Groups, g.Name) {
-			continue
-		}
-		if !strings.Contains(payload, "using "+g.Name+"["+g.Now+"]") {
+	snap := s.state.proxies
+	target := autoDialTarget(payload, snap.Groups)
+	if target == "" {
+		return
+	}
+	path, end := routeGroupsFrom(snap.Groups, target)
+	if _, found := snap.Proxies[end]; end == "" || !found {
+		return
+	}
+	for _, g := range snap.Groups {
+		if !path[g.Name] || !slices.Contains(s.state.settings.AutoSwitch.Groups, g.Name) {
 			continue
 		}
 		if s.autoRuns == nil {

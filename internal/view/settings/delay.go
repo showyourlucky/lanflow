@@ -7,6 +7,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"lanflow/internal/app"
 	"lanflow/internal/i18n"
 	"lanflow/internal/model"
 )
@@ -93,8 +94,12 @@ func (p *Page) commitDelayURL(s model.Settings) {
 		p.delayURLErr = i18n.T("请输入以 http:// 或 https:// 开头的完整地址")
 		return
 	}
-	if u == s.DelayURL {
+	if app.SameDelayURL(u, s.DelayURL) {
 		p.delayURLErr = ""
+		return
+	}
+	if app.SameDelayURL(u, app.NormalizeSettings(s).AutoSwitch.ConfirmURL) {
+		p.delayURLErr = i18n.T("备用确认地址与主测速地址相同，无法独立确认节点故障")
 		return
 	}
 	s.DelayURL = u

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -1607,9 +1608,9 @@ func TestAutoSwitchRetryReasonLifecycle(t *testing.T) {
 		r.lowSince = time.Time{}
 		r.cooldown = now.Add(-time.Second)
 		// 注入非当前成员日志与提交窗口日志不应污染记录。
-		h.s.autoLogLocked("warning", "using 自动选择[东京 03] dial tcp timeout")
+		h.s.autoLogLocked("warning", "[TCP] dial 东京 03 192.168.1.23:5001 --> example.com:443 error: timeout")
 		// 注入当前成员真实拨号失败日志：应清除旧带宽原因并标记新日志。
-		h.s.autoLogLocked("warning", "using 自动选择[香港 01] dial tcp timeout")
+		h.s.autoLogLocked("warning", autoDialFailure)
 		cleared := r.retryReason == "" && r.logPending
 		h.s.autoObserveLocked(now, nil)
 		h.s.mu.Unlock()
@@ -1636,7 +1637,7 @@ func TestAutoSwitchRetryReasonLifecycle(t *testing.T) {
 			if req.URL.Path == "/primary" && node == "东京 03" {
 				// 候选检测期间收到新的真实拨号失败日志。
 				h.s.mu.Lock()
-				h.s.autoLogLocked("warning", "using 自动选择[香港 01] dial tcp error")
+				h.s.autoLogLocked("warning", autoDialFailure)
 				h.s.mu.Unlock()
 			}
 			autoFailConnection(w)
@@ -2205,7 +2206,7 @@ func TestAutoSwitchUnfixPendingExpiresAndResumesObservation(t *testing.T) {
 	pendingAfter := r.unfixPending
 	statusAfter := r.status
 	// 验证日志监听已恢复正常（不再被 unfixPending 吞掉）。
-	h.s.autoLogLocked("warning", "using 自动选择[香港 01] dial tcp timeout")
+	h.s.autoLogLocked("warning", autoDialFailure)
 	logAccepted := r.errorPending && r.logPending
 	h.s.mu.Unlock()
 	if pendingAfter || statusAfter != "监测中" || !logAccepted {
@@ -2650,4 +2651,261 @@ func TestAutoSwitchDeferPreservesRealErrorsWhenBandwidthRecovers(t *testing.T) {
 			t.Fatalf("非带宽原因候选全败应追加完整冷却，实际剩余：%v", time.Until(cd))
 		}
 	})
+}
+
+const autoDialFailure = "[TCP] dial 自动选择 192.168.1.23:5001 --> example.com:443 error: timeout"
+
+// 日志只归属目标组及其当前选中的子组。备用组、同前缀的组和直指节点均不能反推归属。
+func TestAutoSwitchDialRoute(t *testing.T) {
+	const tail = " 192.168.1.23:5001 --> example.com:443 error: timeout"
+	for _, tc := range []struct{ level, line, now, want string }{
+		{"warning", "[TCP] dial GLOBAL" + tail, "香港 01", "香港 组"},
+		{"error", "[UDP] dial 外层 (match DomainSuffix/example.com)" + tail, "香港 01", "香港 组"},
+		{"warning", "[TCP] dial 香港 组" + tail, "香港 01", "香港 组"},
+		{"warning", "[TCP] dial 香港" + tail, "香港 01", "香港"},
+		{"warning", "[TCP] dial 香港 01" + tail, "香港 01", ""},
+		{"warning", "[TCP] dial 香港 01 (match Match/)" + tail, "香港 01", ""},
+		{"warning", "[UDP] dial 香港 组 [::1]:1234(示例 程序) --> example.com:53 error: timeout", "香港 01", "香港 组"},
+		{"warning", "[TCP] dial 香港 组外" + tail, "香港 01", ""},
+		{"warning", "[TCP] dial 外层" + tail, "丢失", ""},
+		{"warning", "[TCP] dial 外层" + tail, "GLOBAL", ""},
+		{"warning", "[TCP] dial 外层" + tail, "", ""},
+		{"info", "[TCP] dial GLOBAL" + tail, "香港 01", ""},
+		{"warning", "[TCP] dial 香港 组 192.168.1.23:5001 --> example.com:443", "香港 01", ""},
+		{"error", "using 香港 组[香港 01] dial tcp timeout", "香港 01", ""},
+	} {
+		s := &Service{}
+		s.state.st.Core = model.CoreRunning
+		s.state.settings.AutoSwitch.Groups = []string{"香港", "香港 组"}
+		s.state.proxies = model.ProxySnapshot{Groups: []model.ProxyGroup{
+			{Name: "GLOBAL", Now: "外层"}, {Name: "外层", Now: "香港 组", All: []string{"香港", "香港 组"}},
+			{Name: "香港", Now: "香港 01"}, {Name: "香港 组", Now: tc.now},
+		}, Proxies: map[string]model.Proxy{"香港 01": {Name: "香港 01"}}}
+		s.autoLogLocked(tc.level, tc.line)
+		r := s.autoRuns[tc.want]
+		if tc.want == "" && len(s.autoRuns) != 0 || tc.want != "" && (len(s.autoRuns) != 1 || r == nil || !r.logPending || !r.errorPending || r.logSeq != 1) {
+			t.Errorf("日志 %q，当前成员 %q，应只触发 %q，实际 %v", tc.line, tc.now, tc.want, s.autoRuns)
+		}
+	}
+}
+
+func TestAutoSwitchDialGuards(t *testing.T) {
+	h, _, r := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	h.s.mu.Lock()
+	defer h.s.mu.Unlock()
+	r.commitTarget = "东京 03"
+	h.s.autoLogLocked("warning", autoDialFailure)
+	r.commitTarget = ""
+	r.unfixPending = true
+	h.s.autoLogLocked("warning", autoDialFailure)
+	r.unfixPending = false
+	r.node = "东京 03"
+	h.s.autoLogLocked("warning", autoDialFailure)
+	r.node = "香港 01"
+	h.s.state.settings.Mode = model.ModeDirect
+	h.s.autoLogLocked("warning", autoDialFailure)
+	if r.logSeq != 0 {
+		t.Fatal("提交、回填、换点或直连期间不应接收日志")
+	}
+}
+
+// 父子组同时启用时各排队一次，复用同一个实际节点的健康下载样本。
+func TestAutoSwitchDialNestedDownload(t *testing.T) {
+	var downloads atomic.Int32
+	h, cfg, _ := autoHarness(t, func(_ *harness, w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/file" {
+			downloads.Add(1)
+			_, _ = w.Write(make([]byte, autoDownloadBytes))
+			return
+		}
+		w.WriteHeader(204)
+	})
+	cfg.Groups = []string{"节点选择", "自动选择"}
+	cfg.LowSpeedKiB = 1
+	g := h.ctrl.proxies["节点选择"]
+	g.Now = "自动选择"
+	h.ctrl.proxies[g.Name] = g
+	h.s.state.proxies = buildSnapshot(h.ctrl.proxies, h.s.state.testing, "")
+	h.s.state.settings.AutoSwitch = cfg
+	h.s.autoLogLocked("warning", "[TCP] dial 节点选择 (match Match/) 127.0.0.1:5000 --> example.com:443 error: timeout")
+	for _, group := range cfg.Groups {
+		r := h.s.autoRuns[group]
+		if r == nil || r.logSeq != 1 || !r.logPending {
+			t.Fatalf("%s 未收到唯一一次日志", group)
+		}
+		r.busy = true
+		r.logPending, r.errorPending = false, false
+		h.s.autoCheckWith(group, r, cfg, autoCheckDispatch{low: true, fromLog: true, logSeq: r.logSeq})
+		if r.lastDownload.IsZero() || r.logPending || r.errorPending {
+			t.Fatalf("%s 健康样本未记账或旧日志被重排", group)
+		}
+	}
+	if downloads.Load() != 1 {
+		t.Fatalf("父子组共下载 %d 次", downloads.Load())
+	}
+	for _, selection := range h.ctrl.selected {
+		if selection[0] != probeGroup {
+			t.Fatalf("健康节点不应被切换：%v", selection)
+		}
+	}
+}
+
+// 在下载前复核通过后、读取共享冷却样本前重建窗口，准确覆盖早退收尾的代次竞争。
+func TestAutoSwitchCoolingGeneration(t *testing.T) {
+	for _, fromLog := range []bool{false, true} {
+		h, cfg, r := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+		now := time.Now()
+		r.lowSince = now.Add(-time.Minute)
+		h.s.autoDownloads = map[string]autoDownloadResult{"香港 01": {at: r.lowSince, speed: 1}}
+		var once sync.Once
+		h.s.d.now = func() time.Time {
+			once.Do(func() {
+				h.s.mu.Lock()
+				defer h.s.mu.Unlock()
+				r.lowGen++
+				r.lowSince = now
+				h.s.autoLogLocked("warning", autoDialFailure)
+			})
+			return now
+		}
+		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{low: true, fromLog: fromLog})
+		if !fromLog && (!r.lowSince.Equal(now) || !r.cooldown.IsZero() || r.status != "监测中") {
+			t.Errorf("纯带宽收尾覆盖了新窗口：%+v", r)
+		}
+		if fromLog && (!r.lowSince.IsZero() || !r.cooldown.After(now) || r.status != "下载检测冷却中") {
+			t.Errorf("混合日志未正常收尾：%+v", r)
+		}
+		if !r.logPending || !r.errorPending || r.logSeq != 1 {
+			t.Error("冷却早退时未保留后到日志")
+		}
+	}
+}
+
+// 已完成连接确认后才遇到共享下载冷却，不应恢复已经消费的日志。
+func TestAutoSwitchCoolingConsumedLog(t *testing.T) {
+	for _, alternate := range []bool{false, true} {
+		var primary, backup atomic.Int32
+		h, cfg, r := autoHarness(t, func(_ *harness, w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/primary" && primary.Add(1) == 1 {
+				// 第二次断连必须发生在新连接上，避免复用连接失败时传输层自动重发 GET。
+				w.Header().Set("Connection", "close")
+				w.WriteHeader(204)
+				return
+			}
+			if req.URL.Path == "/confirm" {
+				backup.Add(1)
+			}
+			autoFailConnection(w)
+		})
+		if alternate {
+			// 第一次响应慢，第二次双源连接失败，两者都没有连续达到两次。
+			cfg.SlowDelayMs, cfg.SlowCount, cfg.FailureCount = 0, 2, 2
+			h.s.state.settings.AutoSwitch = cfg
+		}
+		r.logSeq = 1
+		h.s.autoDownloads = map[string]autoDownloadResult{"香港 01": {at: time.Now().Add(-time.Minute), speed: 1}}
+		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{low: true, fromLog: true, logSeq: r.logSeq})
+		if r.status != "下载检测冷却中" || r.logPending || r.errorPending || r.logSeq != 1 {
+			t.Fatalf("已消费的日志不应重新排队：%+v", r)
+		}
+		if alternate && (primary.Load() != 2 || backup.Load() != 1) || !alternate && (primary.Load() != 1 || backup.Load() != 0) {
+			t.Fatalf("连接确认次数不符，主 %d 次，备 %d 次", primary.Load(), backup.Load())
+		}
+	}
+}
+
+// 手动选择正在等待控制器时，排队中的自动提交不能占着设置操作锁。
+func TestAutoSwitchCommitAllowsSave(t *testing.T) {
+	s := newHarness(t, nil).s
+	s.autoSelectMu.Lock()
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(started)
+		done <- s.autoCommit("自动选择", "东京 03", "香港 01", &autoSwitchRun{}, defaultAutoSwitch(), false, 0)
+	}()
+	<-started
+	time.Sleep(60 * time.Millisecond)
+	saved := make(chan error, 1)
+	go func() { saved <- s.SaveSettings(s.Settings()) }()
+	select {
+	case err := <-saved:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("等待手动选择时阻塞了设置保存")
+	}
+	s.autoSelectMu.Unlock()
+	if err := <-done; !errors.Is(err, errAutoStale) {
+		t.Fatalf("过期提交未被拦截：%v", err)
+	}
+}
+
+func TestAutoSwitchLocalURLConflict(t *testing.T) {
+	h := newHarness(t, nil)
+	base := h.s.Settings()
+	if err := h.s.SaveSettings(base); err != nil {
+		t.Fatal(err)
+	}
+	before, err := loadSettings(h.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	main, backup := base, base
+	main.DelayURL = " " + base.AutoSwitch.ConfirmURL + " "
+	backup.AutoSwitch.ConfirmURL = base.DelayURL
+	for _, save := range []func() error{
+		func() error { return h.s.SaveSettings(main) },
+		func() error { return h.s.UpdateSettings(base, backup) },
+		func() error {
+			return EditSettings(h.s, func(s *model.Settings) {
+				s.DelayURL = "https://test.example/a"
+				s.AutoSwitch.ConfirmURL = s.DelayURL + " "
+			})
+		},
+	} {
+		if err := save(); err == nil || !strings.Contains(err.Error(), "相同") {
+			t.Errorf("主备冲突未返回明确错误：%v", err)
+		}
+		after, err := loadSettings(h.dir)
+		if err != nil || !reflect.DeepEqual(before, after) || !reflect.DeepEqual(base, h.s.Settings()) {
+			t.Fatalf("拒绝后磁盘或内存设置变化：%v", err)
+		}
+	}
+}
+
+// 历史重复配置仍能同步、导入和回滚，也能继续修改其他选项或纠正地址。
+func TestAutoSwitchLegacyURLConflict(t *testing.T) {
+	h, _, dir := syncHarness(t)
+	doc := buildDoc(h.s.snapshotLocal(), linksPlain)
+	doc.Settings.DelayURL = doc.Settings.AutoSwitch.ConfirmURL
+	if _, err := h.s.applyDoc(doc, false); err != nil {
+		t.Fatal(err)
+	}
+	check := func(s *Service) {
+		t.Helper()
+		if s.Settings().DelayURL != doc.Settings.DelayURL {
+			t.Fatal("未保留历史主备同址配置")
+		}
+	}
+	check(h.s)
+	path := filepath.Join(dir, "settings.json")
+	if err := h.s.ExportSettings(path, false); err != nil {
+		t.Fatal(err)
+	}
+	dst := newHarness(t, nil).s
+	if _, err := dst.ImportSettings(path); err != nil {
+		t.Fatal(err)
+	}
+	check(dst)
+	p := &applyPlan{cur: h.s.snapshotLocal()}
+	if err := EditSettings(h.s, func(s *model.Settings) { s.DelayTimeoutMs++; s.DelayURL = " " + s.DelayURL + " " }); err != nil {
+		t.Fatal(err)
+	}
+	if err := EditSettings(h.s, func(s *model.Settings) { s.DelayURL = "https://other.example/204" }); err != nil {
+		t.Fatal(err)
+	}
+	h.s.undoPlanSettings(p)
+	check(h.s)
 }

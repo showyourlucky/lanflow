@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"lanflow/internal/i18n"
@@ -186,6 +185,7 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 		}
 		// 共享下载冷却属于防刷流保护让出，不写故障级 Warning、不设短重试、不改变配额。
 		if errors.Is(err, errAutoDownloadCooling) {
+			deferCheckLow = download && !dispatch.fromLog
 			status = i18n.T("下载检测冷却中")
 			return
 		}
@@ -307,7 +307,7 @@ func (s *Service) autoResponse(ctx context.Context, node string, cfg model.AutoS
 		return delay, nil
 	}
 	// 主备测试地址相同时无法构成两个独立失败来源，按配置不足处理、不计节点故障。
-	if strings.TrimSpace(primary) == strings.TrimSpace(cfg.ConfirmURL) {
+	if SameDelayURL(primary, cfg.ConfirmURL) {
 		return 0, i18n.Error("备用确认地址与主测速地址相同，无法独立确认节点故障")
 	}
 	// 两个独立地址都失败才计为失败，单一站点异常不能直接切换。
@@ -536,10 +536,11 @@ func (s *Service) autoMeasure(ctx context.Context, node string, cfg model.AutoSw
 
 // autoCommit 与手动选择互斥，并在配置操作锁内重新确认任务、选择链与低速窗口仍有效。
 func (s *Service) autoCommit(group, node, probeNode string, r *autoSwitchRun, cfg model.AutoSwitchSettings, checkLow bool, lowGen uint64) error {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
+	// 手动选择可能正在等控制器响应，排队期间先让其他设置操作继续。
 	s.autoSelectMu.Lock()
 	defer s.autoSelectMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.mu.Lock()
 	if !s.autoCheckValidLocked(group, r, cfg, probeNode, checkLow, lowGen) {
 		s.mu.Unlock()

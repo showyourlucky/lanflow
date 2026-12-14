@@ -1025,28 +1025,35 @@ func (s *Service) Proxies() model.ProxySnapshot {
 // globalRouteGroups 沿 GLOBAL 的当前选择追踪全局模式实际经过的分组集合。
 // 仅在追踪到可识别的具体终点时返回 true；找不到 GLOBAL、中间组无单一选择、环路或超过 16 层上限时均返回 false。
 func globalRouteGroups(groups []model.ProxyGroup) (map[string]bool, bool) {
+	path, end := routeGroupsFrom(groups, "GLOBAL")
+	return path, end != ""
+}
+
+// routeGroupsFrom 只沿起点组的 Now 逐层向下走。终点为空表示路径不确定，
+// 需要确认实际节点存在的调用者还应查询同一快照的 Proxies。
+func routeGroupsFrom(groups []model.ProxyGroup, start string) (map[string]bool, string) {
 	byName := make(map[string]model.ProxyGroup, len(groups))
 	for _, g := range groups {
 		byName[g.Name] = g
 	}
-	g, ok := byName["GLOBAL"]
+	g, ok := byName[start]
 	if !ok || g.Now == "" {
-		return nil, false
+		return nil, ""
 	}
-	onPath := map[string]bool{"GLOBAL": true}
+	onPath := map[string]bool{start: true}
 	cur := g.Now
 	for i := 0; i < 16; i++ {
 		if cur == "" || onPath[cur] {
-			return nil, false
+			return nil, ""
 		}
 		next, isGroup := byName[cur]
 		if !isGroup {
-			return onPath, true
+			return onPath, cur
 		}
 		onPath[cur] = true
 		cur = next.Now
 	}
-	return nil, false
+	return nil, ""
 }
 
 func copySnapshot(p model.ProxySnapshot) model.ProxySnapshot {
