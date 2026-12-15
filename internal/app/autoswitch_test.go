@@ -1434,7 +1434,7 @@ func TestAutoSwitchBandwidthStaleBeforeLockAndCandidateDownload(t *testing.T) {
 		h.s.mu.Unlock()
 		h.s.TakeNotices()
 
-		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{low: true, lowGen: startLowGen, logSeq: startLogSeq})
+		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{probeNode: "香港 01", low: true, lowGen: startLowGen, logSeq: startLogSeq})
 		if downloads.Load() != 0 {
 			t.Fatalf("任务取锁前已空闲不应发起任何下载，实际下载 %d 次", downloads.Load())
 		}
@@ -1510,6 +1510,7 @@ func TestAutoSwitchRetryReasonLifecycle(t *testing.T) {
 
 		h.s.probeExitMu.Lock()
 		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{
+			probeNode:      "香港 01",
 			low:            true,
 			retryReason:    "下载速度持续低于阈值",
 			retryProbeNode: "香港 01",
@@ -1651,6 +1652,7 @@ func TestAutoSwitchRetryReasonLifecycle(t *testing.T) {
 		h2.s.mu.Unlock()
 
 		h2.s.autoCheckWith("自动选择", r2, cfg2, autoCheckDispatch{
+			probeNode:      "香港 01",
 			low:            true,
 			retryReason:    "下载速度持续低于阈值",
 			retryProbeNode: "香港 01",
@@ -1903,6 +1905,7 @@ func TestAutoSwitchDispatchSourceAndCoincidentLog(t *testing.T) {
 		r.retryProbeNode = "香港 01"
 		r.lowSince = now.Add(-30 * time.Second)
 		dispatch := autoCheckDispatch{
+			probeNode:      "香港 01",
 			low:            false,
 			retryReason:    r.retryReason,
 			retryProbeNode: r.retryProbeNode,
@@ -1951,10 +1954,11 @@ func TestAutoSwitchDispatchSourceAndCoincidentLog(t *testing.T) {
 		r.errorPending = true
 		r.logSeq = 1
 		dispatch := autoCheckDispatch{
-			low:     true,
-			fromLog: true,
-			lowGen:  r.lowGen,
-			logSeq:  r.logSeq,
+			probeNode: "香港 01",
+			low:       true,
+			fromLog:   true,
+			lowGen:    r.lowGen,
+			logSeq:    r.logSeq,
 		}
 		// 派发后、入锁前业务恢复高速。
 		fast := []model.Connection{{Download: 4096, DownSpeed: int64(cfg.LowSpeedKiB)*1024 + 1024, Chains: []string{"自动选择", "香港 01"}}}
@@ -1983,10 +1987,11 @@ func TestAutoSwitchDispatchSourceAndCoincidentLog(t *testing.T) {
 		r.lowSince = now.Add(-30 * time.Second)
 		r.logSeq = 1
 		dispatch := autoCheckDispatch{
-			low:     true,
-			fromLog: true,
-			lowGen:  r.lowGen,
-			logSeq:  r.logSeq,
+			probeNode: "香港 01",
+			low:       true,
+			fromLog:   true,
+			lowGen:    r.lowGen,
+			logSeq:    r.logSeq,
 		}
 		h.s.mu.Unlock()
 
@@ -2742,7 +2747,7 @@ func TestAutoSwitchDialNestedDownload(t *testing.T) {
 		}
 		r.busy = true
 		r.logPending, r.errorPending = false, false
-		h.s.autoCheckWith(group, r, cfg, autoCheckDispatch{low: true, fromLog: true, logSeq: r.logSeq})
+		h.s.autoCheckWith(group, r, cfg, autoCheckDispatch{probeNode: "香港 01", low: true, fromLog: true, logSeq: r.logSeq})
 		if r.lastDownload.IsZero() || r.logPending || r.errorPending {
 			t.Fatalf("%s 健康样本未记账或旧日志被重排", group)
 		}
@@ -2775,7 +2780,7 @@ func TestAutoSwitchCoolingGeneration(t *testing.T) {
 			})
 			return now
 		}
-		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{low: true, fromLog: fromLog})
+		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{probeNode: "香港 01", low: true, fromLog: fromLog})
 		if !fromLog && (!r.lowSince.Equal(now) || !r.cooldown.IsZero() || r.status != "监测中") {
 			t.Errorf("纯带宽收尾覆盖了新窗口：%+v", r)
 		}
@@ -2811,7 +2816,7 @@ func TestAutoSwitchCoolingConsumedLog(t *testing.T) {
 		}
 		r.logSeq = 1
 		h.s.autoDownloads = map[string]autoDownloadResult{"香港 01": {at: time.Now().Add(-time.Minute), speed: 1}}
-		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{low: true, fromLog: true, logSeq: r.logSeq})
+		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{probeNode: "香港 01", low: true, fromLog: true, logSeq: r.logSeq})
 		if r.status != "下载检测冷却中" || r.logPending || r.errorPending || r.logSeq != 1 {
 			t.Fatalf("已消费的日志不应重新排队：%+v", r)
 		}
@@ -2915,6 +2920,104 @@ func TestAutoSwitchLegacyURLConflict(t *testing.T) {
 	}
 	h.s.undoPlanSettings(p)
 	check(h.s)
+}
+
+// 模拟控制器已更新子组、但尚未收到下一帧业务连接的时刻。
+func changeAutoSubgroupLocked(s *Service) {
+	for i, g := range s.state.proxies.Groups {
+		if g.Name == "节点选择" {
+			s.state.proxies.Groups[i].Now = "香港 01"
+		}
+	}
+}
+
+// AS-018：派发和换点都在同一把锁内完成，后台任务只能在换点后启动。
+func TestAutoSwitchChangedProbeBeforeStart(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		low, log bool
+	}{
+		{"仅低速", true, false}, {"仅日志", false, true}, {"低速和日志", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			h, cfg, _ := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(204)
+			})
+			now := time.Now()
+			cfg.Groups = []string{"流媒体"}
+			r := &autoSwitchRun{node: "节点选择", logPending: tc.log, errorPending: tc.log}
+			var conns []model.Connection
+			if tc.low {
+				r.lowSince = now.Add(-time.Minute)
+				conns = []model.Connection{{Chains: []string{"流媒体", "节点选择", "东京 03"}, Download: 4096, DownSpeed: 100}}
+			}
+			h.s.mu.Lock()
+			h.s.state.settings.AutoSwitch = cfg
+			h.s.autoRuns["流媒体"] = r
+			h.s.autoObserveLocked(now, conns)
+			dispatched := r.busy
+			changeAutoSubgroupLocked(h.s)
+			// 新节点的日志必须留给下一次派发，不能因旧任务撤销而丢失。
+			h.s.autoLogLocked("warning", "[TCP] dial 流媒体 127.0.0.1:1234 --> example.com:443 error: timeout")
+			h.s.mu.Unlock()
+			h.s.wg.Wait()
+			if !dispatched || hits.Load() != 0 || r.busy || !r.cooldown.IsZero() || !r.errorPending || !r.logPending {
+				t.Fatalf("换点后旧任务应撤销并保留新日志，派发=%v，请求=%d，状态=%+v", dispatched, hits.Load(), r)
+			}
+		})
+	}
+}
+
+// AS-024(b)：读取过期状态不应抢先消费连接帧发给远端的刷新通知。
+func TestAutoSwitchDownloadCoolingExpires(t *testing.T) {
+	for _, change := range []bool{false, true} {
+		h, cfg, _ := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+		cfg.Groups = []string{"流媒体"}
+		h.s.state.settings.AutoSwitch = cfg
+		at := time.Now()
+		now := at.Add(5*time.Minute - time.Nanosecond)
+		h.s.d.now = func() time.Time { return now }
+		r := &autoSwitchRun{node: "节点选择", lastDownload: at, lastDownloadProbeNode: "东京 03", status: "下载检测冷却中"}
+		h.s.autoRuns["流媒体"] = r
+		status := func() string {
+			for _, g := range h.s.Proxies().Groups {
+				if g.Name == "流媒体" {
+					return g.AutoSwitchStatus
+				}
+			}
+			return ""
+		}
+		var emits atomic.Int32
+		off := h.s.OnChange(func(topic Topic) {
+			if topic == TopicProxies {
+				emits.Add(1)
+			}
+		})
+		h.s.onConnections(controller.Connections{})
+		if status() != "下载检测冷却中" || emits.Load() != 0 {
+			t.Fatal("样本未满五分钟时不应提前清理或通知")
+		}
+		if change {
+			h.s.mu.Lock()
+			changeAutoSubgroupLocked(h.s)
+			h.s.mu.Unlock()
+		} else {
+			now = at.Add(5 * time.Minute)
+		}
+		if got := status(); got != "监测中" {
+			t.Errorf("换点=%v，下一帧前仍显示 %q", change, got)
+		}
+		h.s.onConnections(controller.Connections{})
+		off()
+		h.s.mu.Lock()
+		repeated := h.s.autoObserveLocked(now, nil)
+		h.s.mu.Unlock()
+		if r.status != "监测中" || emits.Load() != 1 || repeated {
+			t.Errorf("换点=%v，状态=%q，通知=%d，重复刷新=%v", change, r.status, emits.Load(), repeated)
+		}
+	}
 }
 
 // 只检查持锁派发时的窗口和忙态，避免后台确认的耗时影响采样断言。

@@ -26,6 +26,7 @@ func (s *Service) autoCheck(group string, r *autoSwitchRun, cfg model.AutoSwitch
 	var d autoCheckDispatch
 	d.low = download
 	if r != nil {
+		d.probeNode, _ = resolveAutoProbeNodeLocked(s.state.proxies, r.node)
 		d.fromLog = r.logPending
 		d.retryReason = r.retryReason
 		d.retryProbeNode = r.retryProbeNode
@@ -123,7 +124,10 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 		// 按派发时记录的触发源校验代次与节点：避免带宽重试在派发后被 observe 清空原因而误按连接故障探测。
 		wasBandwidth := dispatch.low || dispatch.retryReason == i18n.T("下载速度持续低于阈值")
 		lowBroken := wasBandwidth && r.lowGen != dispatch.lowGen
-		if dispatch.fromLog {
+		// 换点或失去可探测节点后，旧日志和带宽样本都不能用于新节点。
+		if dispatch.probeNode != probeNode {
+			staleStart = true
+		} else if dispatch.fromLog {
 			// 同帧消费了真实拨号失败日志：若带宽窗口同时恢复，仅关闭下载分支，保留连接确认不吞日志。
 			if lowBroken {
 				download = false
@@ -451,7 +455,7 @@ func (s *Service) autoDownloadWith(ctx context.Context, node string, cfg model.A
 		return cached.speed, cached.err
 	}
 	// 只有有效样本才进入 5 分钟冷却；错误结果只做 30 秒短复用，否则「冷却中」会掩盖测试源错误。
-	if ok && cached.err == nil && now.Sub(cached.at) < 5*time.Minute {
+	if ok && cached.err == nil && now.Sub(cached.at) < autoDownloadCooldown {
 		s.mu.Unlock()
 		return 0, fmt.Errorf(i18n.T("节点「%s」：%w"), node, errAutoDownloadCooling)
 	}

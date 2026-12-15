@@ -991,6 +991,26 @@ func (s *Service) Proxies() model.ProxySnapshot {
 		onGlobal, globalOK = globalRouteGroups(out.Groups)
 	}
 	now := s.d.now()
+	// 只过滤展示，不消耗下一帧清理状态时应发给远端的通知。仅在需要解析下载冷却时建一次索引。
+	var byName map[string]model.ProxyGroup
+	showStatus := func(r *autoSwitchRun, member string) bool {
+		if r == nil {
+			return false
+		}
+		switch r.status {
+		case "", i18n.T("监测中"):
+			return false
+		case i18n.T("手动操作后冷却中"):
+			return now.Before(r.cooldown)
+		case i18n.T("下载检测冷却中"):
+			if byName == nil {
+				byName = groupIndex(out)
+			}
+			probe, _ := resolveAutoProbeNode(out, byName, member)
+			return r.downloadCooling(now, probe)
+		}
+		return true
+	}
 	for i := range out.Groups {
 		g := out.Groups[i]
 		if slices.Contains(s.state.settings.AutoSwitch.Groups, g.Name) {
@@ -1007,12 +1027,8 @@ func (s *Service) Proxies() model.ProxySnapshot {
 				}
 				out.Groups[i].AutoSwitchStatus = base
 				// 确定不在全局路径上时优先展示路径说明，避免陈旧切换结果遮盖；其余场景保留运行状态。
-				if !outsideGlobal {
-					if r := s.autoRuns[g.Name]; r != nil && r.status != "" && r.status != i18n.T("监测中") {
-						if !(r.status == i18n.T("手动操作后冷却中") && !now.Before(r.cooldown)) {
-							out.Groups[i].AutoSwitchStatus = r.status
-						}
-					}
+				if r := s.autoRuns[g.Name]; !outsideGlobal && showStatus(r, g.Now) {
+					out.Groups[i].AutoSwitchStatus = r.status
 				}
 			}
 		}

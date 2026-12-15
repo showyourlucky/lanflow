@@ -19,6 +19,9 @@ import (
 
 const autoDownloadBytes = 4 << 20
 
+// 共享样本、分组下载配额和界面提示都以采样时间为起点。
+const autoDownloadCooldown = 5 * time.Minute
+
 // defaultAutoSwitch 只提供规则，空分组列表保证升级后不会自行启用。
 func defaultAutoSwitch() model.AutoSwitchSettings {
 	return model.AutoSwitchSettings{LowSpeedKiB: 500, LowSeconds: 20, SlowDelayMs: 1500, SlowCount: 3, FailureCount: 2, DownloadCount: 2, CooldownSeconds: 60, DownloadURL: "https://speed.cloudflare.com/__down?bytes=4194304", ConfirmURL: "https://www.apple.com/library/test/success.html"}
@@ -83,6 +86,7 @@ type autoSwitchRun struct {
 
 // autoCheckDispatch 保存调度锁内捕获的触发来源，防止派发到取锁间隙丢失触发源或吞掉同帧真实日志。
 type autoCheckDispatch struct {
+	probeNode      string // 派发时解析出的实际节点，不能用后续连接帧更新过的 r.probeNode 代替
 	low            bool   // 本轮是否由持续低速窗口触发
 	fromLog        bool   // 本轮是否消费了独立到达的拨号失败日志
 	retryReason    string // 派发时已有的重试原因
@@ -142,7 +146,12 @@ func (r *autoSwitchRun) observe(now time.Time, path []string, conns []model.Conn
 	if r.lowSince.IsZero() {
 		r.lowSince = now
 	}
-	return !r.busy && !now.Before(r.cooldown) && now.Sub(r.lowSince) >= time.Duration(cfg.LowSeconds)*time.Second && (r.lastDownload.IsZero() || now.Sub(r.lastDownload) >= 5*time.Minute)
+	return !r.busy && !now.Before(r.cooldown) && now.Sub(r.lowSince) >= time.Duration(cfg.LowSeconds)*time.Second && (r.lastDownload.IsZero() || now.Sub(r.lastDownload) >= autoDownloadCooldown)
+}
+
+// 下载冷却只属于采样时的实际节点。读取快照和处理连接帧时使用同一判据。
+func (r *autoSwitchRun) downloadCooling(now time.Time, probe string) bool {
+	return probe != "" && probe == r.lastDownloadProbeNode && !r.lastDownload.IsZero() && now.Sub(r.lastDownload) < autoDownloadCooldown
 }
 
 // autoCandidates 保留核心提供的成员顺序，只选择可以直接固定的具体节点。
@@ -203,7 +212,7 @@ func (s *Service) rankedAutoCandidates(group string, maxDelay int) []string {
 }
 
 // autoObserveLocked 在连接快照更新时运行，不增加定时网络请求；调用方持有 mu。
-// 返回值表示本帧是否有手动冷却首次到期需要合并发送一次 TopicProxies，通知远端缓存刷新。
+// 返回值表示本帧是否有手动或下载冷却失效，需要合并发送一次 TopicProxies 通知远端缓存刷新。
 func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) bool {
 	if s.state.st.Core != model.CoreRunning || s.state.settings.Mode == model.ModeDirect {
 		return false
@@ -251,6 +260,12 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 			r.status = i18n.T("监测中")
 			emitProxies = true
 		}
+		curProbe, probeOK := resolveAutoProbeNode(s.state.proxies, byName, g.Now)
+		// 在替换旧记录前处理换点，避免远端一直保留上一节点的冷却提示。
+		if r != nil && r.status == i18n.T("下载检测冷却中") && !r.downloadCooling(now, curProbe) {
+			r.status = i18n.T("监测中")
+			emitProxies = true
+		}
 		if r == nil || r.node != g.Now {
 			if r != nil && r.cancel != nil {
 				r.cancel()
@@ -263,7 +278,6 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 		}
 		// 嵌套子组实际节点变化或失去单一可解析节点时：中断低速窗口并递代，
 		// 同时清空旧节点组内下载配额与旧故障重试原因（保留旧节点的共享下载缓存）。
-		curProbe, probeOK := resolveAutoProbeNode(s.state.proxies, byName, g.Now)
 		if r.probeNode != "" && (!probeOK || curProbe != r.probeNode) {
 			r.lowSince = time.Time{}
 			r.lowGen++
@@ -306,6 +320,7 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 		}
 		// 在调度锁内完整捕获触发来源随任务传递，避免派发到任务取锁间隙丢失来源或吞掉同帧真实日志。
 		dispatch := autoCheckDispatch{
+			probeNode:      curProbe,
 			low:            low,
 			fromLog:        r.logPending && fromError,
 			retryReason:    r.retryReason,
