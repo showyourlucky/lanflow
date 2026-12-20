@@ -534,7 +534,7 @@ func (s *Service) onConnections(c controller.Connections) {
 	hadConns := len(s.state.conns) > 0
 	active, closed := s.state.tracker.update(c, now)
 	s.setConnsLocked(active)
-	emitProxies := s.autoObserveLocked(now, active)
+	emitProxies := s.autoObserveWithClosedLocked(now, active, closed)
 	for i := len(closed) - 1; i >= 0; i-- { // closed is newest first
 		s.state.closed.Push(closed[i])
 	}

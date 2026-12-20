@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +22,24 @@ const autoDownloadBytes = 4 << 20
 
 // 共享样本、分组下载配额和界面提示都以采样时间为起点。
 const autoDownloadCooldown = 5 * time.Minute
+
+const (
+	autoStallDuration    = 10 * time.Second // 同一目标挂起无有效回包的触发时长
+	autoZeroCloseWindow  = 30 * time.Second // 同一目标异常关闭的统计时间窗
+	autoZeroCloseCount   = 2                // 时间窗内异常关闭达到该次数时触发连通确认
+	autoMinProgressBps   = 1024             // 活跃连接视为有效下载回包的最低速率（1 KiB/s），过滤偶发几十字节滴水/控制帧
+	autoTinyCloseBytes   = 16 << 10         // 握手少量回包后超时关闭的下载上限（16 KiB，覆盖 TLS 证书链与极小错误响应）
+	autoTinyCloseMinAge  = 5 * time.Second  // 少量回包关闭须持续挂起且存活 ≥ 5 秒才计为超时失败，避免误伤正常短 API 与空闲 Keep-Alive
+	autoTargetMaxEntries = 64               // 单组按目标追踪表的最大条目数，防止高并发下内存无界增长
+	autoTargetProbeMax   = 8                // 目标级 A/B 差分对照最多检查的通用健康候选数
+)
+
+// autoTargetState 记录单个目标在当前节点上的假活（有发无收）与零回包关闭状态。
+type autoTargetState struct {
+	stallSince time.Time
+	closedAt   []time.Time
+	lastSeen   time.Time
+}
 
 // defaultAutoSwitch 只提供规则，空分组列表保证升级后不会自行启用。
 func defaultAutoSwitch() model.AutoSwitchSettings {
@@ -76,6 +95,10 @@ type autoSwitchRun struct {
 	lowSince, lastSample, cooldown, lastDownload time.Time
 	busy, errorPending, logPending               bool
 	logSeq                                       uint64 // 每次收到匹配的拨号失败日志时递增，防止旧任务收尾覆盖更晚到达的日志事件
+	logTarget                                    string // 最近一次拨号失败日志解析出的外网目标 host:port（供差分对照）
+	stallPending                                 bool   // 通道占用短重试期间保留的假活待办
+	stallTarget                                  string // 与 stallPending 绑定的外网目标 host:port
+	targets                                      map[string]*autoTargetState
 	status                                       string
 	probeNode                                    string // 最近观察到的实际探测节点，子组换点或失效时中断低速窗口并递代
 	retryReason                                  string
@@ -89,6 +112,9 @@ type autoCheckDispatch struct {
 	probeNode      string // 派发时解析出的实际节点，不能用后续连接帧更新过的 r.probeNode 代替
 	low            bool   // 本轮是否由持续低速窗口触发
 	fromLog        bool   // 本轮是否消费了独立到达的拨号失败日志
+	fromStall      bool   // 本轮是否由目标级假活/零回包触发
+	target         string // 触发来源携带的外网目标 host:port，供目标级 A/B 差分对照使用
+	fixedFallback  string // 固定节点失效回退时的原固定节点名（g.Fixed），非空表示固定回退接管
 	retryReason    string // 派发时已有的重试原因
 	retryProbeNode string // 与 retryReason 绑定的确认时实际节点
 	lowGen         uint64 // 派发时的低速窗口代次
@@ -101,6 +127,65 @@ type autoDownloadResult struct {
 	err   error
 }
 
+// autoConnMatchesPath 校验连接是否属于当前分组选择链（排除内部 hop、抓包回流、探测组及旧节点连接）。
+func autoConnMatchesPath(c model.Connection, path []string) bool {
+	if len(path) == 0 || c.IsInner() || c.CaptureReturn || slices.Contains(c.Chains, probeGroup) {
+		return false
+	}
+	chains := c.Chains
+	if c.CaptureLeg {
+		chains = c.CaptureReturnChains
+	}
+	// 子组换点后旧连接仍可能存活。从本组起逐项核对到实际节点，排除旧连接的流量。
+	index := slices.Index(chains, path[0])
+	return index >= 0 && len(chains)-index >= len(path) && slices.Equal(chains[index:index+len(path)], path)
+}
+
+// normalizeAutoTarget 将连接或日志中的目标规范化为可探测的外网 host:port；
+// 私网、回环、本地域名或非法端口返回空串，避免探测内网地址。
+func normalizeAutoTarget(host, dstIP string) string {
+	raw := strings.TrimSpace(host)
+	h, port, err := net.SplitHostPort(raw)
+	if err != nil {
+		return ""
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 {
+		return ""
+	}
+	h = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+	if h == "" {
+		h = strings.TrimSpace(dstIP)
+	}
+	if h == "" {
+		return ""
+	}
+	portStr := strconv.Itoa(p)
+	if ip := net.ParseIP(h); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return ""
+		}
+		return net.JoinHostPort(ip.String(), portStr)
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".lan") || strings.HasSuffix(h, ".internal") {
+		return ""
+	}
+	if strings.ContainsAny(h, " \t\r\n/\\") {
+		return ""
+	}
+	return net.JoinHostPort(h, portStr)
+}
+
+// autoConnTargetKey 返回连接用于目标级假活追踪的规范键；UDP 53（DNS）跳过不计入。
+func autoConnTargetKey(c model.Connection) (key string, skip bool) {
+	if strings.EqualFold(c.Network, "udp") {
+		if _, port, err := net.SplitHostPort(strings.TrimSpace(c.Host)); err == nil && port == "53" {
+			return "", true
+		}
+	}
+	return normalizeAutoTarget(c.Host, c.DstIP), false
+}
+
 // observe 只观察当前节点的真实业务连接；低流量从不直接执行切换。
 // 成员变化时的取消旧任务与替换指针由 autoObserveLocked 统一负责，此处不再原地覆写。
 func (r *autoSwitchRun) observe(now time.Time, path []string, conns []model.Connection, cfg model.AutoSwitchSettings) bool {
@@ -109,21 +194,16 @@ func (r *autoSwitchRun) observe(now time.Time, path []string, conns []model.Conn
 			r.lowSince = time.Time{}
 			r.lowGen++
 		}
+		// 休眠或长间隙后同步清空挂起计时，防止跨休眠时段误算为持续挂起无回包。
+		for _, st := range r.targets {
+			st.stallSince = time.Time{}
+		}
 	}
 	r.lastSample = now
 	var speed int64
 	active := false
 	for _, c := range conns {
-		if len(path) == 0 || c.IsInner() || c.CaptureReturn || slices.Contains(c.Chains, probeGroup) {
-			continue
-		}
-		chains := c.Chains
-		if c.CaptureLeg {
-			chains = c.CaptureReturnChains
-		}
-		// 子组换点后旧连接仍可能存活。从本组起逐项核对到实际节点，排除旧连接的流量。
-		index := slices.Index(chains, path[0])
-		if index < 0 || len(chains)-index < len(path) || !slices.Equal(chains[index:index+len(path)], path) {
+		if !autoConnMatchesPath(c, path) {
 			continue
 		}
 		active = active || c.Download > 0
@@ -147,6 +227,181 @@ func (r *autoSwitchRun) observe(now time.Time, path []string, conns []model.Conn
 		r.lowSince = now
 	}
 	return !r.busy && !now.Before(r.cooldown) && now.Sub(r.lowSince) >= time.Duration(cfg.LowSeconds)*time.Second && (r.lastDownload.IsZero() || now.Sub(r.lastDownload) >= autoDownloadCooldown)
+}
+
+// isAutoFailedClose 判断已关闭连接是否属于异常失败关闭：
+// 1. 有上行且完全零回包（Upload > 0 && Download == 0）；
+// 2. 已有少量回包（如 TLS 握手 < 16 KiB），但在当前目标已挂起 ≥ 5 秒且连接存活 ≥ 5 秒后超时断开。
+// 正常短 API（< 5 秒完成）与正常空闲 Keep-Alive（未点亮挂起）均返回 false。
+func isAutoFailedClose(c model.Connection, st *autoTargetState, now time.Time) bool {
+	if c.Upload <= 0 {
+		return false
+	}
+	if c.Download == 0 {
+		return true
+	}
+	if c.Download >= autoTinyCloseBytes || c.Start.IsZero() || st == nil || st.stallSince.IsZero() {
+		return false
+	}
+	end := c.ClosedAt
+	if end.IsZero() {
+		end = now
+	}
+	return end.Sub(c.Start) >= autoTinyCloseMinAge && now.Sub(st.stallSince) >= autoTinyCloseMinAge
+}
+
+// observeTargets 按目标 host:port 追踪当前选择链上的假活连接：
+// 1. 建连零回包（Upload > 0 && Download == 0）或已建连后发出新请求无有效回包（UpSpeed > 0 && DownSpeed < 1 KiB/s）点亮挂起，
+//    只要该目标仍有活跃连接且持续无有效回包（DownSpeed < 1 KiB/s）满 10 秒即命中；纯空闲 Keep-Alive 长连接不会点亮；
+// 2. 30 秒内同一目标连续 ≥ 2 条异常关闭（零回包关闭，或挂起 ≥ 5 秒且下载 < 16 KiB 的超时关闭）也命中；
+// 同组其他页面的正常流量不会掩盖卡死目标；命中后返回触发目标并清理该目标计数。
+func (r *autoSwitchRun) observeTargets(now time.Time, path []string, conns, closed []model.Connection) (string, bool) {
+	if len(path) == 0 {
+		r.targets = nil
+		return "", false
+	}
+	downProgress := map[string]bool{}
+	hasActive := map[string]bool{}
+	stalled := map[string]bool{}
+	closedZeros := map[string]int{}
+	for _, c := range conns {
+		if !autoConnMatchesPath(c, path) {
+			continue
+		}
+		key, skip := autoConnTargetKey(c)
+		if skip {
+			continue
+		}
+		hasActive[key] = true
+		if c.DownSpeed >= autoMinProgressBps {
+			downProgress[key] = true
+		} else if (c.Upload > 0 && c.Download == 0) || (c.UpSpeed > 0 && c.DownSpeed < autoMinProgressBps) {
+			stalled[key] = true
+		}
+	}
+	for _, c := range closed {
+		if !autoConnMatchesPath(c, path) {
+			continue
+		}
+		key, skip := autoConnTargetKey(c)
+		if skip {
+			continue
+		}
+		var st *autoTargetState
+		if r.targets != nil {
+			st = r.targets[key]
+		}
+		if isAutoFailedClose(c, st, now) {
+			closedZeros[key]++
+		} else if c.Download > 0 {
+			downProgress[key] = true
+		}
+	}
+	for key := range downProgress {
+		delete(r.targets, key)
+	}
+	ensure := func(key string) *autoTargetState {
+		if r.targets == nil {
+			r.targets = map[string]*autoTargetState{}
+		}
+		st := r.targets[key]
+		if st == nil {
+			st = &autoTargetState{}
+			r.targets[key] = st
+		}
+		st.lastSeen = now
+		return st
+	}
+	for key := range stalled {
+		if downProgress[key] {
+			continue
+		}
+		st := ensure(key)
+		if st.stallSince.IsZero() {
+			st.stallSince = now
+		}
+	}
+	for key, count := range closedZeros {
+		if downProgress[key] {
+			continue
+		}
+		st := ensure(key)
+		for range count {
+			st.closedAt = append(st.closedAt, now)
+		}
+	}
+	var hitKey string
+	var hitAt time.Time
+	hit := false
+	for key, st := range r.targets {
+		// 仅当该目标已无活跃连接时清空挂起计时；已点亮挂起且活跃连接仍在干等回包（UpSpeed 归 0、DownSpeed 仍 0）则继续计时。
+		if !stalled[key] && (!hasActive[key] || st.stallSince.IsZero()) {
+			st.stallSince = time.Time{}
+		} else if hasActive[key] && !st.stallSince.IsZero() {
+			st.lastSeen = now
+		}
+		if len(st.closedAt) > 0 {
+			keep := st.closedAt[:0]
+			for _, ts := range st.closedAt {
+				if now.Sub(ts) <= autoZeroCloseWindow {
+					keep = append(keep, ts)
+				}
+			}
+			st.closedAt = keep
+		}
+		if st.stallSince.IsZero() && len(st.closedAt) == 0 {
+			delete(r.targets, key)
+			continue
+		}
+		if now.Sub(st.lastSeen) > 2*autoZeroCloseWindow {
+			delete(r.targets, key)
+			continue
+		}
+		stallHit := !st.stallSince.IsZero() && now.Sub(st.stallSince) >= autoStallDuration
+		closeHit := len(st.closedAt) >= autoZeroCloseCount
+		if !stallHit && !closeHit {
+			continue
+		}
+		// 优先选择带明确外网 host:port 的目标，同级别按更早出现优先。
+		candAt := st.lastSeen
+		if stallHit {
+			candAt = st.stallSince
+		} else if len(st.closedAt) > 0 {
+			candAt = st.closedAt[0]
+		}
+		if !hit || (hitKey == "" && key != "") || ((hitKey == "") == (key == "") && candAt.Before(hitAt)) {
+			hit = true
+			hitKey = key
+			hitAt = candAt
+		}
+	}
+	r.trimAutoTargets()
+	if !hit {
+		return "", false
+	}
+	if st := r.targets[hitKey]; st != nil {
+		st.stallSince = time.Time{}
+		st.closedAt = nil
+		delete(r.targets, hitKey)
+	}
+	return hitKey, true
+}
+
+// trimAutoTargets 限制单组目标追踪表规模，超出上限时淘汰最近最少活跃条目。
+func (r *autoSwitchRun) trimAutoTargets() {
+	for len(r.targets) > autoTargetMaxEntries {
+		var oldestKey string
+		var oldestAt time.Time
+		first := true
+		for k, st := range r.targets {
+			if first || st.lastSeen.Before(oldestAt) {
+				first = false
+				oldestKey = k
+				oldestAt = st.lastSeen
+			}
+		}
+		delete(r.targets, oldestKey)
+	}
 }
 
 // 下载冷却只属于采样时的实际节点。读取快照和处理连接帧时使用同一判据。
@@ -211,9 +466,14 @@ func (s *Service) rankedAutoCandidates(group string, maxDelay int) []string {
 	return nodes
 }
 
-// autoObserveLocked 在连接快照更新时运行，不增加定时网络请求；调用方持有 mu。
-// 返回值表示本帧是否有手动或下载冷却失效，需要合并发送一次 TopicProxies 通知远端缓存刷新。
+// autoObserveLocked 兼容既有调用方（不含本帧已关闭连接列表）；调用方持有 mu。
 func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) bool {
+	return s.autoObserveWithClosedLocked(now, conns, nil)
+}
+
+// autoObserveWithClosedLocked 在连接快照更新时运行，不增加定时网络请求；调用方持有 mu。
+// 返回值表示本帧是否有手动或下载冷却失效，需要合并发送一次 TopicProxies 通知远端缓存刷新。
+func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []model.Connection) bool {
 	if s.state.st.Core != model.CoreRunning || s.state.settings.Mode == model.ModeDirect {
 		return false
 	}
@@ -266,21 +526,29 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 			r.status = i18n.T("监测中")
 			emitProxies = true
 		}
+		// 识别自动组固定节点不可用并被内核回退（Fixed != Now）的有效状态，跳过未就绪与 COMPATIBLE 占位态。
+		fixedFallback := g.CanFix() && g.Fixed != "" && g.Now != "" && g.Now != "COMPATIBLE" && hasLoadedMembers(g.All) && g.Fixed != g.Now
 		if r == nil || r.node != g.Now {
-			if r != nil && r.cancel != nil {
-				r.cancel()
+			prev := r
+			if prev != nil && prev.cancel != nil {
+				prev.cancel()
 			}
 			r = &autoSwitchRun{node: g.Now}
-			if s.autoRuns[g.Name] != nil {
+			// 常规成员变化进入冷却；但固定节点刚失效回退到新节点时免除冷却，立即允许接管确认。
+			if prev != nil && !(fixedFallback && prev.node == g.Fixed) {
 				r.cooldown = now.Add(time.Duration(cfg.CooldownSeconds) * time.Second)
 			}
 			s.autoRuns[g.Name] = r
 		}
 		// 嵌套子组实际节点变化或失去单一可解析节点时：中断低速窗口并递代，
-		// 同时清空旧节点组内下载配额与旧故障重试原因（保留旧节点的共享下载缓存）。
+		// 同时清空旧节点组内下载配额、目标假活状态与旧故障重试原因（保留旧节点的共享下载缓存）。
 		if r.probeNode != "" && (!probeOK || curProbe != r.probeNode) {
 			r.lowSince = time.Time{}
 			r.lowGen++
+			r.targets = nil
+			r.stallPending = false
+			r.stallTarget = ""
+			r.logTarget = ""
 		}
 		if probeOK {
 			r.probeNode = curProbe
@@ -310,19 +578,57 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 			}
 		}
 		low := r.observe(now, path, conns, cfg)
-		fromError := r.errorPending && !r.busy && !now.Before(r.cooldown)
+		stallTarget, stalledNow := r.observeTargets(now, path, conns, closed)
+		// 真实假活/零回包信号与拨号失败一样，须清除残留的旧带宽重试原因，避免跳过连通确认或在空闲时触发下载测速。
+		if stalledNow && r.retryReason == i18n.T("下载速度持续低于阈值") {
+			r.retryReason = ""
+			r.retryProbeNode = ""
+			if !r.logPending {
+				r.errorPending = false
+			}
+		}
+		ready := !r.busy && !now.Before(r.cooldown)
+		fromFixed := fixedFallback && ready
+		fromStall := (stalledNow || r.stallPending) && ready
+		if stallTarget == "" && r.stallPending {
+			stallTarget = r.stallTarget
+		}
+		fromError := r.errorPending && ready
 		// 带宽备用重试沿用业务连接门槛；空闲时保留待重试状态但不发送下载请求（新拨号日志不受此限）。
 		if r.retryReason == i18n.T("下载速度持续低于阈值") && r.lowSince.IsZero() && !r.logPending {
 			fromError = false
 		}
-		if !low && !fromError {
+		if !low && !fromError && !fromStall && !fromFixed {
 			continue
+		}
+		if fromFixed {
+			// 固定失效接管单独派发，不提前清空同帧尚未消费的日志与假活待办。
+			dispatch := autoCheckDispatch{
+				probeNode:     curProbe,
+				fixedFallback: g.Fixed,
+				lowGen:        r.lowGen,
+				logSeq:        r.logSeq,
+			}
+			r.busy = true
+			r.status = i18n.T("正在确认节点状态")
+			name := g.Name
+			s.goBackground(func() { s.autoCheckWith(name, r, cfg, dispatch) })
+			continue
+		}
+		// 拨号日志与假活信号均可携带失败目标，供通用探针通过后的 A/B 差分对照使用。
+		target := ""
+		if r.logPending && fromError && r.logTarget != "" {
+			target = r.logTarget
+		} else if fromStall && stallTarget != "" {
+			target = stallTarget
 		}
 		// 在调度锁内完整捕获触发来源随任务传递，避免派发到任务取锁间隙丢失来源或吞掉同帧真实日志。
 		dispatch := autoCheckDispatch{
 			probeNode:      curProbe,
 			low:            low,
 			fromLog:        r.logPending && fromError,
+			fromStall:      fromStall,
+			target:         target,
 			retryReason:    r.retryReason,
 			retryProbeNode: r.retryProbeNode,
 			lowGen:         r.lowGen,
@@ -331,6 +637,9 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 		r.busy = true
 		r.errorPending = false
 		r.logPending = false
+		r.logTarget = ""
+		r.stallPending = false
+		r.stallTarget = ""
 		r.status = i18n.T("正在确认节点状态")
 		name := g.Name
 		s.goBackground(func() { s.autoCheckWith(name, r, cfg, dispatch) })
@@ -340,17 +649,23 @@ func (s *Service) autoObserveLocked(now time.Time, conns []model.Connection) boo
 
 // autoDialTarget 先在同一快照中确定完整的拨号目标，再处理规则和进程说明。
 func autoDialTarget(payload string, snap model.ProxySnapshot) string {
+	target, _ := autoDialEvent(payload, snap)
+	return target
+}
+
+// autoDialEvent 解析拨号失败日志所属的代理组名与规范化外网目标地址（host:port）。
+func autoDialEvent(payload string, snap model.ProxySnapshot) (string, string) {
 	body, ok := strings.CutPrefix(payload, "[TCP] dial ")
 	if !ok {
 		body, ok = strings.CutPrefix(payload, "[UDP] dial ")
 	}
 	if !ok {
-		return ""
+		return "", ""
 	}
 	left, right, ok := strings.Cut(body, " --> ")
 	dest, detail, failed := strings.Cut(right, " error: ")
 	if !ok || !failed || dest == "" || detail == "" {
-		return ""
+		return "", ""
 	}
 	// 名称允许含空格和括号。只查空格前的候选前缀，避免为每行日志遍历整个节点池。
 	var target string
@@ -363,7 +678,7 @@ func autoDialTarget(payload string, snap model.ProxySnapshot) string {
 	}
 	// 最长名称为叶节点时不能再退回较短的同前缀组名。
 	if target == "" || !slices.ContainsFunc(snap.Groups, func(g model.ProxyGroup) bool { return g.Name == target }) {
-		return ""
+		return "", ""
 	}
 	source := left[len(target)+1:]
 	if rule, match := strings.CutPrefix(source, "(match "); match {
@@ -373,9 +688,9 @@ func autoDialTarget(payload string, snap model.ProxySnapshot) string {
 		source, _, _ = strings.Cut(source, "(")
 	}
 	if source == "" || strings.Contains(source, " ") {
-		return ""
+		return "", ""
 	}
-	return target
+	return target, normalizeAutoTarget(dest, "")
 }
 
 // autoLogLocked 只通知拨号目标及其当前选择路径上的启用组，不能从叶节点反推父组。
@@ -390,7 +705,7 @@ func (s *Service) autoLogLocked(level, payload string) {
 		return
 	}
 	snap := s.state.proxies
-	target := autoDialTarget(payload, snap)
+	target, dest := autoDialEvent(payload, snap)
 	if target == "" {
 		return
 	}
@@ -421,6 +736,9 @@ func (s *Service) autoLogLocked(level, payload string) {
 		}
 		r.errorPending = true
 		r.logPending = true
+		if dest != "" {
+			r.logTarget = dest
+		}
 		r.logSeq++
 	}
 }
@@ -553,6 +871,39 @@ func (s *Service) autoCurrentLocked(group string, r *autoSwitchRun, cfg model.Au
 	for _, g := range s.state.proxies.Groups {
 		if g.Name == group {
 			return g.Now == r.node
+		}
+	}
+	return false
+}
+
+// autoFixedFallbackValidLocked 核对自动组仍处于本次接管的固定失效回退态（未恢复也未被外部改写）。
+func (s *Service) autoFixedFallbackValidLocked(group, fixed string) bool {
+	if fixed == "" {
+		return true
+	}
+	for _, g := range s.state.proxies.Groups {
+		if g.Name == group {
+			return g.CanFix() && g.Fixed == fixed && g.Now != "" && g.Now != "COMPATIBLE" && g.Fixed != g.Now
+		}
+	}
+	return false
+}
+
+// autoCanFixMemberLocked 判断 node 是否是 group 中可直接固定的具体节点（非子组、非内置策略）。
+func (s *Service) autoCanFixMemberLocked(group, node string) bool {
+	if node == "" || node == "DIRECT" || node == "REJECT" {
+		return false
+	}
+	p, ok := s.state.proxies.Proxies[node]
+	if !ok {
+		return false
+	}
+	if _, isGroup := groupTypes[p.Type]; isGroup {
+		return false
+	}
+	for _, g := range s.state.proxies.Groups {
+		if g.Name == group {
+			return slices.Contains(g.All, node)
 		}
 	}
 	return false

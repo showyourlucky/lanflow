@@ -187,7 +187,9 @@ type deps struct {
 	netinfo    func(ctx context.Context) (model.NetInfo, error)
 	httpDirect func(timeout time.Duration) *http.Client
 	httpVia    func(port int, timeout time.Duration) *http.Client
-	freePort   func() (int, error)
+	// autoTargetProbe 用于单元测试注入目标级只读建连探测（nil 时生产环境使用 probeTargetVia）。
+	autoTargetProbe func(ctx context.Context, port int, target string) (int, error)
+	freePort        func() (int, error)
 	portInUse  func(port int, lan bool) bool
 	// waitPortFree waits up to timeout for closed TCP sockets that still
 	// prevent binding after a privileged core exits. nil = report a busy

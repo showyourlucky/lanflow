@@ -52,6 +52,11 @@ func init() {
 			"范围 1–4999 毫秒；单地址 5 秒超时按连接失败计":   "Range 1-4999 ms; a 5 s per-URL timeout counts as a connection failure.",
 			"当前已保存的值达到或超过 5000 毫秒请求超时，超时会按连接失败计，请调整为 1–4999": "The saved value meets or exceeds the 5000 ms request timeout (timeouts count as connection failures). Adjust it to 1-4999.",
 			"当前配置中未找到":                       "Not found in the current profile",
+			"固定节点不可用，已切至可用节点":                "Fixed node unavailable; switched to a healthy node",
+			"固定节点及回退节点均不可用":                  "Both fixed and fallback nodes are unavailable",
+			"无法访问目标 %s":                      "Cannot reach target %s",
+			"目标 %s 在备用节点同样不可达，保留当前节点":        "Target %s is also unreachable on backup nodes. Keeping the current node.",
+			"探测通道不可用：%w":                     "Probe channel unavailable: %w",
 		}
 	})
 }

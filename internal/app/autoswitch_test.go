@@ -1,9 +1,12 @@
 package app
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -3138,5 +3141,708 @@ func TestAutoSwitchGlobalDispatch(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// 辅助函数：等待指定分组的自动切换后台任务退出忙态。
+func waitAutoRunIdle(t *testing.T, s *Service, group string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.RLock()
+		r := s.autoRuns[group]
+		busy := r != nil && r.busy
+		s.mu.RUnlock()
+		if !busy {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("分组 %s 自动切换任务超时未完成", group)
+}
+
+// 守门：自动组固定节点不可用并由内核回退（Fixed != Now）时，不区分手动/自动固定，
+// 若当前回退节点健康则直接固定到该回退节点以消除「固定不可用」，且从原固定节点回退瞬间免冷却触发。
+func TestAutoSwitchFixedFallbackFixesHealthyFallbackNode(t *testing.T) {
+	for _, manualOrigin := range []bool{false, true} {
+		name := "自动固定来源"
+		if manualOrigin {
+			name = "手动固定来源"
+		}
+		t.Run(name, func(t *testing.T) {
+			h, _, _ := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+				h.ctrl.mu.Lock()
+				node := h.ctrl.proxies[probeGroup].Now
+				h.ctrl.mu.Unlock()
+				if node == "香港 01" {
+					autoFailConnection(w)
+					return
+				}
+				w.WriteHeader(204)
+			})
+			now := time.Unix(2000, 0)
+			h.s.d.now = func() time.Time { return now }
+
+			if manualOrigin {
+				// 用户手动固定「香港 01」，处于手动冷却期内。
+				if err := h.s.SelectProxy("自动选择", "香港 01"); err != nil {
+					t.Fatalf("手动固定失败：%v", err)
+				}
+			} else {
+				h.s.mu.Lock()
+				h.s.autoRuns["自动选择"] = &autoSwitchRun{node: "香港 01"}
+				h.s.mu.Unlock()
+			}
+
+			// 内核判定固定节点「香港 01」不可用并临时回退到「东京 03」（Fixed != Now）。
+			h.ctrl.mu.Lock()
+			g := h.ctrl.proxies["自动选择"]
+			g.Fixed = "香港 01"
+			g.Now = "东京 03"
+			h.ctrl.proxies["自动选择"] = g
+			h.ctrl.mu.Unlock()
+			h.s.refreshProxies()
+
+			h.s.mu.Lock()
+			h.s.autoObserveWithClosedLocked(now.Add(time.Second), nil, nil)
+			h.s.mu.Unlock()
+			waitAutoRunIdle(t, h.s, "自动选择")
+
+			h.ctrl.mu.Lock()
+			got := h.ctrl.proxies["自动选择"]
+			h.ctrl.mu.Unlock()
+			if got.Now != "东京 03" || got.Fixed != "东京 03" {
+				t.Fatalf("固定不可用回退到健康节点后应固定到「东京 03」，实际：%+v", got)
+			}
+			h.s.mu.RLock()
+			_, faulted := h.s.autoFaults["香港 01"]
+			h.s.mu.RUnlock()
+			if !faulted {
+				t.Fatal("已失效的原固定节点「香港 01」应记入故障降权")
+			}
+		})
+	}
+}
+
+// 守门：自动组固定节点不可用回退后，若回退节点本身也不可用，必须跳过原固定节点与回退节点，
+// 自动固定到下一个健康候选，并将原固定节点和失败回退节点一并降权。
+func TestAutoSwitchFixedFallbackSwitchesWhenFallbackAlsoFails(t *testing.T) {
+	h, _, _ := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+		h.ctrl.mu.Lock()
+		node := h.ctrl.proxies[probeGroup].Now
+		h.ctrl.mu.Unlock()
+		if node == "香港 01" || node == "东京 03" {
+			autoFailConnection(w)
+			return
+		}
+		w.WriteHeader(204)
+	})
+	now := time.Unix(2000, 0)
+	h.s.d.now = func() time.Time { return now }
+	h.s.mu.Lock()
+	h.s.autoRuns["自动选择"] = &autoSwitchRun{node: "香港 01"}
+	h.s.mu.Unlock()
+
+	h.ctrl.mu.Lock()
+	g := h.ctrl.proxies["自动选择"]
+	g.Fixed = "香港 01"
+	g.Now = "东京 03"
+	h.ctrl.proxies["自动选择"] = g
+	h.ctrl.mu.Unlock()
+	h.s.refreshProxies()
+
+	h.s.mu.Lock()
+	h.s.autoObserveWithClosedLocked(now.Add(time.Second), nil, nil)
+	h.s.mu.Unlock()
+	waitAutoRunIdle(t, h.s, "自动选择")
+
+	h.ctrl.mu.Lock()
+	got := h.ctrl.proxies["自动选择"]
+	h.ctrl.mu.Unlock()
+	if got.Now != "美国 05" || got.Fixed != "美国 05" {
+		t.Fatalf("固定节点与回退节点均不可用时应切至健康候选「美国 05」，实际：%+v", got)
+	}
+	h.s.mu.RLock()
+	_, faultA := h.s.autoFaults["香港 01"]
+	_, faultB := h.s.autoFaults["东京 03"]
+	h.s.mu.RUnlock()
+	if !faultA || !faultB {
+		t.Fatalf("原固定节点与不可用回退节点均应降权：香港01=%v 东京03=%v", faultA, faultB)
+	}
+}
+
+// 守门：固定失效回退边界——未就绪/COMPATIBLE 占位态不触发，全不可用进入冷却，检测途中取消固定撤销提交。
+func TestAutoSwitchFixedFallbackGuards(t *testing.T) {
+	t.Run("未就绪或COMPATIBLE占位态不触发", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			all  []string
+			now  string
+		}{
+			{"仅含COMPATIBLE", []string{"COMPATIBLE"}, "COMPATIBLE"},
+			{"当前为COMPATIBLE", []string{"香港 01", "东京 03"}, "COMPATIBLE"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := &Service{closing: true}
+				s.state.st.Core = model.CoreRunning
+				s.state.settings.AutoSwitch = normalizeAutoSwitch(model.AutoSwitchSettings{Groups: []string{"自动选择"}})
+				raw := sampleProxies()
+				g := raw["自动选择"]
+				g.Fixed = "香港 01"
+				g.Now = tc.now
+				g.All = tc.all
+				raw["自动选择"] = g
+				s.state.proxies = buildSnapshot(raw, nil, "")
+				s.autoObserveWithClosedLocked(time.Unix(3000, 0), nil, nil)
+				if r := s.autoRuns["自动选择"]; r != nil && r.busy {
+					t.Fatalf("占位态不应派发固定回退检测：%+v", r)
+				}
+			})
+		}
+	})
+
+	t.Run("全部不可用时保留当前节点并进入冷却", func(t *testing.T) {
+		var probes atomic.Int32
+		h, _, _ := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+			probes.Add(1)
+			autoFailConnection(w)
+		})
+		now := time.Unix(3000, 0)
+		h.s.d.now = func() time.Time { return now }
+		h.s.mu.Lock()
+		h.s.autoRuns["自动选择"] = &autoSwitchRun{node: "香港 01"}
+		h.s.mu.Unlock()
+		h.ctrl.mu.Lock()
+		g := h.ctrl.proxies["自动选择"]
+		g.Fixed = "香港 01"
+		g.Now = "东京 03"
+		h.ctrl.proxies["自动选择"] = g
+		h.ctrl.mu.Unlock()
+		h.s.refreshProxies()
+
+		h.s.mu.Lock()
+		h.s.autoObserveWithClosedLocked(now.Add(time.Second), nil, nil)
+		h.s.mu.Unlock()
+		waitAutoRunIdle(t, h.s, "自动选择")
+
+		before := probes.Load()
+		// 冷却期内再次收到连接帧不得重复触发探测。
+		h.s.mu.Lock()
+		h.s.autoObserveWithClosedLocked(now.Add(10*time.Second), nil, nil)
+		h.s.mu.Unlock()
+		if probes.Load() != before {
+			t.Fatalf("冷却期内不应重复触发固定回退探测：before=%d after=%d", before, probes.Load())
+		}
+		h.s.mu.RLock()
+		st := h.s.autoRuns["自动选择"].status
+		h.s.mu.RUnlock()
+		if !strings.Contains(st, "没有检测通过的备用节点") {
+			t.Fatalf("全不可用状态不符：%q", st)
+		}
+	})
+
+	t.Run("检测期间外部取消固定应撤销提交", func(t *testing.T) {
+		var once sync.Once
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+			once.Do(func() {
+				// 模拟检测期间外部把 Fixed 清空（取消固定）。
+				h.ctrl.mu.Lock()
+				g := h.ctrl.proxies["自动选择"]
+				g.Fixed = ""
+				h.ctrl.proxies["自动选择"] = g
+				h.ctrl.mu.Unlock()
+				h.s.refreshProxies()
+			})
+			w.WriteHeader(204)
+		})
+		h.ctrl.mu.Lock()
+		g := h.ctrl.proxies["自动选择"]
+		g.Fixed = "香港 01"
+		g.Now = "东京 03"
+		h.ctrl.proxies["自动选择"] = g
+		h.ctrl.mu.Unlock()
+		h.s.refreshProxies()
+		h.s.mu.Lock()
+		r.node = "东京 03"
+		r.busy = true
+		h.s.mu.Unlock()
+
+		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{
+			probeNode:     "东京 03",
+			fixedFallback: "香港 01",
+		})
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"]
+		h.ctrl.mu.Unlock()
+		if got.Fixed != "" {
+			t.Fatalf("外部已取消固定，旧任务不应重新写回固定状态：%+v", got)
+		}
+	})
+}
+
+// 守门：目标级假活/零回包观察——覆盖挂起 ≥ 10s、30s 内 ≥ 2 次零回包关闭、同组正常流量不掩盖、
+// 同目标恢复清零、纯空闲/UDP 53/私网/休眠跨度不误触与内存上界淘汰。
+func TestAutoSwitchStallObservation(t *testing.T) {
+	path := []string{"组", "节点A"}
+	start := time.Unix(1000, 0)
+
+	t.Run("纯空闲与挂起时长边界", func(t *testing.T) {
+		r := autoSwitchRun{node: "节点A"}
+		idle := []model.Connection{{Host: "example.com:443", Chains: []string{"组", "节点A"}}}
+		if _, hit := r.observeTargets(start, path, idle, nil); hit {
+			t.Fatal("纯空闲连接不应触发假活")
+		}
+		if _, hit := r.observeTargets(start.Add(20*time.Second), path, idle, nil); hit {
+			t.Fatal("持续纯空闲连接不应触发假活")
+		}
+		stalled := []model.Connection{{Host: "Blocked.Example:443", Upload: 512, Download: 0, Chains: []string{"组", "节点A"}}}
+		if _, hit := r.observeTargets(start.Add(30*time.Second), path, stalled, nil); hit {
+			t.Fatal("首次挂起不应立即触发")
+		}
+		if _, hit := r.observeTargets(start.Add(39*time.Second), path, stalled, nil); hit {
+			t.Fatal("挂起未满 10 秒不应触发")
+		}
+		target, hit := r.observeTargets(start.Add(40*time.Second), path, stalled, nil)
+		if !hit || target != "blocked.example:443" {
+			t.Fatalf("挂起满 10 秒应命中规范化目标：hit=%v target=%q", hit, target)
+		}
+	})
+
+	t.Run("同组其他页面正常下载不掩盖卡死目标且同目标恢复即清零", func(t *testing.T) {
+		r := autoSwitchRun{node: "节点A"}
+		both := []model.Connection{
+			{Host: "other.example:443", Upload: 200, Download: 8192, DownSpeed: 102400, Chains: []string{"组", "节点A"}},
+			{Host: "stuck.example:443", Upload: 512, Download: 0, Chains: []string{"组", "节点A"}},
+		}
+		r.observeTargets(start, path, both, nil)
+		target, hit := r.observeTargets(start.Add(10*time.Second), path, both, nil)
+		if !hit || target != "stuck.example:443" {
+			t.Fatalf("同组其他页面有正常流量时卡死目标仍应触发：hit=%v target=%q", hit, target)
+		}
+		// 同目标恢复下载回包后，挂起计时必须清零。
+		r.observeTargets(start.Add(20*time.Second), path, both, nil)
+		recovered := []model.Connection{
+			{Host: "stuck.example:443", Upload: 512, Download: 4096, DownSpeed: 2048, Chains: []string{"组", "节点A"}},
+		}
+		r.observeTargets(start.Add(25*time.Second), path, recovered, nil)
+		if _, hit := r.observeTargets(start.Add(31*time.Second), path, both, nil); hit {
+			t.Fatal("同目标恢复下载后应清零旧挂起计时")
+		}
+	})
+
+	t.Run("30秒内连续2次零回包关闭触发且超窗不触发", func(t *testing.T) {
+		r := autoSwitchRun{node: "节点A"}
+		closedZero := []model.Connection{{Host: "retry.example:443", Upload: 300, Download: 0, Chains: []string{"组", "节点A"}}}
+		if _, hit := r.observeTargets(start, path, nil, closedZero); hit {
+			t.Fatal("单次零回包关闭不应触发")
+		}
+		// 超过 30 秒后旧记录过期，第二次关闭仍只计 1 次。
+		if _, hit := r.observeTargets(start.Add(31*time.Second), path, nil, closedZero); hit {
+			t.Fatal("超 30 秒时间窗的零回包关闭不应累加触发")
+		}
+		// 30 秒内再次关闭，满足 2 次立即触发。
+		target, hit := r.observeTargets(start.Add(40*time.Second), path, nil, closedZero)
+		if !hit || target != "retry.example:443" {
+			t.Fatalf("30 秒内连续 2 次零回包关闭应触发：hit=%v target=%q", hit, target)
+		}
+	})
+
+	t.Run("UDP53跳过、私网不产外网键、休眠清挂起与64项上限", func(t *testing.T) {
+		r := autoSwitchRun{node: "节点A"}
+		dns := []model.Connection{{Host: "8.8.8.8:53", Network: "udp", Upload: 100, Download: 0, Chains: []string{"组", "节点A"}}}
+		r.observeTargets(start, path, dns, nil)
+		if _, hit := r.observeTargets(start.Add(15*time.Second), path, dns, nil); hit {
+			t.Fatal("UDP 53 DNS 查询不应触发假活")
+		}
+		if got := normalizeAutoTarget("192.168.1.10:443", ""); got != "" {
+			t.Fatalf("私网地址不应作为外网探测目标：%q", got)
+		}
+		if got := normalizeAutoTarget("localhost:8080", ""); got != "" {
+			t.Fatalf("localhost 不应作为外网探测目标：%q", got)
+		}
+		// 采样间隔 > 15s（休眠唤醒）时 observe 会清空 stallSince。
+		cfg := defaultAutoSwitch()
+		stalled := []model.Connection{{Host: "sleep.example:443", Upload: 100, Download: 0, Chains: []string{"组", "节点A"}}}
+		r.observe(start, path, stalled, cfg)
+		r.observeTargets(start, path, stalled, nil)
+		r.observe(start.Add(20*time.Second), path, stalled, cfg)
+		if _, hit := r.observeTargets(start.Add(20*time.Second), path, stalled, nil); hit {
+			t.Fatal("超过 15 秒采样间隔后不应把休眠跨度算作持续挂起")
+		}
+		// 写入 80 个不同目标，表规模必须被裁剪到上限 64 以内。
+		var many []model.Connection
+		for i := range 80 {
+			many = append(many, model.Connection{
+				Host:   fmt.Sprintf("host-%d.example:443", i),
+				Upload: 64,
+				Chains: []string{"组", "节点A"},
+			})
+		}
+		r.observeTargets(start.Add(21*time.Second), path, many, nil)
+		if len(r.targets) > autoTargetMaxEntries {
+			t.Fatalf("目标追踪表超出上限：%d > %d", len(r.targets), autoTargetMaxEntries)
+		}
+	})
+
+	t.Run("握手后发请求无回包持续10秒触发且空闲KeepAlive不误触", func(t *testing.T) {
+		r := autoSwitchRun{node: "节点A"}
+		// 正常空闲 Keep-Alive 长连接：之前下载过（Download > 0），此刻 UpSpeed=0、DownSpeed=0，绝不应点亮挂起。
+		keepAlive := []model.Connection{{Host: "idle.example:443", Upload: 1024, Download: 4096, UpSpeed: 0, DownSpeed: 0, Chains: []string{"组", "节点A"}}}
+		r.observeTargets(start, path, keepAlive, nil)
+		if _, hit := r.observeTargets(start.Add(15*time.Second), path, keepAlive, nil); hit {
+			t.Fatal("空闲 Keep-Alive 长连接不应触发假活")
+		}
+		// 握手后已收到 2KiB 证书包（Download > 0），客户端发新请求（UpSpeed > 0, DownSpeed == 0），随后干等 10 秒无回包。
+		sendReq := []model.Connection{{Host: "midstall.example:443", Upload: 1500, Download: 2048, UpSpeed: 512, DownSpeed: 0, Chains: []string{"组", "节点A"}}}
+		waiting := []model.Connection{{Host: "midstall.example:443", Upload: 1500, Download: 2048, UpSpeed: 0, DownSpeed: 0, Chains: []string{"组", "节点A"}}}
+		if _, hit := r.observeTargets(start.Add(20*time.Second), path, sendReq, nil); hit {
+			t.Fatal("首次发出请求不应立即触发")
+		}
+		if _, hit := r.observeTargets(start.Add(29*time.Second), path, waiting, nil); hit {
+			t.Fatal("干等未满 10 秒不应触发")
+		}
+		target, hit := r.observeTargets(start.Add(30*time.Second), path, waiting, nil)
+		if !hit || target != "midstall.example:443" {
+			t.Fatalf("握手后发新请求无回包满 10 秒应命中：hit=%v target=%q", hit, target)
+		}
+	})
+
+	t.Run("极微弱滴水不打断挂起、握手少量回包后超时关闭计入失败且不误伤正常短请求与空闲KeepAlive", func(t *testing.T) {
+		r := autoSwitchRun{node: "节点A"}
+		// 1. 极微弱滴水（DownSpeed = 64 B/s < 1 KiB/s）不应打断 10 秒挂起计时。
+		sendReq := []model.Connection{{Host: "trickle.example:443", Upload: 1024, Download: 2048, UpSpeed: 512, DownSpeed: 0, Chains: []string{"组", "节点A"}}}
+		trickle := []model.Connection{{Host: "trickle.example:443", Upload: 1024, Download: 2112, UpSpeed: 0, DownSpeed: 64, Chains: []string{"组", "节点A"}}}
+		r.observeTargets(start, path, sendReq, nil)
+		if _, hit := r.observeTargets(start.Add(5*time.Second), path, trickle, nil); hit {
+			t.Fatal("滴水未满 10 秒不应触发")
+		}
+		target, hit := r.observeTargets(start.Add(10*time.Second), path, trickle, nil)
+		if !hit || target != "trickle.example:443" {
+			t.Fatalf("持续极微弱滴水满 10 秒应命中：hit=%v target=%q", hit, target)
+		}
+
+		// 2. 握手收了 2KiB 后发请求挂起 6 秒超时断开，30 秒内连续 2 次应触发。
+		t0 := start.Add(20 * time.Second)
+		req1 := []model.Connection{{Host: "tls-timeout.example:443", Upload: 1200, Download: 2048, UpSpeed: 400, DownSpeed: 0, Start: t0, Chains: []string{"组", "节点A"}}}
+		r.observeTargets(t0, path, req1, nil)
+		close1 := []model.Connection{{Host: "tls-timeout.example:443", Upload: 1200, Download: 2048, Start: t0, ClosedAt: t0.Add(6 * time.Second), Chains: []string{"组", "节点A"}}}
+		if _, hit := r.observeTargets(t0.Add(6*time.Second), path, nil, close1); hit {
+			t.Fatal("单次握手后超时关闭不应触发")
+		}
+		t1 := t0.Add(8 * time.Second)
+		req2 := []model.Connection{{Host: "tls-timeout.example:443", Upload: 1200, Download: 2048, UpSpeed: 400, DownSpeed: 0, Start: t1, Chains: []string{"组", "节点A"}}}
+		r.observeTargets(t1, path, req2, nil)
+		close2 := []model.Connection{{Host: "tls-timeout.example:443", Upload: 1200, Download: 2048, Start: t1, ClosedAt: t1.Add(6 * time.Second), Chains: []string{"组", "节点A"}}}
+		target, hit = r.observeTargets(t1.Add(6*time.Second), path, nil, close2)
+		if !hit || target != "tls-timeout.example:443" {
+			t.Fatalf("30 秒内连续 2 次握手少量回包后超时关闭应命中：hit=%v target=%q", hit, target)
+		}
+
+		// 3. 正常短 API（300ms 完成，Download=512）与空闲 Keep-Alive 关闭（未点亮挂起，存活 60s）绝不应触发。
+		t2 := start.Add(60 * time.Second)
+		fastAPI := []model.Connection{{Host: "api.example:443", Upload: 300, Download: 512, Start: t2.Add(-300 * time.Millisecond), ClosedAt: t2, Chains: []string{"组", "节点A"}}}
+		idleClose := []model.Connection{{Host: "keepalive.example:443", Upload: 300, Download: 2048, Start: t2.Add(-60 * time.Second), ClosedAt: t2, Chains: []string{"组", "节点A"}}}
+		r.observeTargets(t2, path, nil, fastAPI)
+		if _, hit := r.observeTargets(t2.Add(time.Second), path, nil, fastAPI); hit {
+			t.Fatal("正常短 API 关闭不应触发假活")
+		}
+		r.observeTargets(t2.Add(2*time.Second), path, nil, idleClose)
+		if _, hit := r.observeTargets(t2.Add(3*time.Second), path, nil, idleClose); hit {
+			t.Fatal("未挂起的空闲 Keep-Alive 长连接关闭不应触发假活")
+		}
+	})
+}
+
+// 守门：假活信号触发时必须清除残留的旧带宽重试原因，不得在无活跃下载时偷跑 4MiB 下载测速，
+// 且应正常执行连通确认与目标级差分对照。
+func TestAutoSwitchStallClearsStaleBandwidthRetry(t *testing.T) {
+	var fileHits atomic.Int32
+	h, _, _ := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/file" {
+			fileHits.Add(1)
+		}
+		w.WriteHeader(204)
+	})
+	h.s.d.autoTargetProbe = func(ctx context.Context, port int, target string) (int, error) {
+		h.ctrl.mu.Lock()
+		node := h.ctrl.proxies[probeGroup].Now
+		h.ctrl.mu.Unlock()
+		if node == "东京 03" {
+			return 60, nil
+		}
+		return -1, nil
+	}
+	now := time.Unix(7000, 0)
+	h.s.d.now = func() time.Time { return now }
+	h.s.mu.Lock()
+	h.s.autoRuns["自动选择"] = &autoSwitchRun{
+		node:           "香港 01",
+		errorPending:   true,
+		retryReason:    "下载速度持续低于阈值",
+		retryProbeNode: "香港 01",
+	}
+	closed := []model.Connection{{Host: "blocked.example:443", Upload: 512, Download: 0, Chains: []string{"自动选择", "香港 01"}}}
+	h.s.autoObserveWithClosedLocked(now, nil, closed)
+	h.s.autoObserveWithClosedLocked(now.Add(5*time.Second), nil, closed)
+	h.s.mu.Unlock()
+	waitAutoRunIdle(t, h.s, "自动选择")
+
+	if fileHits.Load() != 0 {
+		t.Fatalf("假活触发在无下载业务时不应发起 4MiB 下载请求：hits=%d", fileHits.Load())
+	}
+	h.ctrl.mu.Lock()
+	got := h.ctrl.proxies["自动选择"]
+	h.ctrl.mu.Unlock()
+	if got.Now != "东京 03" || got.Fixed != "东京 03" {
+		t.Fatalf("清除旧带宽重试后应走目标差分对照切至「东京 03」，实际：%+v", got)
+	}
+}
+
+// 守门：固定失效接管同帧存在拨号失败日志时，不得提前吞掉未消费的日志待办；
+// 若接管因外部取消固定撤销，日志待办和目标必须保留。
+func TestAutoSwitchFixedFallbackPreservesCoincidentLog(t *testing.T) {
+	var once sync.Once
+	h, _, _ := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+		once.Do(func() {
+			h.ctrl.mu.Lock()
+			g := h.ctrl.proxies["自动选择"]
+			g.Fixed = ""
+			h.ctrl.proxies["自动选择"] = g
+			h.ctrl.mu.Unlock()
+			h.s.refreshProxies()
+		})
+		w.WriteHeader(204)
+	})
+	now := time.Unix(8000, 0)
+	h.s.d.now = func() time.Time { return now }
+	h.ctrl.mu.Lock()
+	g := h.ctrl.proxies["自动选择"]
+	g.Fixed = "香港 01"
+	g.Now = "东京 03"
+	h.ctrl.proxies["自动选择"] = g
+	h.ctrl.mu.Unlock()
+	h.s.refreshProxies()
+
+	h.s.mu.Lock()
+	h.s.autoRuns["自动选择"] = &autoSwitchRun{node: "东京 03"}
+	h.s.autoLogLocked("warning", "[TCP] dial 自动选择 127.0.0.1:5000 --> keep.example:443 error: timeout")
+	h.s.autoObserveWithClosedLocked(now, nil, nil)
+	h.s.mu.Unlock()
+	waitAutoRunIdle(t, h.s, "自动选择")
+
+	h.s.mu.RLock()
+	r := h.s.autoRuns["自动选择"]
+	pending, logPending, target := r.errorPending, r.logPending, r.logTarget
+	h.s.mu.RUnlock()
+	if !pending || !logPending || target != "keep.example:443" {
+		t.Fatalf("固定失效接管撤销后同帧拨号失败待办不应丢失：pending=%v logPending=%v target=%q", pending, logPending, target)
+	}
+}
+
+// 守门：通用双探针正常但当前访问目标不可达时，目标级 A/B 差分对照仅在找到能访问该目标的健康候选时切换。
+func TestAutoSwitchTargetDiffSwitchesWhenCandidateReachesTarget(t *testing.T) {
+	for _, trigger := range []string{"stall", "log"} {
+		t.Run(trigger, func(t *testing.T) {
+			// 通用双探针全部返回 204（模拟「其他页面都正常，唯独当前页打不开」）。
+			h, _, _ := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+				w.WriteHeader(204)
+			})
+			h.s.d.autoTargetProbe = func(ctx context.Context, port int, target string) (int, error) {
+				h.ctrl.mu.Lock()
+				node := h.ctrl.proxies[probeGroup].Now
+				h.ctrl.mu.Unlock()
+				if target != "blocked.example:443" {
+					t.Errorf("意外的差分探测目标：%q", target)
+				}
+				// 当前节点「香港 01」与第一个候选「东京 03」都连不上目标，只有「美国 05」能连上。
+				if node == "美国 05" {
+					return 80, nil
+				}
+				return -1, nil
+			}
+			now := time.Unix(4000, 0)
+			h.s.d.now = func() time.Time { return now }
+			h.s.mu.Lock()
+			h.s.autoRuns["自动选择"] = &autoSwitchRun{node: "香港 01"}
+			h.s.mu.Unlock()
+
+			if trigger == "stall" {
+				closed := []model.Connection{{Host: "blocked.example:443", Upload: 512, Download: 0, Chains: []string{"自动选择", "香港 01"}}}
+				h.s.mu.Lock()
+				h.s.autoObserveWithClosedLocked(now, nil, closed)
+				h.s.autoObserveWithClosedLocked(now.Add(5*time.Second), nil, closed)
+				h.s.mu.Unlock()
+			} else {
+				h.s.mu.Lock()
+				h.s.autoLogLocked("warning", "[TCP] dial 自动选择 127.0.0.1:5000 --> blocked.example:443 error: timeout")
+				h.s.autoObserveWithClosedLocked(now, nil, nil)
+				h.s.mu.Unlock()
+			}
+			waitAutoRunIdle(t, h.s, "自动选择")
+
+			h.ctrl.mu.Lock()
+			got := h.ctrl.proxies["自动选择"]
+			h.ctrl.mu.Unlock()
+			if got.Now != "美国 05" || got.Fixed != "美国 05" {
+				t.Fatalf("目标差分对照应精准切到可达候选「美国 05」，实际：%+v", got)
+			}
+		})
+	}
+}
+
+// 守门：当目标网站自身宕机（当前节点与所有候选都连不上目标，但通用双探针健康）时，
+// 不得误切当前节点，也不得将当前节点记入全局故障降权。
+func TestAutoSwitchTargetDiffKeepsNodeWhenSiteDown(t *testing.T) {
+	h, _, _ := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(204)
+	})
+	h.s.d.autoTargetProbe = func(ctx context.Context, port int, target string) (int, error) {
+		return -1, nil
+	}
+	now := time.Unix(5000, 0)
+	h.s.d.now = func() time.Time { return now }
+	h.s.mu.Lock()
+	h.s.autoRuns["自动选择"] = &autoSwitchRun{node: "香港 01"}
+	h.s.autoLogLocked("warning", "[TCP] dial 自动选择 127.0.0.1:5000 --> down.example:443 error: timeout")
+	h.s.autoObserveWithClosedLocked(now, nil, nil)
+	h.s.mu.Unlock()
+	waitAutoRunIdle(t, h.s, "自动选择")
+
+	h.ctrl.mu.Lock()
+	got := h.ctrl.proxies["自动选择"]
+	h.ctrl.mu.Unlock()
+	if got.Now != "香港 01" || got.Fixed != "" {
+		t.Fatalf("目标站点自身宕机时不应误切节点：%+v", got)
+	}
+	h.s.mu.RLock()
+	st := h.s.autoRuns["自动选择"].status
+	_, faulted := h.s.autoFaults["香港 01"]
+	h.s.mu.RUnlock()
+	if !strings.Contains(st, "down.example:443") || !strings.Contains(st, "保留当前节点") {
+		t.Fatalf("目标全不可达状态文案不符：%q", st)
+	}
+	if faulted {
+		t.Fatal("目标站点自身宕机不应惩罚当前节点写入 autoFaults")
+	}
+}
+
+// 守门：当通用双探针和当前节点目标探测均通过时，不执行切换。
+func TestAutoSwitchTargetDiffSkipsWhenCurrentReachesTarget(t *testing.T) {
+	h, _, _ := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(204)
+	})
+	h.s.d.autoTargetProbe = func(ctx context.Context, port int, target string) (int, error) {
+		return 50, nil
+	}
+	now := time.Unix(6000, 0)
+	h.s.d.now = func() time.Time { return now }
+	h.s.mu.Lock()
+	h.s.autoRuns["自动选择"] = &autoSwitchRun{node: "香港 01"}
+	h.s.autoLogLocked("warning", "[TCP] dial 自动选择 127.0.0.1:5000 --> ok.example:443 error: timeout")
+	h.s.autoObserveWithClosedLocked(now, nil, nil)
+	h.s.mu.Unlock()
+	waitAutoRunIdle(t, h.s, "自动选择")
+
+	h.ctrl.mu.Lock()
+	got := h.ctrl.proxies["自动选择"]
+	h.ctrl.mu.Unlock()
+	if got.Now != "香港 01" || got.Fixed != "" {
+		t.Fatalf("当前节点能连上目标时不应切换：%+v", got)
+	}
+}
+
+// 守门：验证 probeTargetVia 对本地 CONNECT 代理的真实建连、假 200 黑洞 TLS 识别与本地端口故障区分。
+func TestAutoSwitchProbeTargetViaRealLocalProxy(t *testing.T) {
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(204)
+	}))
+	defer tlsSrv.Close()
+	tlsAddr := tlsSrv.Listener.Addr().String()
+
+	startMockProxy := func(t *testing.T, mode string) int {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("监听模拟代理失败：%v", err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					br := bufio.NewReader(c)
+					if _, err := http.ReadRequest(br); err != nil {
+						return
+					}
+					switch mode {
+					case "502":
+						_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+					case "blackhole":
+						// 模拟代理入口返回 200 但出口黑洞/立刻断开。
+						_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+					case "tls-ok":
+						up, err := net.DialTimeout("tcp", tlsAddr, 2*time.Second)
+						if err != nil {
+							_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+							return
+						}
+						defer up.Close()
+						_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+						go io.Copy(up, br)
+						_, _ = io.Copy(c, up)
+					}
+				}(c)
+			}
+		}()
+		return ln.Addr().(*net.TCPAddr).Port
+	}
+
+	ctx := context.Background()
+	if d, err := probeTargetVia(ctx, startMockProxy(t, "502"), "example.com:443"); err != nil || d >= 0 {
+		t.Fatalf("代理返回 502 应判定目标不可达：d=%d err=%v", d, err)
+	}
+	if d, err := probeTargetVia(ctx, startMockProxy(t, "blackhole"), "example.com:443"); err != nil || d >= 0 {
+		t.Fatalf("假 200 黑洞应被 TLS 握手识破：d=%d err=%v", d, err)
+	}
+	if d, err := probeTargetVia(ctx, startMockProxy(t, "tls-ok"), "example.com:443"); err != nil || d <= 0 {
+		t.Fatalf("正常 TLS 隧道应返回正延迟：d=%d err=%v", d, err)
+	}
+	// 获取一个未监听端口验证本地代理故障返回 error。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("分配空闲端口失败：%v", err)
+	}
+	deadPort := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	if _, err := probeTargetVia(ctx, deadPort, "example.com:443"); err == nil {
+		t.Fatal("本地代理端口未监听时应返回通道错误")
+	}
+	// 验证上下文取消时能立刻打断阻塞的 CONNECT 读取，而不是傻等 5 秒超时。
+	hangLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("监听挂起模拟代理失败：%v", err)
+	}
+	defer hangLn.Close()
+	go func() {
+		c, err := hangLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		time.Sleep(5 * time.Second)
+	}()
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	begin := time.Now()
+	_, err = probeTargetVia(cancelCtx, hangLn.Addr().(*net.TCPAddr).Port, "example.com:443")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("上下文取消时应返回上下文错误，实际：%v", err)
+	}
+	if elapsed := time.Since(begin); elapsed > time.Second {
+		t.Fatalf("取消响应过慢（耗时 %v），未及时打断阻塞读取", elapsed)
 	}
 }
