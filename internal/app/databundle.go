@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,11 +35,12 @@ import (
 // collects both sides again and refuses with ErrDataPlanStale when they
 // changed; otherwise it backs up what it replaces into
 // <DataDir>/sync-backups/<time>/, applies the local side (rolled back on
-// failure), writes the item files, the manifest (generation+1), checks
+// failure), writes the item files, the manifest (the next generation:
+// past the folder's and the one synced here; signed), checks
 // the files back and records the new base.
 //
 // Lock order: dbs.runMu → opMu → (the rest, see configsync.go); dbs.mu
-// is a leaf.
+// and dbs.waitMu are leaves.
 
 const (
 	dataDirName      = "data"
@@ -67,6 +69,14 @@ type dataBundleState struct {
 	// failLocal (tests) is called before each local change of an apply;
 	// an error fails the apply there.
 	failLocal func(kind, id string) error
+
+	// Link subscriptions that arrived through lanflow.yaml and wait for
+	// their content from the bundle instead of being downloaded
+	// (specs/sync-use-saved-content §2, "waiting for content" below).
+	// waitMu is a leaf.
+	waitMu   sync.Mutex
+	waits    map[string]time.Time // subscription ID → when its clock started (zero = locked: not started)
+	waitLoop bool                 // contentWaitLoop runs
 }
 
 // dataPlanRec is a plan waiting for its apply.
@@ -80,6 +90,10 @@ type dataPlanRec struct {
 	// data bundle sync
 	dir            string
 	includeContent bool
+
+	// unverified is the folder manifest's model.SyncUnverified* reason
+	// when planned ("" = verified): the plan is not applied automatically.
+	unverified string
 
 	// .lanflow import
 	pack   bool
@@ -99,6 +113,7 @@ type bundleStore interface {
 	BundleItems(includeContent bool) ([]profile.BundleItem, error)
 	ApplyBundleItem(it profile.BundleItem, newID string) error
 	DeleteBundleItem(kind, id string) error
+	SetSubscriptionUpdatedAt(id string, t time.Time) error
 }
 
 func (s *Service) bundleStore() (bundleStore, error) {
@@ -125,6 +140,14 @@ type dataSnap struct {
 	manifest    syncfile.DataManifest
 	hasManifest bool
 	manifestRaw []byte
+	// unverified is why the manifest is not verified, a
+	// model.SyncUnverified* code: unsigned (no MAC), badmac (the MAC does
+	// not match) or rollback (a generation older than base.Generation).
+	// "" when verified, or when the folder has no manifest. The plan is
+	// made all the same, for the user to see (spec sync-integrity §4);
+	// the user's apply of it writes a manifest of the user's choices only
+	// (confirmUnverified).
+	unverified string
 
 	local      map[string]profile.BundleItem
 	localSide  map[string]syncfile.DataSide
@@ -163,7 +186,7 @@ func (s *Service) dataSyncDir() (dir, target string, err error) {
 // dataKeyFor is the data key of the sync folder dir: derived from this
 // machine's sync key, when it opens lanflow.yaml's encryption block.
 func (s *Service) dataKeyFor(dir string) ([]byte, error) {
-	data, err := os.ReadFile(filepath.Join(dir, syncfile.FileName))
+	data, err := readSyncFile(filepath.Join(dir, syncfile.FileName))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if syncfile.Look(dir).Placeholder {
@@ -208,7 +231,9 @@ func collectLocal(bs bundleStore, includeContent bool, macKey []byte) (map[strin
 }
 
 // dataSnapshot collects both sides of the sync folder dir and the base.
-func (s *Service) dataSnapshot(dir string, includeContent bool) (*dataSnap, error) {
+// Content is included when includeContent or the folder's manifest says
+// so; firstContent is the option when the folder has no manifest yet.
+func (s *Service) dataSnapshot(dir string, includeContent, firstContent bool) (*dataSnap, error) {
 	bs, err := s.bundleStore()
 	if err != nil {
 		return nil, err
@@ -218,21 +243,23 @@ func (s *Service) dataSnapshot(dir string, includeContent bool) (*dataSnap, erro
 		return nil, err
 	}
 	snap := &dataSnap{dir: dir, key: key, remote: map[string]remoteItem{}, remoteSide: map[string]syncfile.DataSide{}}
+	snap.base = s.readDataState() // before collectRemote: it checks the generation against it
 	if err := s.collectRemote(snap); err != nil {
 		return nil, err
 	}
 	// The option is the bundle's: once on, every device carries content.
-	snap.includeContent = includeContent || snap.manifest.Options.IncludeContent
+	snap.includeContent = includeContent || snap.manifest.Options.IncludeContent || (!snap.hasManifest && firstContent)
 	if snap.local, snap.localSide, err = collectLocal(bs, snap.includeContent, key); err != nil {
 		return nil, err
 	}
-	snap.base = s.readDataState()
 	return snap, nil
 }
 
 // collectRemote reads the manifest and every item file it names. A file
 // missing, still a placeholder, failing its fileSha256 or not opening is
-// an incomplete item; a placeholder manifest is ErrDataIncomplete.
+// an incomplete item; a placeholder manifest is ErrDataIncomplete. The
+// manifest's MAC and generation are checked against the data key and
+// snap.base; the result goes into snap.unverified.
 func (s *Service) collectRemote(snap *dataSnap) error {
 	base := filepath.Join(snap.dir, dataDirName)
 	raw, err := s.dataReadFile(filepath.Join(base, dataManifestName))
@@ -253,6 +280,10 @@ func (s *Service) collectRemote(snap *dataSnap) error {
 		return err
 	}
 	snap.manifest, snap.hasManifest, snap.manifestRaw = m, true, raw
+	snap.unverified = manifestUnverified(m, snap.key, snap.base.Generation)
+	if snap.unverified != "" {
+		s.alog.Warnf("data bundle: the manifest is not verified (%s, generation %d, synced here %d)", snap.unverified, m.Generation, snap.base.Generation)
+	}
 	for _, e := range m.Items {
 		k := syncfile.DataKey(e.Kind, e.ID)
 		if e.Deleted {
@@ -283,6 +314,36 @@ func (s *Service) collectRemote(snap *dataSnap) error {
 		snap.remoteSide[k] = side
 	}
 	return nil
+}
+
+// manifestUnverified is why manifest m is not verified under dataKey,
+// a model.SyncUnverified* code, "" when it is: its MAC is checked, then
+// its generation against seen, the one this machine last synced.
+func manifestUnverified(m syncfile.DataManifest, dataKey []byte, seen int) string {
+	switch err := syncfile.VerifyDataManifest(m, dataKey); {
+	case errors.Is(err, syncfile.ErrDataManifestUnsigned):
+		return model.SyncUnverifiedUnsigned
+	case err != nil:
+		return model.SyncUnverifiedBadMAC
+	case m.Generation < seen:
+		return model.SyncUnverifiedRollback
+	}
+	return ""
+}
+
+// dataUnverifiedNote is DataSyncStatus.Unverified for the reason code
+// ("" for none).
+func dataUnverifiedNote(reason string) string {
+	switch reason {
+	case "":
+		return ""
+	case model.SyncUnverifiedUnsigned:
+		return i18n.T("同步文件夹里的数据包清单没有校验码，可能由旧版本写入，或校验码被删除。在确认之前，订阅数据不会自动同步；请在「设置 › 常规 › 配置同步」中查看计划并确认。")
+	case model.SyncUnverifiedRollback:
+		return i18n.T("同步文件夹里的数据包清单比本机已同步过的版本旧，可能是旧的清单被放回。在确认之前，订阅数据不会自动同步；请在「设置 › 常规 › 配置同步」中查看计划并确认。")
+	default:
+		return i18n.T("同步文件夹里的数据包清单校验码不符，清单可能被改动过。在确认之前，订阅数据不会自动同步；请在「设置 › 常规 › 配置同步」中查看计划并确认。")
+	}
 }
 
 func (s *Service) dataStatePath() string { return filepath.Join(s.opt.DataDir, dataStateFile) }
@@ -446,6 +507,11 @@ func (s *Service) modelPlan(rec *dataPlanRec, local map[string]profile.BundleIte
 			name = it.ID
 		}
 		problems := append([]string(nil), it.Problems...)
+		if it.State != syncfile.DataSame {
+			if note := bundledOverrideNote(rk, remote[syncfile.DataKey(rk, it.ID)]); note != "" {
+				problems = append(problems, note)
+			}
+		}
 		switch {
 		case it.State == syncfile.DataIncomplete:
 			problems = append(problems, i18n.T("同步文件夹中的这一项还没有下载完整，或文件已损坏。"))
@@ -474,7 +540,7 @@ func (s *Service) DataBundlePlan(includeContent bool) (plan model.DataPlan, err 
 	if err != nil {
 		return plan, err
 	}
-	snap, err := s.dataSnapshot(dir, includeContent)
+	snap, err := s.dataSnapshot(dir, includeContent, false)
 	if err != nil {
 		return plan, err
 	}
@@ -549,10 +615,21 @@ type dataApplier struct {
 	taken  map[string]bool    // subscription IDs in use (for copies)
 	tpls   map[string]bool    // template IDs in use (for copies)
 	touch  map[string]bool    // subscription IDs changed here
+
+	// contentAt is the folder's link subscription content written here:
+	// subscription ID → the item's modifiedAt in the manifest.
+	contentAt map[string]time.Time
+
+	// Over an unverified manifest (decision 14): kept is the folder's
+	// entries the user's choices keep as they are (the same as here, or
+	// applied here); drop is the entries left out of the manifest written.
+	kept map[string]bool
+	drop map[string]bool
 }
 
 func (s *Service) newApplier(bs bundleStore, local map[string]profile.BundleItem, others ...map[string]syncfile.DataSide) *dataApplier {
-	a := &dataApplier{s: s, bs: bs, local: local, base: map[string]*string{}, taken: map[string]bool{}, tpls: map[string]bool{}, touch: map[string]bool{}}
+	a := &dataApplier{s: s, bs: bs, local: local, base: map[string]*string{}, taken: map[string]bool{}, tpls: map[string]bool{}, touch: map[string]bool{},
+		contentAt: map[string]time.Time{}, kept: map[string]bool{}, drop: map[string]bool{}}
 	for _, sub := range s.d.store.List() {
 		a.taken[sub.ID] = true
 	}
@@ -687,7 +764,7 @@ func (a *dataApplier) applyLocal() (undo func(), err error) {
 // sync-backups: the folder's manifest and item files, and this machine's
 // items (sealed with the local vault when there is one).
 func (a *dataApplier) backup(snap *dataSnap) error {
-	if len(a.ops) == 0 && len(a.remote) == 0 {
+	if len(a.ops) == 0 && len(a.remote) == 0 && len(a.drop) == 0 {
 		return nil
 	}
 	dir := filepath.Join(a.s.opt.DataDir, syncBackupDir, a.s.d.now().Format("20060102-150405.000"))
@@ -742,6 +819,7 @@ func (a *dataApplier) afterLocal() {
 	if len(a.ops) == 0 {
 		return
 	}
+	a.checkBundledOverrides()
 	a.s.refreshStore(TopicSubs)
 	a.s.markSyncDirty()
 	if cur, ok := a.s.d.store.Current(); ok && a.touch[cur.ID] {
@@ -749,6 +827,88 @@ func (a *dataApplier) afterLocal() {
 			a.res.Errors = append(a.res.Errors, err.Error())
 		}
 	}
+}
+
+// bundledOverride returns the override a local file subscription item
+// carries (its legacyOverride) and its type; "" when it has none.
+func bundledOverride(kind syncfile.DataKind, plain []byte) (text, typ string) {
+	if kind != syncfile.DataLocal {
+		return "", ""
+	}
+	var p struct {
+		Text string `json:"legacyOverride"`
+		Type string `json:"legacyOverrideType"`
+	}
+	if json.Unmarshal(plain, &p) != nil {
+		return "", ""
+	}
+	return p.Text, p.Type
+}
+
+// bundledOverrideNote is the plan's line for an item that brings an
+// override: the user sees that it will rewrite the subscription's config,
+// and whether it is a script, before choosing.
+func bundledOverrideNote(kind syncfile.DataKind, plain []byte) string {
+	text, typ := bundledOverride(kind, plain)
+	switch {
+	case strings.TrimSpace(text) == "":
+		return ""
+	case typ == model.OverrideJS:
+		return i18n.T("附带 JavaScript 脚本覆写：应用后会由脚本改写这个订阅生成的配置。")
+	}
+	return i18n.T("附带 YAML 覆写：应用后会改写这个订阅生成的配置。")
+}
+
+// checkBundledOverrides checks the overrides that applied local file
+// subscription items brought, as SaveOverride checks one the user saves
+// (its syntax, then the composed config with mihomo -t). They were
+// stored without it (profile.applyBundleItem): one that fails is kept,
+// turned off, and named in the result's errors. opMu held.
+func (a *dataApplier) checkBundledOverrides() {
+	for _, op := range a.ops {
+		if op.apply == nil {
+			continue
+		}
+		if text, _ := bundledOverride(syncfile.DataKind(op.apply.Kind), op.apply.Plain); strings.TrimSpace(text) == "" {
+			continue
+		}
+		o, ok := a.s.d.store.GetOverride(op.id)
+		if !ok || !o.Enabled {
+			continue
+		}
+		err := checkOverrideSyntax(o)
+		if err == nil {
+			var p prepared
+			if p, err = a.s.prepare(composeArgs{subID: op.id, ov: &o}); err == nil {
+				p.discard()
+			}
+		}
+		if err == nil {
+			continue
+		}
+		o.Enabled = false
+		if _, perr := a.s.d.store.PutOverride(o); perr != nil {
+			a.s.alog.Errorf("data bundle: turn off the override of %s: %v", op.id, perr)
+		}
+		name := dataItemName(syncfile.DataLocal, op.apply.Plain)
+		if name == "" {
+			name = op.id
+		}
+		a.res.Errors = append(a.res.Errors, i18n.Tf("「%s」附带的覆写未通过校验，已停用：%v", name, err))
+	}
+}
+
+// checkOverrideSyntax checks an override's text on its own: a script
+// compiles and defines main, YAML applies to an empty config.
+func checkOverrideSyntax(o model.Override) error {
+	if strings.TrimSpace(o.Text) == "" {
+		return nil
+	}
+	if o.IsScript() {
+		return profile.CheckOverrideScript(o.Text)
+	}
+	_, err := profile.ApplyOverride([]byte("{}\n"), o.Text)
+	return err
 }
 
 // DataBundleApply implements API.DataBundleApply.
@@ -772,7 +932,7 @@ func (s *Service) DataBundleApply(planID string, choices map[string]string) (res
 		s.dropDataPlan(planID)
 		return res, ErrDataPlanStale
 	}
-	snap, err := s.dataSnapshot(rec.dir, rec.includeContent)
+	snap, err := s.dataSnapshot(rec.dir, rec.includeContent, false)
 	if err != nil {
 		return res, err
 	}
@@ -785,6 +945,7 @@ func (s *Service) DataBundleApply(planID string, choices map[string]string) (res
 	for i, it := range rec.items {
 		a.planSync(snap, it, chosen[i])
 	}
+	a.confirmUnverified(snap, rec.items)
 	if err := a.sealUploads(snap); err != nil {
 		return a.res, err
 	}
@@ -792,20 +953,73 @@ func (s *Service) DataBundleApply(planID string, choices map[string]string) (res
 		return a.res, err
 	}
 
+	if err := a.applySync(snap); err != nil {
+		return a.res, err
+	}
+	a.useContent()
+	return a.res, nil
+}
+
+// applySync makes the local changes and writes the folder under opMu.
+func (a *dataApplier) applySync(snap *dataSnap) error {
+	s := a.s
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	undo, err := a.applyLocal()
 	if err != nil {
 		s.refreshStore(TopicSubs)
-		return a.res, fmt.Errorf(i18n.T("应用到本机失败，已恢复原状：%w"), err)
+		return fmt.Errorf(i18n.T("应用到本机失败，已恢复原状：%w"), err)
 	}
 	if err := a.writeRemote(snap); err != nil {
 		undo()
 		s.refreshStore(TopicSubs)
-		return a.res, err
+		return err
 	}
+	a.stampContent()
 	a.afterLocal()
-	return a.res, nil
+	return nil
+}
+
+// stampContent gives each link subscription whose content was written
+// from the folder the time that content was saved (its modifiedAt; never
+// moving UpdatedAt back) and ends its wait for the content. opMu held.
+func (a *dataApplier) stampContent() {
+	for id, at := range a.contentAt {
+		if err := a.bs.SetSubscriptionUpdatedAt(id, at); err != nil {
+			a.s.alog.Warnf("data bundle: content %s: set its update time: %v", id, err)
+		}
+		a.s.endContentWait(id)
+	}
+}
+
+// useContent makes the first link subscription whose content was written
+// from the folder the current one when this machine has none, as
+// downloadSynced does (in the background: UseSubscription may start the
+// core). The current one was reloaded by afterLocal.
+func (a *dataApplier) useContent() {
+	if len(a.contentAt) == 0 {
+		return
+	}
+	if _, ok := a.s.d.store.Current(); ok {
+		return
+	}
+	ids := dataSortedKeys(a.contentAt)
+	s := a.s
+	s.goBackground(func() {
+		for _, id := range ids {
+			if _, ok := s.d.store.Current(); ok {
+				return
+			}
+			if _, ok := s.d.store.Get(id); !ok {
+				continue
+			}
+			if err := s.UseSubscription(id); err != nil {
+				s.alog.Warnf("data bundle: use %s: %v", id, err)
+				continue
+			}
+			return
+		}
+	})
 }
 
 // planSync plans one item of a data bundle sync with choice c.
@@ -836,6 +1050,7 @@ func (a *dataApplier) planSync(snap *dataSnap, it syncfile.DataPlanItem, c syncf
 	switch {
 	case it.State == syncfile.DataSame:
 		a.setBase(key, it.Local.MAC)
+		a.kept[key] = true
 		return
 	case c == syncfile.DataSkip:
 		skip("")
@@ -852,6 +1067,10 @@ func (a *dataApplier) planSync(snap *dataSnap, it syncfile.DataPlanItem, c syncf
 		}
 		a.useItem(it.Kind, it.ID, snap.remote[key].plain, false)
 		a.setBase(key, it.Remote.MAC)
+		a.kept[key] = true
+		if it.Kind == syncfile.DataContent {
+			a.contentAt[it.ID] = snap.remote[key].entry.ModifiedAt
+		}
 	case c == syncfile.DataUseRemote:
 		if why := a.guardDelete(it.Kind, it.ID); why != "" {
 			skip(why)
@@ -860,6 +1079,7 @@ func (a *dataApplier) planSync(snap *dataSnap, it syncfile.DataPlanItem, c syncf
 		a.ops = append(a.ops, dataLocalOp{kind: string(it.Kind), id: it.ID})
 		a.touch[it.ID] = it.Kind != syncfile.DataTemplate
 		a.dropBase(key)
+		a.kept[key] = true // the folder's tombstone, applied here
 	case c == syncfile.DataKeepBoth:
 		a.useItem(rk, it.ID, snap.remote[rkey].plain, true)
 		upload()
@@ -870,6 +1090,42 @@ func (a *dataApplier) planSync(snap *dataSnap, it syncfile.DataPlanItem, c syncf
 		}
 	}
 	a.res.Applied++
+}
+
+// confirmUnverified makes the manifest written over an unverified one
+// hold the user's choices only (decision 14): the folder's entries the
+// user took (or that are the same as here) and the uploads stay; of the
+// rest — skipped, refused here, or not in the plan — a tombstone is left
+// out, and an item is replaced by this machine's version when there is
+// one it can write (the base moves to it), left out otherwise. Nothing
+// of an unverified manifest is signed unless the user took it.
+func (a *dataApplier) confirmUnverified(snap *dataSnap, items []syncfile.DataPlanItem) {
+	if snap.unverified == "" {
+		return
+	}
+	queued := map[string]bool{}
+	for _, op := range a.remote {
+		queued[syncfile.DataKey(op.kind, op.id)] = true
+	}
+	tooLarge := map[string]bool{}
+	for _, it := range items {
+		if it.State == syncfile.DataTooLarge {
+			tooLarge[it.Key()] = true
+		}
+	}
+	for _, e := range snap.manifest.Items {
+		k := syncfile.DataKey(e.Kind, e.ID)
+		if a.kept[k] || queued[k] {
+			continue
+		}
+		if l, ok := snap.local[k]; ok && !e.Deleted && !tooLarge[k] {
+			mac := snap.localSide[k].MAC
+			a.remote = append(a.remote, dataRemoteOp{kind: e.Kind, id: e.ID, plain: l.Plain, mac: mac})
+			a.setBase(k, mac)
+			continue
+		}
+		a.drop[k] = true
+	}
 }
 
 // sealUploads seals the files to write and checks the bundle's total.
@@ -894,6 +1150,9 @@ func (a *dataApplier) sealUploads(snap *dataSnap) error {
 		}
 		op.file = f
 		sizes[k] = int64(len(op.plain))
+	}
+	for k := range a.drop {
+		delete(sizes, k)
 	}
 	for _, n := range sizes {
 		total += n
@@ -943,8 +1202,15 @@ func (a *dataApplier) writeRemote(snap *dataSnap) error {
 		done = append(done, written{path, sha, k})
 		entries[k] = syncfile.DataEntry{Kind: op.kind, ID: op.id, FileSha256: sha, MAC: op.mac, Size: int64(len(op.plain)), ModifiedAt: now}
 	}
-	gen := snap.manifest.Generation
-	if len(a.remote) > 0 || !snap.hasManifest || pruned {
+	// The generation this machine has synced never goes back
+	// (decision 15): a manifest written is past both it and the folder's.
+	gen := max(snap.manifest.Generation, snap.base.Generation)
+	for k := range a.drop { // not confirmed from an unverified manifest
+		delete(entries, k)
+	}
+	// An unverified manifest is always written again, signed: it then
+	// holds what the user confirmed only (decision 14).
+	if len(a.remote) > 0 || !snap.hasManifest || pruned || snap.unverified != "" {
 		m.Format, m.V = syncfile.DataManifestFormat, syncfile.DataManifestVersion
 		m.Generation = gen + 1
 		m.KeyCheck = syncfile.DataKeyCheck(snap.key)
@@ -955,6 +1221,7 @@ func (a *dataApplier) writeRemote(snap *dataSnap) error {
 		for _, k := range dataSortedKeys(entries) {
 			m.Items = append(m.Items, entries[k])
 		}
+		syncfile.SignDataManifest(&m, snap.key) // last: every other field is set
 		if err := s.dataWriteFile(filepath.Join(base, dataManifestName), m.Encode()); err != nil {
 			restore()
 			return fmt.Errorf(i18n.T("写入数据包清单失败：%v"), err)
@@ -989,4 +1256,173 @@ func (a *dataApplier) writeRemote(snap *dataSnap) error {
 		a.res.Errors = append(a.res.Errors, fmt.Sprintf(i18n.T("保存同步状态失败：%v"), err))
 	}
 	return nil
+}
+
+// ---- waiting for content ----
+
+// A link subscription that arrives through lanflow.yaml is downloaded at
+// once (downloadSynced), unless the folder's manifest has its content, or
+// the folder has data/ whose manifest cannot be read yet: then it waits
+// for that content (specs/sync-use-saved-content §2, decision 6). The
+// automatic update skips it meanwhile. The wait ends when the content is
+// written here (stampContent), when an update of the subscription
+// succeeds (updateSubClaimed), when the subscription is deleted, or when
+// it has not been written contentWaitMax after this machine could open
+// the bundle: then the subscription is downloaded after all. While this
+// machine is locked the wait goes on, and its clock starts at the unlock.
+// The waits live in memory only.
+
+const (
+	contentWaitMax  = 10 * time.Minute
+	contentWaitPoll = 15 * time.Second
+)
+
+// bundleContentIDs is the set of link subscriptions whose content the
+// manifest of sync folder dir has (not deleted). The manifest is plain
+// metadata: no key is needed. None (nil) without a folder, when the
+// folder has no data/, or when the bundle is disabled. unread says the
+// folder has data/ but its manifest cannot be read yet (not there, an
+// iCloud placeholder, or still downloading): any new link may have its
+// content there, so every one waits, ended by contentWaitMax at the
+// latest (specs/sync-use-saved-content, decision 6). Reading the
+// manifest asks iCloud to download the files of data/ not downloaded
+// yet (dataReadFile).
+func (s *Service) bundleContentIDs(dir string) (ids map[string]bool, unread bool) {
+	if dir == "" {
+		return nil, false
+	}
+	dataDir := filepath.Join(dir, dataDirName)
+	raw, err := s.dataReadFile(filepath.Join(dataDir, dataManifestName))
+	if err != nil {
+		fi, serr := os.Stat(dataDir)
+		return nil, serr == nil && fi.IsDir()
+	}
+	m, err := syncfile.DecodeDataManifest(raw)
+	if err != nil || m.Disabled {
+		return nil, false
+	}
+	for _, e := range m.Items {
+		if e.Kind != syncfile.DataContent || e.Deleted {
+			continue
+		}
+		if ids == nil {
+			ids = map[string]bool{}
+		}
+		ids[e.ID] = true
+	}
+	return ids, false
+}
+
+// syncUnlocked reports whether this machine can open the data bundle as
+// far as it knows: not while the sync file is sealed and this machine has
+// no key for it, nor before the file's encryption is known. With sync
+// off there is nothing to wait for.
+func (s *Service) syncUnlocked() bool {
+	if !s.syncActive() {
+		return true
+	}
+	ss := &s.cs.seal
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	return ss.primed && (ss.header == nil || ss.key != nil)
+}
+
+// waitContent records that subscription id waits for its content from
+// the data bundle, starting the loop that ends overdue waits.
+func (s *Service) waitContent(id string) {
+	var start time.Time
+	if s.syncUnlocked() {
+		start = s.d.now()
+	}
+	s.dbs.waitMu.Lock()
+	if s.dbs.waits == nil {
+		s.dbs.waits = map[string]time.Time{}
+	}
+	s.dbs.waits[id] = start
+	run := !s.dbs.waitLoop
+	s.dbs.waitLoop = true
+	s.dbs.waitMu.Unlock()
+	s.alog.Infof("config sync: subscription %s waits for its content from the data bundle", id)
+	if run {
+		s.goBackground(s.contentWaitLoop)
+	}
+}
+
+// endContentWait ends subscription id's wait, if it has one.
+func (s *Service) endContentWait(id string) {
+	s.dbs.waitMu.Lock()
+	delete(s.dbs.waits, id)
+	s.dbs.waitMu.Unlock()
+}
+
+// contentWaiting reports whether subscription id waits for its content.
+func (s *Service) contentWaiting(id string) bool {
+	s.dbs.waitMu.Lock()
+	defer s.dbs.waitMu.Unlock()
+	_, ok := s.dbs.waits[id]
+	return ok
+}
+
+// contentWaitLoop checks the waits every contentWaitPoll until none is left.
+func (s *Service) contentWaitLoop() {
+	t := time.NewTicker(contentWaitPoll)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.rootCtx.Done():
+			s.dbs.waitMu.Lock()
+			s.dbs.waitLoop = false
+			s.dbs.waitMu.Unlock()
+			return
+		case <-t.C:
+			if !s.checkContentWaits() {
+				return
+			}
+		}
+	}
+}
+
+// checkContentWaits ends the waits of deleted subscriptions, starts the
+// clock of those waiting since before the unlock, and downloads those
+// waiting longer than contentWaitMax since. It reports whether any wait
+// is left; when none is, the loop is marked stopped.
+func (s *Service) checkContentWaits() bool {
+	now := s.d.now()
+	unlocked := s.syncUnlocked()
+	s.dbs.waitMu.Lock()
+	ids := dataSortedKeys(s.dbs.waits)
+	s.dbs.waitMu.Unlock()
+	gone := map[string]bool{}
+	for _, id := range ids {
+		if _, ok := s.d.store.Get(id); !ok {
+			gone[id] = true
+		}
+	}
+	var due []string
+	s.dbs.waitMu.Lock()
+	for _, id := range ids {
+		start, ok := s.dbs.waits[id]
+		switch {
+		case !ok:
+		case gone[id]:
+			delete(s.dbs.waits, id)
+		case !unlocked:
+			s.dbs.waits[id] = time.Time{} // locked again: the clock starts at the next unlock
+		case start.IsZero():
+			s.dbs.waits[id] = now
+		case now.Sub(start) >= contentWaitMax:
+			delete(s.dbs.waits, id)
+			due = append(due, id)
+		}
+	}
+	left := len(s.dbs.waits) > 0
+	if !left {
+		s.dbs.waitLoop = false
+	}
+	s.dbs.waitMu.Unlock()
+	for _, id := range due {
+		s.alog.Warnf("config sync: the content of subscription %s did not arrive from the data bundle; downloading it", id)
+		s.goBackground(func() { s.downloadSynced(id) })
+	}
+	return left
 }

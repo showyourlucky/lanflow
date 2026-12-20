@@ -141,6 +141,10 @@ func (p *Page) phoneDataBundle(c *ui.Context) {
 	foot := i18n.T("本地文件订阅、聚合订阅和聚合模板不在 lanflow.yaml 里；迁移后其他设备开启同步即可使用。内容已加密，需要先设置同步口令")
 	phoneBlock(c, i18n.T("数据包"), foot, func() {
 		if st.Path != "" {
+			// Shared with the desktop's checkbox; ticked by default.
+			p.switchRow(c, i18n.T("包含链接订阅的已下载内容"), "", p.sync.data.includeContent, func(on bool) {
+				p.sync.data.includeContent = on
+			})
 			label := i18n.T("同步数据到同步文件夹…")
 			// ICloudAvailable is false where there is no iCloud Drive
 			// client (Android, Linux), so the entry never names iCloud there.
@@ -148,6 +152,12 @@ func (p *Page) phoneDataBundle(c *ui.Context) {
 				label = i18n.T("迁移数据到 iCloud…")
 			}
 			if env.ActionRow(c, label, false, busy).Clicked() {
+				go p.dbpSyncPlan()
+			}
+		}
+		if st.Path != "" && st.Data.Unverified != "" {
+			infoRow(c, i18n.T("数据包清单未验证"), i18n.Tf("%s查看计划并确认。", st.Data.Unverified), "")
+			if env.ActionRow(c, i18n.T("查看计划…"), false, busy).Clicked() {
 				go p.dbpSyncPlan()
 			}
 		}
@@ -221,7 +231,10 @@ func (p *Page) dbpSyncPlan() {
 		return
 	}
 	defer p.dbpEnd()
-	plan, err := p.e.API.DataBundlePlan(false)
+	p.mu.Lock()
+	include := p.sync.data.includeContent
+	p.mu.Unlock()
+	plan, err := p.e.API.DataBundlePlan(include)
 	if err != nil {
 		p.e.Toast(err.Error(), true)
 		return

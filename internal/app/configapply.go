@@ -316,6 +316,12 @@ func subEqual(a, b model.Subscription) bool {
 // the diff of this machine's lanflow.yaml; on error nothing is stored
 // unless the error says it came after the store was written.
 func (s *Service) applyDoc(doc syncfile.Doc, dryRun bool) (model.ConfigApplyResult, error) {
+	return s.applyDocIn(doc, dryRun, s.syncDir(s.syncSettings()))
+}
+
+// applyDocIn is applyDoc with the sync folder whose data bundle new links
+// may wait for: SetConfigSync loads the file before the settings name it.
+func (s *Service) applyDocIn(doc syncfile.Doc, dryRun bool, syncDir string) (model.ConfigApplyResult, error) {
 	p, err := s.planDoc(doc)
 	if err != nil {
 		return model.ConfigApplyResult{}, err
@@ -357,8 +363,19 @@ func (s *Service) applyDoc(doc syncfile.Doc, dryRun bool) (model.ConfigApplyResu
 		s.alog.Warnf("config load: %v", warn)
 		s.notify(Notice{Kind: "error", Title: i18n.T("配置已加载，但有一步未完成"), Detail: warn.Error()})
 	}
+	// A new link whose content the data bundle has waits for that content
+	// instead of being downloaded (specs/sync-use-saved-content §2); so
+	// does every new link while the folder's manifest cannot be read yet.
+	var bundled map[string]bool
+	var unread bool
+	if len(p.fresh) > 0 {
+		bundled, unread = s.bundleContentIDs(syncDir)
+	}
 	for _, id := range p.fresh {
-		id := id
+		if unread || bundled[id] {
+			s.waitContent(id)
+			continue
+		}
 		s.goBackground(func() { s.downloadSynced(id) })
 	}
 	return res, nil
@@ -714,7 +731,7 @@ func (s *Service) ApplyConfigFile(path string, dryRun bool) (res model.ConfigApp
 	if fi.Size() > 8<<20 {
 		return res, errors.New(i18n.T("文件过大，不像是澜流的设置文件。"))
 	}
-	data, err := os.ReadFile(path)
+	data, err := readSyncFile(path)
 	if err != nil {
 		return res, fmt.Errorf(i18n.T("读取文件失败：%v"), err)
 	}
@@ -738,11 +755,12 @@ func (s *Service) ApplyConfigFile(path string, dryRun bool) (res model.ConfigApp
 	if !dryRun && path == syncPath {
 		// loaded: the poller must not load it again
 		s.rememberHash(path, syncfile.Hash(data))
+		s.noteVerifiedSeq(filepath.Dir(path), doc)
 		s.releaseHeld()
 		s.primeSeal(doc)
 		s.adoptWebDAVPassword(webdav)
 		s.cs.mu.Lock()
-		s.cs.canon, s.cs.dirty = syncfile.Encode(doc), true
+		s.cs.canon, s.cs.dirty = syncfile.Unstamped(doc), true
 		s.cs.mu.Unlock()
 	}
 	return res, nil

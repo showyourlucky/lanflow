@@ -20,7 +20,7 @@ import (
 )
 
 // appVersion is shown in 关于.
-const appVersion = "0.1.33"
+const appVersion = "0.1.39"
 
 const (
 	tabGeneral = iota
@@ -117,6 +117,8 @@ type Page struct {
 	upd              Updater
 	relaunch         func()
 	relaunchElevated func()
+	showNotes        func() // 查看更新内容: the shell's update notes dialog (SetShowUpdateNotes)
+	onUpToDate       func() // a check found no newer version (SetOnUpToDate); read under mu
 
 	// Settings saves run one at a time, in order (save): saveQ holds the
 	// ones not finished, oldest first, saveBusy says the first is running,
@@ -162,8 +164,11 @@ func New(e *env.Env) *Page {
 		upd = newAndroidUpdater(e.API)
 		relaunch = nil
 	}
-	return &Page{e: e, upd: upd, relaunch: relaunch,
+	p := &Page{e: e, upd: upd, relaunch: relaunch,
 		formsStale: env.Watch(e.API, app.TopicSettings)}
+	// 包含链接订阅的已下载内容 starts ticked (specs/sync-use-saved-content).
+	p.sync.data.includeContent = true
+	return p
 }
 
 // SetRelaunchElevated sets the callback that restarts Lanflow with

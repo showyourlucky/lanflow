@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -132,7 +133,8 @@ func TestSyncPassphraseSet(t *testing.T) {
 	}
 }
 
-// TestSyncPassphraseUnlock: a locked device shows the banner; a wrong
+// TestSyncPassphraseUnlock: a locked device shows the 同步口令 row with
+// 输入口令… under the encryption switch; a wrong
 // passphrase says so in the dialog, the right one unlocks.
 func TestSyncPassphraseUnlock(t *testing.T) {
 	f := fake.NewInstant()
@@ -144,7 +146,7 @@ func TestSyncPassphraseUnlock(t *testing.T) {
 	p.tab = tabSync
 	tt := ui.NewTester(p.View, 1000, 1600)
 	if !strings.Contains(strings.Join(tt.Texts(), "\n"), "输入同步口令以解锁订阅链接") {
-		t.Fatalf("banner missing: %q", tt.Texts())
+		t.Fatalf("locked row missing: %q", tt.Texts())
 	}
 	if tt.HasText("修改口令…") {
 		t.Fatal("change offered while locked")
@@ -254,5 +256,139 @@ func TestSyncDirectICloudImportAndPassphrase(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(r.toasts, "\n"), "已导入设置和订阅") {
 		t.Fatalf("expected import summary toast, got %q", r.toasts)
+	}
+}
+
+// TestSyncPromptsUnlockOnNewDevice: bringing a sealed sync file onto a
+// device without its key (turning sync on with the file's configuration,
+// or pulling it) opens the 输入同步口令 dialog by itself; pushing does not.
+func TestSyncPromptsUnlockOnNewDevice(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		run    func(p *Page)
+		prompt bool
+	}{
+		{"use-file", func(p *Page) { p.setSync(model.SyncFolder, "/d", model.SyncUseFile) }, true},
+		{"pull", func(p *Page) { p.syncNow(model.SyncDirPull) }, true},
+		{"push", func(p *Page) { p.syncNow(model.SyncDirPush) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fake.NewInstant()
+			f.Sync().Status = &model.ConfigSyncStatus{Mode: model.SyncFolder, Dir: "/d", Path: "/d/lanflow.yaml", State: model.SyncStateOK,
+				Encrypted: true, Locked: true, LockedSecrets: 3}
+			e, _ := testEnv(f)
+			p := New(e)
+			p.tab = tabSync
+			tt := ui.NewTester(p.View, 1000, 1600)
+			open := func() bool {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				return p.sync.pass != nil && p.sync.pass.open && p.sync.pass.mode == passUnlock
+			}
+			if open() {
+				t.Fatal("dialog open before syncing")
+			}
+			tc.run(p)
+			tt.Frame()
+			tt.Frame()
+			if got := open(); got != tc.prompt {
+				t.Fatalf("unlock dialog open = %v, want %v: %q", got, tc.prompt, tt.Texts())
+			}
+		})
+	}
+}
+
+func pendingTestPage(t *testing.T, reason string) (*fake.Fake, *Page, *ui.Tester, *rec) {
+	t.Helper()
+	f := fake.NewInstant()
+	f.Sync().Status = &model.ConfigSyncStatus{Mode: model.SyncFolder, Dir: "/d", Path: "/d/lanflow.yaml", AutoSync: true,
+		State: model.SyncStatePending,
+		Pending: &model.SyncPending{Hash: "h1", Reason: reason, Detail: "校验码不符的说明。", Summary: "将更改 2 项设置",
+			Changed: []string{"设置"}}}
+	e, r := testEnv(f)
+	p := New(e)
+	p.tab = tabSync
+	return f, p, ui.NewTester(p.View, 1000, 1600), r
+}
+
+// TestSyncPendingBanner: an unverified change shows its reason and what
+// it would do; 加载 confirms exactly that version, 用本机配置覆盖文件 asks
+// first, and 输入同步口令 is offered only when the reason is locked.
+func TestSyncPendingBanner(t *testing.T) {
+	f, p, tt, r := pendingTestPage(t, model.SyncUnverifiedBadMAC)
+	joined := strings.Join(tt.Texts(), "\n")
+	for _, want := range []string{"校验码不符的说明。", "将更改 2 项设置", "查看差异", "加载", "用本机配置覆盖文件"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("pending banner text %q missing: %q", want, tt.Texts())
+		}
+	}
+	if tt.HasText("输入同步口令…") {
+		t.Fatal("unlock offered for a reason other than locked")
+	}
+	if err := tt.Click("用本机配置覆盖文件"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if len(r.confirms) != 1 || !slices.Contains(f.Sync().Calls, "sync:"+model.SyncDirPush) {
+		t.Fatalf("confirms %q calls %q", r.confirms, f.Sync().Calls)
+	}
+	if slices.Contains(f.Sync().Calls, "confirm:h1") {
+		t.Fatal("overwrite confirmed the pending file")
+	}
+	if err := tt.Click("加载"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	if !slices.Contains(f.Sync().Calls, "confirm:h1") {
+		t.Fatalf("calls %q", f.Sync().Calls)
+	}
+	_ = p
+}
+
+// TestSyncPendingLockedUnlock: a locked pending change offers the
+// passphrase dialog right in its banner.
+func TestSyncPendingLockedUnlock(t *testing.T) {
+	_, p, tt, _ := pendingTestPage(t, model.SyncUnverifiedLocked)
+	if err := tt.Click("输入同步口令…"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	p.mu.Lock()
+	open := p.sync.pass != nil && p.sync.pass.mode == passUnlock
+	p.mu.Unlock()
+	if !open {
+		t.Fatalf("unlock dialog not open: %q", tt.Texts())
+	}
+}
+
+// TestSyncPendingDiff: 查看差异 opens the dry-run diff of the sync file.
+func TestSyncPendingDiff(t *testing.T) {
+	_, p, tt, _ := pendingTestPage(t, model.SyncUnverifiedUnsigned)
+	if err := tt.Click("查看差异"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	p.mu.Lock()
+	d := p.sync.diff
+	p.mu.Unlock()
+	if d == nil || !d.open {
+		t.Fatalf("diff dialog not open: %q", tt.Texts())
+	}
+}
+
+// TestSyncDataUnverified: an unverified manifest shows its sentence and
+// the way to the plan.
+func TestSyncDataUnverified(t *testing.T) {
+	f := fake.NewInstant()
+	f.Sync().Status = &model.ConfigSyncStatus{Mode: model.SyncFolder, Dir: "/d", Path: "/d/lanflow.yaml", AutoSync: true,
+		Data: model.DataSyncStatus{Unverified: "数据包清单的校验码不符。"}}
+	e, _ := testEnv(f)
+	p := New(e)
+	p.tab = tabSync
+	tt := ui.NewTester(p.View, 1000, 1600)
+	if !strings.Contains(strings.Join(tt.Texts(), "\n"), "数据包清单的校验码不符。查看计划并确认。") || !tt.HasText("查看计划…") {
+		t.Fatalf("unverified row missing: %q", tt.Texts())
 	}
 }

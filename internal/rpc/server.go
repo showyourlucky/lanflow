@@ -471,8 +471,8 @@ func toError(err error) *Error {
 		return e
 	}
 	out := &Error{Code: CodeApp, Message: err.Error()}
-	if errors.Is(err, app.ErrHelperRequired) {
-		out.Data = &ErrorData{Kind: "helper-required"}
+	if kind := errKind(err); kind != "" {
+		out.Data = &ErrorData{Kind: kind}
 	}
 	return out
 }
@@ -598,6 +598,10 @@ func (s *Server) callAPI(ss *session, m Method, params json.RawMessage) (any, er
 			s.audit.add(ss, m.Name, args, err)
 			return nil, err
 		}
+	}
+	if err := s.applyFileRefuses(ss, m.Name, args); err != nil {
+		s.audit.add(ss, m.Name, args, err)
+		return nil, err
 	}
 	if err := s.guard.check(ss, m.Name, m.Level, isHighImpact(m.Name, args), summarize(m.Name, args)); err != nil {
 		if m.Level != LevelRead {

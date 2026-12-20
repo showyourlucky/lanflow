@@ -349,6 +349,56 @@ func (p *Page) syncBanners(c *ui.Context, st model.ConfigSyncStatus, busy bool) 
 			ui.Button(c, revealLabel(e)).OnClick(func() { env.RevealInFolder(st.Path) })
 		}, nil) // a phone has no file manager to show it in
 	}
+	if pd := st.Pending; pd != nil {
+		msg := pd.Detail
+		if pd.Summary != "" {
+			msg += "\n" + pd.Summary
+		}
+		hash, locked := pd.Hash, pd.Reason == model.SyncUnverifiedLocked
+		diff := func() {
+			if env.PhoneUI && e.Phone {
+				p.phoneSyncDiff("lanflow.yaml", "")
+			} else {
+				p.openSyncDiff("lanflow.yaml", "")
+			}
+		}
+		load := func() {
+			p.syncJob(func() error {
+				res, err := e.API.ConfirmSyncFile(hash)
+				if err == nil && res.Summary != "" {
+					e.Toast(res.Summary, false)
+				}
+				return err
+			}, "")
+		}
+		overwrite := func() {
+			e.Confirm(i18n.T("用本机配置覆盖同步文件？"), i18n.T("同步文件中待确认的改动不会被加载；原文件先备份到数据目录的 sync-backups 文件夹，再写入本机配置。"), i18n.T("覆盖文件"), true, func() {
+				p.syncNow(model.SyncDirPush)
+			})
+		}
+		unlock := func() { p.openPassDialog(passUnlock) }
+		banner("pending", "warn", msg, func() {
+			ui.Button(c, i18n.T("查看差异")).Disabled(busy).OnClick(diff)
+			if locked {
+				ui.Button(c, i18n.T("输入同步口令…")).Disabled(busy).OnClick(unlock)
+			}
+			ui.Button(c, i18n.T("用本机配置覆盖文件")).Disabled(busy).OnClick(overwrite)
+			ui.Button(c, i18n.T("加载")).Disabled(busy).OnClick(load)
+		}, func() {
+			if env.ActionRow(c, i18n.T("查看差异"), false, busy).Clicked() {
+				diff()
+			}
+			if locked && env.ActionRow(c, i18n.T("输入同步口令…"), false, busy).Clicked() {
+				unlock()
+			}
+			if env.ActionRow(c, i18n.T("加载"), false, busy).Clicked() {
+				load()
+			}
+			if env.ActionRow(c, i18n.T("用本机配置覆盖文件"), false, busy).Clicked() {
+				overwrite()
+			}
+		})
+	}
 	for _, name := range st.Conflicts {
 		name := name
 		keep := func() {
@@ -403,19 +453,7 @@ func (p *Page) syncBanners(c *ui.Context, st model.ConfigSyncStatus, busy bool) 
 			}
 		})
 	}
-	if st.Locked {
-		msg := i18n.Tf("输入同步口令以解锁订阅链接（同步文件中有 %d 项加密的链接或密码，本机还不能读取）。", st.LockedSecrets)
-		if st.PassphraseChanged {
-			msg = i18n.T("同步口令已在另一台设备上修改。输入新口令以解锁订阅链接；在此之前，本机已有的链接照常使用。")
-		}
-		banner("locked", "info", msg, func() {
-			ui.Button(c, i18n.T("输入口令…")).Disabled(busy).OnClick(func() { p.openPassDialog(passUnlock) })
-		}, func() {
-			if env.ActionRow(c, i18n.T("输入口令…"), false, busy).Clicked() {
-				p.openPassDialog(passUnlock)
-			}
-		})
-	}
+	// Locked: the 同步口令 row under 用口令加密链接 asks for it (syncLockedRow).
 	if st.WebDAVPasswordMissing && !st.Locked {
 		msg := secrets(i18n.T("同步文件中设置了 WebDAV 密码，但本机钥匙串里没有；需要备份到 WebDAV 时请重新输入密码。"),
 			i18n.T("同步文件中设置了 WebDAV 密码，但本机凭据管理器里没有；需要备份到 WebDAV 时请重新输入密码。"),
@@ -435,6 +473,9 @@ func (p *Page) setSync(mode, dir, choice string) {
 			p.sync.choice = &syncChoice{mode: mode, dir: dir, open: true}
 			p.mu.Unlock()
 			return nil
+		}
+		if err == nil && mode != model.SyncOff {
+			p.promptUnlockIfLocked()
 		}
 		return err
 	}, syncOK(mode, choice))
@@ -490,6 +531,9 @@ func (p *Page) syncNow(direction string) {
 		}
 		if res.Summary != "" {
 			e.Toast(res.Summary, false)
+		}
+		if direction != model.SyncDirPush {
+			p.promptUnlockIfLocked()
 		}
 		return nil
 	}, "")
@@ -605,7 +649,7 @@ func (p *Page) syncChoiceDialog(c *ui.Context, t *ui.Theme, st model.ConfigSyncS
 
 // openSyncDiff computes the dry-run diff between this machine's configuration
 // and path off the UI thread and displays it in syncDiffDialog.
-func (p *Page) openSyncDiff(title, path string) {
+func (p *Page) openSyncDiff(title, path string) *syncDiff {
 	d := &syncDiff{open: true, title: title, loading: true}
 	p.mu.Lock()
 	p.sync.diff = d
@@ -622,6 +666,19 @@ func (p *Page) openSyncDiff(title, path string) {
 		p.mu.Unlock()
 		p.e.Redraw()
 	}()
+	return d
+}
+
+// phoneSyncDiff is openSyncDiff on a phone: the diff is a pushed page.
+func (p *Page) phoneSyncDiff(title, path string) {
+	d := p.openSyncDiff(title, path)
+	p.pushPage(i18n.Tf("配置差异 · %s", title), func(c *ui.Context) {
+		p.mu.Lock()
+		loading, errText, res := d.loading, d.err, d.res
+		p.mu.Unlock()
+		syncDiffBody(c, c.Theme(), loading, errText, res)
+	})
+	p.sub.back = func() { d.open = false }
 }
 
 func (p *Page) syncDiffDialog(c *ui.Context, t *ui.Theme) {
@@ -644,46 +701,7 @@ func (p *Page) syncDiffDialog(c *ui.Context, t *ui.Theme) {
 	ui.Modal(c, &d.open, func() {
 		ui.Column(c.Key("sync-diff")).Width(env.DialogWidth(c, 640)).Gap(12).Children(func() {
 			ui.Text(c, i18n.Tf("配置差异 · %s", title)).FontSize(15).Bold()
-			switch {
-			case loading:
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(16, 0).Children(func() {
-					ui.Spinner(c).Size(14, 14)
-					ui.Text(c, i18n.T("生成差异…")).FontSize(12).TextColor(t.TextMuted)
-				})
-			case errText != "":
-				ui.Text(c, errText).FontSize(12).TextColor(t.Danger)
-			case len(res.Diff) == 0:
-				ui.Text(c, i18n.T("文件内容与本机配置一致，没有差异。")).FontSize(12).TextColor(t.TextMuted)
-			default:
-				if res.Summary != "" {
-					ui.Text(c, res.Summary).FontSize(12).TextColor(t.TextMuted)
-				}
-				ui.Scroll(c.Key("sync-diff-scroll")).MaxHeight(380).Radius(8).Border(1, t.Border).Background(t.Surface).Padding(8, 10).Children(func() {
-					ui.Column(c).Gap(1).Selectable().Children(func() {
-						const maxLines = 400
-						limit := len(res.Diff)
-						if limit > maxLines {
-							limit = maxLines
-						}
-						for _, ln := range res.Diff[:limit] {
-							prefix := "  "
-							col := t.TextMuted
-							switch ln.Op {
-							case '+':
-								prefix = "+ "
-								col = t.Success
-							case '-':
-								prefix = "- "
-								col = t.Danger
-							}
-							ui.Text(c, prefix+ln.Text).Font("monospace").FontSize(11).TextColor(col)
-						}
-						if len(res.Diff) > maxLines {
-							ui.Text(c, i18n.Tf("… 其余 %d 行已省略", len(res.Diff)-maxLines)).FontSize(11).TextColor(t.TextMuted).Padding(4, 0, 0, 0)
-						}
-					})
-				})
-			}
+			syncDiffBody(c, t, loading, errText, res)
 			ui.Row(c).Children(func() {
 				ui.Spacer(c)
 				if ui.PrimaryButton(c, i18n.T("关闭")).Clicked() {
@@ -692,4 +710,49 @@ func (p *Page) syncDiffDialog(c *ui.Context, t *ui.Theme) {
 			})
 		})
 	})
+}
+
+// syncDiffBody is the diff preview's content, shared by the desktop
+// dialog and the phone page.
+func syncDiffBody(c *ui.Context, t *ui.Theme, loading bool, errText string, res model.ConfigApplyResult) {
+	switch {
+	case loading:
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(16, 0).Children(func() {
+			ui.Spinner(c).Size(14, 14)
+			ui.Text(c, i18n.T("生成差异…")).FontSize(12).TextColor(t.TextMuted)
+		})
+	case errText != "":
+		ui.Text(c, errText).FontSize(12).TextColor(t.Danger)
+	case len(res.Diff) == 0:
+		ui.Text(c, i18n.T("文件内容与本机配置一致，没有差异。")).FontSize(12).TextColor(t.TextMuted)
+	default:
+		if res.Summary != "" {
+			ui.Text(c, res.Summary).FontSize(12).TextColor(t.TextMuted)
+		}
+		ui.Scroll(c.Key("sync-diff-scroll")).MaxHeight(380).Radius(8).Border(1, t.Border).Background(t.Surface).Padding(8, 10).Children(func() {
+			ui.Column(c).Gap(1).Selectable().Children(func() {
+				const maxLines = 400
+				limit := len(res.Diff)
+				if limit > maxLines {
+					limit = maxLines
+				}
+				for _, ln := range res.Diff[:limit] {
+					prefix := "  "
+					col := t.TextMuted
+					switch ln.Op {
+					case '+':
+						prefix = "+ "
+						col = t.Success
+					case '-':
+						prefix = "- "
+						col = t.Danger
+					}
+					ui.Text(c, prefix+ln.Text).Font("monospace").FontSize(11).TextColor(col)
+				}
+				if len(res.Diff) > maxLines {
+					ui.Text(c, i18n.Tf("… 其余 %d 行已省略", len(res.Diff)-maxLines)).FontSize(11).TextColor(t.TextMuted).Padding(4, 0, 0, 0)
+				}
+			})
+		})
+	}
 }
