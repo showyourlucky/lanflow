@@ -192,6 +192,18 @@ func (s *Service) sealOn() bool {
 	return ss.header != nil
 }
 
+// sealKey returns this machine's key for the sync file's encryption, nil
+// when it is not sealed or this machine is locked.
+func (s *Service) sealKey() []byte {
+	ss := &s.cs.seal
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.header == nil {
+		return nil
+	}
+	return ss.key
+}
+
 // sealPrimed reports whether the file's encryption state is known.
 func (s *Service) sealPrimed() bool {
 	ss := &s.cs.seal
@@ -254,7 +266,11 @@ func unsealDocWithKey(doc syncfile.Doc, key []byte) (out syncfile.Doc, webdav st
 }
 
 // adoptWebDAVPassword stores a password opened from the file when this
-// machine has none or another one.
+// machine has none or another one. Unlike SetWebDAVPassword it does not
+// confirm the server in the settings: the file may have changed that
+// address too, and a sealed value is bound to its field, not to the
+// server, so automatic backups still wait for the user to confirm it
+// here (backup.go, webdavOriginConfirmed).
 func (s *Service) adoptWebDAVPassword(pw string) {
 	if pw == "" {
 		return
@@ -262,9 +278,11 @@ func (s *Service) adoptWebDAVPassword(pw string) {
 	if cur, err := s.loadPassword(); err == nil && cur == pw {
 		return
 	}
-	if err := s.SetWebDAVPassword(pw); err != nil {
+	if err := s.writeSecret(s.webdavSlot(), pw); err != nil {
 		s.alog.Warnf("config sync: store the WebDAV password from the file: %v", err)
+		return
 	}
+	s.em.emit(TopicSettings)
 }
 
 // sealDoc turns the references of a document about to be written into
@@ -279,6 +297,9 @@ func (s *Service) sealDoc(doc *syncfile.Doc, subs []model.Subscription, nodes []
 		return
 	}
 	h := *ss.header
+	// the stamp of the file it was read from is not this document's:
+	// stampLocalDoc gives it a new one when this machine has the key
+	h.Seq, h.MAC = 0, ""
 	doc.Encryption = &h
 	if ss.values == nil {
 		ss.values = map[string]sealedItem{}
@@ -406,7 +427,7 @@ func (s *Service) syncFileForSeal() (dir string, doc syncfile.Doc, data []byte, 
 	if dir == "" {
 		return "", doc, nil, errors.New(i18n.T("配置同步未开启。"))
 	}
-	data, err = os.ReadFile(filepath.Join(dir, syncfile.FileName))
+	data, err = readSyncFile(filepath.Join(dir, syncfile.FileName))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return dir, doc, nil, nil
@@ -424,13 +445,17 @@ func (s *Service) syncFileForSeal() (dir string, doc syncfile.Doc, data []byte, 
 // sealing on, or changes the passphrase (every secret is sealed again
 // under a new salt and the file rewritten atomically; other devices are
 // asked for the new one); "" turns it off, the file going back to
-// keychain references.
+// keychain references. The data bundle of the folder follows
+// (databundle_seal.go): sealed again under the new passphrase, or marked
+// disabled when it is turned off.
 func (s *Service) SetSyncPassphrase(passphrase string) (err error) {
 	op := "set sync passphrase"
 	if passphrase == "" {
 		op = "turn off sync passphrase"
 	}
 	defer func() { s.logOp(op, err) }()
+	s.dbs.runMu.Lock()
+	defer s.dbs.runMu.Unlock()
 	s.cs.runMu.Lock()
 	defer s.cs.runMu.Unlock()
 	dir, doc, data, err := s.syncFileForSeal()
@@ -451,12 +476,28 @@ func (s *Service) SetSyncPassphrase(passphrase string) (err error) {
 	// sealed values together with the encryption block.
 	ss := &s.cs.seal
 	ss.mu.Lock()
-	locked := ss.header != nil && ss.key == nil
+	sealed := ss.header != nil
+	locked := sealed && ss.key == nil
+	oldKey := ss.key
 	ss.mu.Unlock()
 	if locked {
 		return ErrSyncLocked
 	}
+	// The data bundle is under the current passphrase's key: read it all
+	// before anything changes (nothing to do while sealing is off).
+	var rs *dataReseal
+	if sealed {
+		if rs, err = s.prepareDataReseal(dir, oldKey, passphrase == ""); err != nil {
+			return err
+		}
+	}
+	var newKey []byte
 	if passphrase == "" {
+		if rs != nil {
+			if err := rs.disable(); err != nil {
+				return err
+			}
+		}
 		s.resetSeal()
 		s.deleteStoredKey()
 		s.markSealedPrimed()
@@ -465,7 +506,16 @@ func (s *Service) SetSyncPassphrase(passphrase string) (err error) {
 		if err != nil {
 			return err
 		}
+		if rs != nil && rs.key != nil {
+			if err := rs.reseal(key); err != nil {
+				return err
+			}
+			newKey = key
+		}
 		if err := s.saveStoredKey(enc.Salt, key); err != nil {
+			if newKey != nil {
+				rs.restore()
+			}
 			return err
 		}
 		ss.mu.Lock()
@@ -476,6 +526,9 @@ func (s *Service) SetSyncPassphrase(passphrase string) (err error) {
 	s.cs.dirty = true
 	s.cs.mu.Unlock()
 	s.writeSyncFile(dir)
+	if newKey != nil {
+		rs.rebase(newKey)
+	}
 	s.em.emit(TopicSettings)
 	if st := s.ConfigSyncStatus(); st.State == model.SyncStateError && st.Error != "" {
 		return errors.New(st.Error)

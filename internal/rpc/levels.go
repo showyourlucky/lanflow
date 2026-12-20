@@ -171,9 +171,17 @@ var methodLevels = map[string]Level{
 	"ImportConfigFile":      LevelUI,     // reads a user-chosen file and may take a passphrase
 	"ResolveConfigConflict": LevelDanger,
 	"ApplyConfigFile":       LevelWrite, // like the settings writes; undo restores settings, rules and overrides
+	"ConfirmSyncFile":       LevelUI,    // the user's confirmation of an unverified change: never an agent's
 	"SetSyncPassphrase":     LevelUI,    // the passphrase is typed in the window only, never by an agent
 	"UnlockSync":            LevelUI,
 	"ForgetSyncPassphrase":  LevelUI,
+
+	// ---- data bundle ----
+	"DataBundlePlan":         LevelRead,   // reads only
+	"DataBundleApply":        LevelDanger, // writes the sync folder and this machine's data
+	"ExportLanflowPack":      LevelUI,     // takes the export passphrase
+	"ImportLanflowPackPlan":  LevelUI,     // takes the export passphrase
+	"ImportLanflowPackApply": LevelDanger, // writes this machine's data
 
 	// ---- aTrust ----
 	"ATrustReference":    LevelRead,
@@ -195,9 +203,12 @@ var methodLevels = map[string]Level{
 	"SetWebDAVPassword":           LevelDanger,
 	"SetWebDAVBackupPassphrase":   LevelUI,
 	"HasWebDAVBackupPassphrase":   LevelRead,
-	"TestWebDAV":                  LevelRead,
+	// Testing and listing sign in with the stored password and confirm
+	// the server for automatic backups (webdavClient): to a server that
+	// arrived through sync or an import they would send the password.
+	"TestWebDAV":                  LevelDanger,
 	"BackupNow":                   LevelDanger,
-	"ListBackups":                 LevelRead,
+	"ListBackups":                 LevelDanger,
 	"RestoreBackup":               LevelDanger,
 	"RestoreBackupWithPassphrase": LevelUI,
 	"DeleteBackup":                LevelDanger,

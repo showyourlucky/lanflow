@@ -105,6 +105,27 @@ func (s *Store) SetProxyChains(chains []model.ProxyChain) ([]model.ProxyChain, e
 	return s.s.setProxyChains(chains)
 }
 
+// ---- data bundle (bundle.go) ----
+
+// BundleItems exports the data items of the data bundle.
+func (s *Store) BundleItems(includeContent bool) ([]BundleItem, error) {
+	return s.bundleItems(includeContent)
+}
+
+// ApplyBundleItem writes a data item; newID != "" stores it as a copy.
+func (s *Store) ApplyBundleItem(it BundleItem, newID string) error {
+	return s.applyBundleItem(it, newID)
+}
+
+// DeleteBundleItem removes a data item.
+func (s *Store) DeleteBundleItem(kind, id string) error { return s.deleteBundleItem(kind, id) }
+
+// SetSubscriptionUpdatedAt moves a subscription's UpdatedAt forward to t
+// (never back): the time content written from the data bundle was saved.
+func (s *Store) SetSubscriptionUpdatedAt(id string, t time.Time) error {
+	return s.setSubscriptionUpdatedAt(id, t)
+}
+
 // ---- download ----
 
 // Fetched is a downloaded subscription.
