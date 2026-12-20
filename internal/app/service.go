@@ -1010,6 +1010,10 @@ func (s *Service) Proxies() model.ProxySnapshot {
 		case i18n.T("手动操作后冷却中"):
 			return now.Before(r.cooldown)
 		case i18n.T("下载检测冷却中"):
+			// 外组成员已变化时旧运行记录即将被替换，过渡快照不应继续暴露旧成员的冷却提示。
+			if r.node != member {
+				return false
+			}
 			if byName == nil {
 				byName = groupIndex(out)
 			}

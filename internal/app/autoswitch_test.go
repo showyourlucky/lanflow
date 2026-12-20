@@ -3020,6 +3020,117 @@ func TestAutoSwitchDownloadCoolingExpires(t *testing.T) {
 	}
 }
 
+// R3-001：下载冷却有效期内，外组外部换点但新旧成员解析到同一实际叶节点时，
+// 过渡快照不应继续展示旧冷却提示，且首帧连接观察在替换旧记录前须发出一次 TopicProxies。
+func TestAutoSwitchDownloadCoolingSameLeafMemberChange(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		group string
+		from  string
+		to    string
+		setup func(s *Service)
+	}{
+		{
+			name:  "子组切叶节点",
+			group: "节点选择",
+			from:  "自动选择",
+			to:    "香港 01",
+			setup: func(s *Service) {
+				for i, g := range s.state.proxies.Groups {
+					if g.Name == "节点选择" {
+						s.state.proxies.Groups[i].Now = "自动选择"
+					}
+				}
+			},
+		},
+		{
+			name:  "叶节点切子组",
+			group: "流媒体",
+			from:  "香港 01",
+			to:    "节点选择",
+			setup: func(s *Service) {
+				for i, g := range s.state.proxies.Groups {
+					if g.Name == "节点选择" || g.Name == "流媒体" {
+						s.state.proxies.Groups[i].Now = "香港 01"
+					}
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, cfg, _ := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+			cfg.Groups = []string{tc.group}
+			at := time.Now()
+			now := at.Add(time.Minute)
+			h.s.d.now = func() time.Time { return now }
+			oldRun := &autoSwitchRun{
+				node:                  tc.from,
+				lastDownload:          at,
+				lastDownloadProbeNode: "香港 01",
+				status:                "下载检测冷却中",
+			}
+			h.s.mu.Lock()
+			h.s.state.settings.AutoSwitch = cfg
+			tc.setup(h.s)
+			h.s.autoRuns[tc.group] = oldRun
+			h.s.mu.Unlock()
+
+			status := func() string {
+				for _, g := range h.s.Proxies().Groups {
+					if g.Name == tc.group {
+						return g.AutoSwitchStatus
+					}
+				}
+				return ""
+			}
+			var emits atomic.Int32
+			off := h.s.OnChange(func(topic Topic) {
+				if topic == TopicProxies {
+					emits.Add(1)
+				}
+			})
+			defer off()
+
+			// 换点前仍处于 5 分钟下载冷却期内：维持冷却提示且不发刷新通知。
+			h.s.onConnections(controller.Connections{})
+			if got := status(); got != "下载检测冷却中" || emits.Load() != 0 {
+				t.Fatalf("换点前应维持下载检测冷却中且不通知，状态=%q，通知=%d", got, emits.Load())
+			}
+
+			// 模拟控制器已将外组切换为同叶节点的新成员，但尚未收到下一帧业务连接。
+			h.s.mu.Lock()
+			for i, g := range h.s.state.proxies.Groups {
+				if g.Name == tc.group {
+					h.s.state.proxies.Groups[i].Now = tc.to
+				}
+			}
+			h.s.mu.Unlock()
+
+			// 过渡快照应立即过滤旧成员的下载冷却提示，且读取本身不触发通知。
+			if got := status(); got != "监测中" || emits.Load() != 0 {
+				t.Fatalf("同叶节点外组换点后，过渡快照应显示监测中且不发通知，状态=%q，通知=%d", got, emits.Load())
+			}
+
+			// 首帧连接观察替换旧记录前须合并发出恰好一次 TopicProxies，且新记录不携带旧冷却状态。
+			h.s.onConnections(controller.Connections{})
+			h.s.mu.Lock()
+			newRun := h.s.autoRuns[tc.group]
+			repeatedSameTime := h.s.autoObserveLocked(now, nil)
+			repeatedAfterExpire := h.s.autoObserveLocked(at.Add(5*time.Minute), nil)
+			h.s.mu.Unlock()
+			if emits.Load() != 1 || repeatedSameTime || repeatedAfterExpire {
+				t.Fatalf("首帧应恰发一次通知且后续帧不重复，通知=%d，同刻重复=%v，到期重复=%v", emits.Load(), repeatedSameTime, repeatedAfterExpire)
+			}
+			if newRun == nil || newRun == oldRun || newRun.node != tc.to || newRun.status != "" || !newRun.lastDownload.IsZero() || newRun.lastDownloadProbeNode != "" {
+				t.Fatalf("换点后应替换为干净的新运行记录，旧=%p，新=%+v", oldRun, newRun)
+			}
+			if got := status(); got != "监测中" {
+				t.Fatalf("换点清理后快照应显示监测中，实际=%q", got)
+			}
+		})
+	}
+}
+
 // 只检查持锁派发时的窗口和忙态，避免后台确认的耗时影响采样断言。
 func TestAutoSwitchCurrentChainTraffic(t *testing.T) {
 	old := model.Connection{Chains: []string{"外组", "子组", "内组", "A"}, Download: 4096, DownSpeed: 100}
