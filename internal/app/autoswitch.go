@@ -522,7 +522,8 @@ func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []mod
 		}
 		curProbe, probeOK := resolveAutoProbeNode(s.state.proxies, byName, g.Now)
 		// 在替换旧记录前处理换点，避免远端一直保留上一节点的冷却提示。
-		if r != nil && r.status == i18n.T("下载检测冷却中") && !r.downloadCooling(now, curProbe) {
+		// 即使新旧外组成员恰好解析到同一实际叶节点，下方仍会替换旧运行记录，因此也须先清理并触发通知。
+		if r != nil && r.status == i18n.T("下载检测冷却中") && (r.node != g.Now || !r.downloadCooling(now, curProbe)) {
 			r.status = i18n.T("监测中")
 			emitProxies = true
 		}
