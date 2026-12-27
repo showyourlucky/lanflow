@@ -856,7 +856,7 @@ func (s *Service) autoCommitWith(group, node, probeNode string, r *autoSwitchRun
 	}
 	s.mu.Unlock()
 	// 即使全局未开「切换时断开连接」，自动故障换点后也精准清理仍挂在旧故障节点上的连接，让浏览器立即重连走新节点。
-	s.disconnectStaleAutoConns(group, oldMember, probeNode)
+	s.disconnectStaleAutoConns(group, oldMember, probeNode, node)
 	return nil
 }
 
@@ -1041,6 +1041,7 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 	}
 	reason := i18n.Tf("无法访问目标 %s", dispatch.target)
 	checked := 0
+	skippedCooling := 0
 	for _, node := range s.orderedAutoCandidates(ctx, group, probeNode, cfg) {
 		if node == probeNode {
 			continue
@@ -1051,6 +1052,14 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 		if !s.autoCheckValid(group, r, cfg, probeNode, false, dispatch.lowGen) || ctx.Err() != nil {
 			res.stale = ctx.Err() == nil
 			return res
+		}
+		// 先检查该候选针对此目标的失败冷却，冷却中直接跳过，不触发通用探测也不消耗目标探测配额。
+		s.mu.RLock()
+		targetCooling := r.targetFailureCooling(s.autoNow(), node, dispatch.target)
+		s.mu.RUnlock()
+		if targetCooling {
+			skippedCooling++
+			continue
 		}
 		candOK, candErr := s.autoCandidateWith(ctx, node, cfg, false, nil, nil)
 		if candErr != nil {
@@ -1068,13 +1077,6 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 		if !candOK {
 			continue
 		}
-		checked++
-		s.mu.RLock()
-		targetCooling := r.targetFailureCooling(s.autoNow(), node, dispatch.target)
-		s.mu.RUnlock()
-		if targetCooling {
-			continue
-		}
 		targetOK, targetSkipped, targetErr := s.autoTargetCheck(ctx, node, dispatch.target, cfg)
 		if targetErr != nil {
 			res.retrySoon = errors.Is(targetErr, errAutoProbeBusy)
@@ -1083,6 +1085,9 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 				res.status = targetErr.Error()
 			}
 			return res
+		}
+		if !targetSkipped {
+			checked++
 		}
 		if targetSkipped || !targetOK {
 			if !targetSkipped {
@@ -1127,8 +1132,8 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 		res.stale = ctx.Err() == nil
 		return res
 	}
-	if checked == 0 {
-		// 没有任何备用节点通过通用健康检查时，实际未对备用节点执行过目标探测，不能误报目标站点自身不可达。
+	if checked == 0 && skippedCooling == 0 {
+		// 没有任何备用节点通过通用健康检查（且无冷却跳过候选）时，实际未对备用节点执行过目标探测，不能误报目标站点自身不可达。
 		res.status = i18n.T("没有检测通过的备用节点，保留当前节点")
 		return res
 	}

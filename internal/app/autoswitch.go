@@ -435,7 +435,10 @@ func (r *autoSwitchRun) observeTargets(now time.Time, path []string, conns, clos
 	}
 	for key := range downProgress {
 		delete(r.targets, key)
-		r.clearDeadTarget(autoProbeTargetFromKey(key))
+		target := autoProbeTargetFromKey(key)
+		r.clearDeadTarget(target)
+		// 收到该目标的真实下载回包说明当前节点已恢复可访问，同步解除对应的节点-目标失败冷却。
+		r.clearTargetFailure(r.probeNode, target)
 	}
 	ensure := func(key string) *autoTargetState {
 		if r.targets == nil {
@@ -1358,7 +1361,8 @@ func measureAutoDownloadWithLimit(ctx context.Context, client *http.Client, addr
 			case <-stopWatch:
 				return
 			case <-timer.C:
-				if float64(received.Load())/time.Since(start).Seconds() < float64(minSpeedBps)*0.5 {
+				// 仅在至少收到 1 字节正文后才允许 4 秒低速早停；零字节阻塞继续走既有超时网络错误逻辑。
+				if got := received.Load(); got > 0 && float64(got)/time.Since(start).Seconds() < float64(minSpeedBps)*0.5 {
 					earlyStopped.Store(true)
 					cancelRead()
 				}
@@ -1393,8 +1397,8 @@ func measureAutoDownloadWithLimit(ctx context.Context, client *http.Client, addr
 	close(stopWatch)
 	<-watchDone
 	elapsed := time.Since(start).Seconds()
-	// 到达10秒且仍在收取正文，或已满4秒确认不足半速提前早停，均是有效低速样本；其他中途错误不冒充带宽不足。
-	if readErr != nil && !earlyStopped.Load() && !(n > 0 && ctx.Err() == context.DeadlineExceeded) {
+	// 到达10秒且仍在收取正文，或已满4秒收到正文且确认不足半速提前早停，均是有效低速样本；其他中途错误不冒充带宽不足。
+	if readErr != nil && !(n > 0 && earlyStopped.Load()) && !(n > 0 && ctx.Err() == context.DeadlineExceeded) {
 		var networkErr net.Error
 		if errors.As(readErr, &networkErr) {
 			return 0, &autoDownloadNetworkError{fmt.Errorf(i18n.T("下载测试样本不足或中断：%w"), readErr)}

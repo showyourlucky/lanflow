@@ -4577,5 +4577,246 @@ func TestAutoSwitchManualDeprioritizeUntilRestart(t *testing.T) {
 	if got := h.s.orderedAutoCandidates(context.Background(), "自动选择", "", cfg); got[len(got)-1] != "美国 05" {
 		t.Fatalf("自动切换实际候选顺序为 %v，期望降权节点排最后", got)
 	}
+}
 
+// 守门（R1-B2-01）：固定节点不可用回退到健康节点并直接固定该回退节点时，
+// 实际出站节点未变化，不得误断仍挂在该健康回退节点上的存量业务连接。
+func TestAutoSwitchFixedFallbackKeepsHealthyFallbackConns(t *testing.T) {
+	h, _, _ := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+		h.ctrl.mu.Lock()
+		node := h.ctrl.proxies[probeGroup].Now
+		h.ctrl.mu.Unlock()
+		if node == "香港 01" {
+			autoFailConnection(w)
+			return
+		}
+		w.WriteHeader(204)
+	})
+	now := time.Unix(21000, 0)
+	h.s.d.now = func() time.Time { return now }
+
+	// 原固定节点「香港 01」失效，内核已回退到健康节点「东京 03」，且默认关闭全局切换断连。
+	h.ctrl.mu.Lock()
+	g := h.ctrl.proxies["自动选择"]
+	g.Fixed = "香港 01"
+	g.Now = "东京 03"
+	h.ctrl.proxies["自动选择"] = g
+	h.ctrl.mu.Unlock()
+	h.s.refreshProxies()
+
+	h.s.mu.Lock()
+	h.s.state.settings.DisconnectOnSwitch = false
+	h.s.autoRuns["自动选择"] = &autoSwitchRun{node: "东京 03", probeNode: "东京 03"}
+	h.s.state.conns = []model.Connection{
+		{ID: "conn-healthy-direct", Chains: []string{"自动选择", "东京 03"}},
+		{ID: "conn-healthy-nested", Chains: []string{"自动选择", "子组", "东京 03"}},
+	}
+	h.s.autoObserveWithClosedLocked(now.Add(time.Second), nil, nil)
+	h.s.mu.Unlock()
+	waitAutoRunIdle(t, h.s, "自动选择")
+
+	h.ctrl.mu.Lock()
+	got := h.ctrl.proxies["自动选择"]
+	closedIDs := append([]string(nil), h.ctrl.closedIDs...)
+	h.ctrl.mu.Unlock()
+	if got.Now != "东京 03" || got.Fixed != "东京 03" {
+		t.Fatalf("固定回退应直接固定到健康节点「东京 03」，实际：%+v", got)
+	}
+	if len(closedIDs) != 0 {
+		t.Fatalf("实际节点未变化时不得误断健康存量连接，实际关闭：%v", closedIDs)
+	}
+}
+
+// 守门（R1-C3-01）：目标差分遍历候选时，冷却中候选不发通用探测也不消耗 autoTargetProbeMax 配额；
+// 且当所有备用候选均在冷却期时，不误写 deadTargets，同时保留目标不可达状态文案。
+func TestAutoSwitchTargetDiffSkipsCoolingBeforeQuota(t *testing.T) {
+	t.Run("前8个冷却候选不消耗配额且不触发通用探测，第9个可用候选可正常接管", func(t *testing.T) {
+		var probedMu sync.Mutex
+		generalProbed := map[string]int{}
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			probedMu.Lock()
+			generalProbed[node]++
+			probedMu.Unlock()
+			w.WriteHeader(204)
+		})
+		now := time.Unix(22000, 0)
+		h.s.d.now = func() time.Time { return now }
+
+		// 构造 8 个冷却候选 + 1 个排在第 9 位的可用候选。
+		coolingNodes := make([]string, autoTargetProbeMax)
+		allMembers := []string{"香港 01"}
+		h.ctrl.mu.Lock()
+		for i := 0; i < autoTargetProbeMax; i++ {
+			name := fmt.Sprintf("冷却 %02d", i+1)
+			coolingNodes[i] = name
+			allMembers = append(allMembers, name)
+			h.ctrl.proxies[name] = controller.Proxy{Name: name, Type: "Shadowsocks", History: []controller.DelayHistory{{Time: now, Delay: 10 + i}}}
+		}
+		allMembers = append(allMembers, "可用 09")
+		h.ctrl.proxies["可用 09"] = controller.Proxy{Name: "可用 09", Type: "Shadowsocks", History: []controller.DelayHistory{{Time: now, Delay: 200}}}
+		g := h.ctrl.proxies["自动选择"]
+		g.All = allMembers
+		g.Now = "香港 01"
+		g.Fixed = "香港 01"
+		h.ctrl.proxies["自动选择"] = g
+		h.ctrl.mu.Unlock()
+		h.s.refreshProxies()
+
+		h.s.mu.Lock()
+		for _, name := range coolingNodes {
+			r.recordTargetFailure(now, name, "blocked.example:443")
+		}
+		r.node = "香港 01"
+		r.probeNode = "香港 01"
+		r.busy = true
+		h.s.mu.Unlock()
+
+		h.s.d.autoTargetProbe = func(_ context.Context, _ int, _ string) (int, error) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			if node == "可用 09" {
+				return 30, nil
+			}
+			return -1, nil
+		}
+
+		res := h.s.autoRunTargetDiff(context.Background(), "自动选择", "香港 01", "香港 01", r, cfg, autoCheckDispatch{
+			probeNode: "香港 01",
+			target:    "blocked.example:443",
+		})
+		if !res.switched {
+			t.Fatalf("第 9 个可用候选应被探测并切换，实际结果：%+v", res)
+		}
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"]
+		h.ctrl.mu.Unlock()
+		if got.Now != "可用 09" || got.Fixed != "可用 09" {
+			t.Fatalf("应切换到「可用 09」，实际：%+v", got)
+		}
+		probedMu.Lock()
+		defer probedMu.Unlock()
+		for _, name := range coolingNodes {
+			if generalProbed[name] > 0 {
+				t.Fatalf("冷却候选 %s 不应触发通用探测，实际探测 %d 次", name, generalProbed[name])
+			}
+		}
+	})
+
+	t.Run("全部备用候选均处于目标冷却时不误写死站缓存且保持目标不可达文案", func(t *testing.T) {
+		h, cfg, r := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(204)
+		})
+		now := time.Unix(22500, 0)
+		h.s.d.now = func() time.Time { return now }
+
+		h.s.mu.Lock()
+		r.node = "香港 01"
+		r.probeNode = "香港 01"
+		r.busy = true
+		r.recordTargetFailure(now, "东京 03", "only-cooling.example:443")
+		r.recordTargetFailure(now, "美国 05", "only-cooling.example:443")
+		h.s.mu.Unlock()
+
+		h.s.d.autoTargetProbe = func(_ context.Context, _ int, _ string) (int, error) {
+			return -1, nil
+		}
+
+		res := h.s.autoRunTargetDiff(context.Background(), "自动选择", "香港 01", "香港 01", r, cfg, autoCheckDispatch{
+			probeNode: "香港 01",
+			target:    "only-cooling.example:443",
+		})
+		if res.switched {
+			t.Fatalf("全部备用均冷却时不应切换，实际：%+v", res)
+		}
+		if r.deadTargetCooling(now.Add(time.Second), "only-cooling.example:443") {
+			t.Fatal("未对任何备用节点实际执行目标探测时不得写入 deadTargets")
+		}
+		wantStatus := "目标 only-cooling.example:443 在备用节点同样不可达，保留当前节点"
+		if res.status != wantStatus {
+			t.Fatalf("状态文案错误：期望 %q，实际 %q", wantStatus, res.status)
+		}
+	})
+}
+
+// 守门（R1-C3-02）：当前节点收到目标的有效下载回包后，必须同步清除对应的节点-目标失败冷却，
+// 后续再次进入目标差分时会重新探测当前节点，避免因旧冷却记录误切健康节点。
+func TestAutoSwitchDownProgressClearsTargetFailureCooling(t *testing.T) {
+	h, cfg, r := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(204)
+	})
+	now := time.Unix(23000, 0)
+	h.s.d.now = func() time.Time { return now }
+
+	h.s.mu.Lock()
+	r.node = "香港 01"
+	r.probeNode = "香港 01"
+	r.busy = true
+	r.recordTargetFailure(now, "香港 01", "recover.example:443")
+	// 收到目标的有效下载回包，应同步清除当前节点的失败冷却。
+	r.observeTargets(now.Add(10*time.Second), []string{"自动选择", "香港 01"}, []model.Connection{{
+		ID:        "conn-down-ok",
+		Host:      "recover.example:443",
+		Network:   "tcp",
+		Download:  2048,
+		DownSpeed: 2048,
+		Chains:    []string{"自动选择", "香港 01"},
+	}}, nil)
+	stillCooling := r.targetFailureCooling(now.Add(20*time.Second), "香港 01", "recover.example:443")
+	h.s.mu.Unlock()
+	if stillCooling {
+		t.Fatal("收到目标有效下载回包后必须清除当前节点的 targetFailures 冷却记录")
+	}
+
+	var currentProbed atomic.Int32
+	h.s.d.autoTargetProbe = func(_ context.Context, _ int, _ string) (int, error) {
+		h.ctrl.mu.Lock()
+		node := h.ctrl.proxies[probeGroup].Now
+		h.ctrl.mu.Unlock()
+		if node == "香港 01" {
+			currentProbed.Add(1)
+			return 20, nil
+		}
+		return 20, nil
+	}
+
+	res := h.s.autoRunTargetDiff(context.Background(), "自动选择", "香港 01", "香港 01", r, cfg, autoCheckDispatch{
+		probeNode: "香港 01",
+		target:    "recover.example:443",
+	})
+	if currentProbed.Load() == 0 {
+		t.Fatal("冷却清除后再次差分必须重新探测当前节点，不应跳过")
+	}
+	if res.switched || !res.currentReachable {
+		t.Fatalf("当前节点已恢复可达时应保留当前节点，实际：%+v", res)
+	}
+}
+
+// 守门（R1-C3-03）：下载测速返回 200 响应头后若正文持续零字节阻塞满 4 秒，
+// 不得被早停定时器当作 0 B/s 有效低速样本放行，必须按样本不足/超时错误处理。
+func TestAutoDownloadZeroBytesDoesNotEarlyStopAsValidSample(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1048576")
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	// 设置 5 秒超时（大于 4 秒早停窗口），验证 4 秒时不会误早停返回 (0, nil)。
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := time.Now()
+	speed, err := measureAutoDownloadWithLimit(ctx, srv.Client(), srv.URL, 1024)
+	if err == nil {
+		t.Fatalf("零字节正文阻塞不得返回有效低速样本，实际速度=%d B/s", speed)
+	}
+	if elapsed := time.Since(started); elapsed < 4500*time.Millisecond {
+		t.Fatalf("零字节正文阻塞不应在 4 秒早停窗口被提前取消，实际耗时 %v", elapsed)
+	}
 }

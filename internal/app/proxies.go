@@ -716,7 +716,14 @@ func (s *Service) refreshProxiesIfStaleForAuto(ctx context.Context) {
 
 // disconnectStaleAutoConns 在自动切换因故障换点成功后，即使全局 DisconnectOnSwitch 关闭，
 // 也精准断开仍挂在该组旧故障节点路径上的存量业务连接，消除浏览器 HTTP/2 连接池继续复用旧死连接导致的“切完仍卡”。
-func (s *Service) disconnectStaleAutoConns(group, oldMember, oldProbeNode string) {
+// 若新旧节点一致或连接尾部已包含新节点，则跳过断开，避免误断健康存量连接。
+func (s *Service) disconnectStaleAutoConns(group, oldMember, oldProbeNode, newNode string) {
+	if oldMember == newNode {
+		oldMember = ""
+	}
+	if oldProbeNode == newNode {
+		oldProbeNode = ""
+	}
 	if group == "" || (oldMember == "" && oldProbeNode == "") {
 		return
 	}
@@ -740,6 +747,10 @@ func (s *Service) disconnectStaleAutoConns(group, oldMember, oldProbeNode string
 			continue
 		}
 		tail := chains[idx+1:]
+		// 跳过已经经过新节点的链路（含嵌套子组场景），只断开旧故障路径连接。
+		if newNode != "" && slices.Contains(tail, newNode) {
+			continue
+		}
 		if (oldMember != "" && slices.Contains(tail, oldMember)) || (oldProbeNode != "" && slices.Contains(tail, oldProbeNode)) {
 			ids = append(ids, c.ID)
 		}
