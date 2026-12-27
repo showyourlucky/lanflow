@@ -3957,3 +3957,478 @@ func TestAutoSwitchProbeTargetViaRealLocalProxy(t *testing.T) {
 		t.Fatalf("取消响应过慢（耗时 %v），未及时打断阻塞读取", elapsed)
 	}
 }
+
+// 守门：内核明确报告 context deadline exceeded 时，应优先做目标级差分，
+// 不能再等待完整的通用延迟确认轮次，避免用户长时间卡在旧节点。
+func TestAutoSwitchHardDialFailureFastPath(t *testing.T) {
+	var primaryHits atomic.Int32
+	h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+		h.ctrl.mu.Lock()
+		node := h.ctrl.proxies[probeGroup].Now
+		h.ctrl.mu.Unlock()
+		if req.URL.Path == "/primary" && node == "香港 01" {
+			primaryHits.Add(1)
+		}
+		w.WriteHeader(204)
+	})
+	h.s.mu.Lock()
+	h.s.autoLogLocked("warning", "[TCP] dial 自动选择 192.168.1.23:5001 --> blocked.example:443 error: connect error: context deadline exceeded")
+	hardLogPending := r.hardLogPending
+	logTarget := r.logTarget
+	h.s.mu.Unlock()
+	if !hardLogPending || logTarget != "blocked.example:443" {
+		t.Fatalf("硬拨号日志应记录快速路径标记与目标：hard=%v target=%q", hardLogPending, logTarget)
+	}
+	h.s.mu.Lock()
+	r.logPending = false
+	r.errorPending = false
+	h.s.mu.Unlock()
+
+	var targetHits atomic.Int32
+	h.s.d.autoTargetProbe = func(_ context.Context, _ int, target string) (int, error) {
+		targetHits.Add(1)
+		if target != "blocked.example:443" {
+			return -1, nil
+		}
+		h.ctrl.mu.Lock()
+		node := h.ctrl.proxies[probeGroup].Now
+		h.ctrl.mu.Unlock()
+		if node == "香港 01" {
+			return -1, nil
+		}
+		return 20, nil
+	}
+	h.s.mu.Lock()
+	r.busy = true
+	r.logSeq = 1
+	h.s.mu.Unlock()
+
+	h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{
+		probeNode:   "香港 01",
+		fromLog:     true,
+		target:      "blocked.example:443",
+		hardFailure: true,
+		logSeq:      r.logSeq,
+	})
+
+	if primaryHits.Load() != 0 {
+		t.Fatalf("硬拨号失败应先走目标差分，不应先发起通用延迟确认：%d", primaryHits.Load())
+	}
+	if targetHits.Load() < 2 {
+		t.Fatalf("目标差分应至少检查当前节点和一个候选节点，实际 %d 次", targetHits.Load())
+	}
+	h.ctrl.mu.Lock()
+	got := h.ctrl.proxies["自动选择"]
+	h.ctrl.mu.Unlock()
+	if got.Now != "东京 03" || got.Fixed != "东京 03" {
+		t.Fatalf("硬拨号失败后应切到可达候选，实际：%+v", got)
+	}
+}
+
+// 守门：验证硬超时快速路径的完整边界——整节点断网回退通用确认与降权、同帧低速不吞带宽检测、
+// UDP 协议不误闯纯 TCP 差分探针，以及硬超时目标不被后续普通日志错位覆盖。
+func TestAutoSwitchHardDialFailureBoundaries(t *testing.T) {
+	t.Run("整节点断网且候选全败时写入降权并置待重试而不误报死站", func(t *testing.T) {
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+			autoFailConnection(w)
+		})
+		h.s.d.autoTargetProbe = func(_ context.Context, _ int, _ string) (int, error) {
+			return -1, nil
+		}
+		h.s.mu.Lock()
+		r.busy = true
+		r.logSeq = 1
+		h.s.mu.Unlock()
+
+		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{
+			probeNode:   "香港 01",
+			fromLog:     true,
+			target:      "down.example:443",
+			hardFailure: true,
+			logSeq:      1,
+		})
+
+		h.s.mu.RLock()
+		_, faulted := h.s.autoFaults["香港 01"]
+		errPending := r.errorPending
+		retryReason := r.retryReason
+		status := r.status
+		h.s.mu.RUnlock()
+		if !faulted {
+			t.Fatal("整节点通用探针全挂时应将当前节点记入 autoFaults 降权")
+		}
+		if !errPending || retryReason == "" {
+			t.Fatalf("候选全部不可用时应保留待重试状态：pending=%v reason=%q", errPending, retryReason)
+		}
+		if !strings.Contains(status, "没有检测通过的备用节点") {
+			t.Fatalf("候选通用检查全败时不应误报目标站不可达，实际状态：%q", status)
+		}
+	})
+
+	t.Run("整节点断网碰巧访问死站但有健康候选时应回退通用确认并切换恢复", func(t *testing.T) {
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			if node == "香港 01" {
+				autoFailConnection(w)
+				return
+			}
+			w.WriteHeader(204)
+		})
+		// 目标站自身不可达，当前节点与所有候选的目标探测均返回失败。
+		h.s.d.autoTargetProbe = func(_ context.Context, _ int, _ string) (int, error) {
+			return -1, nil
+		}
+		h.s.mu.Lock()
+		r.busy = true
+		r.logSeq = 1
+		h.s.mu.Unlock()
+
+		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{
+			probeNode:   "香港 01",
+			fromLog:     true,
+			target:      "dead.example:443",
+			hardFailure: true,
+			logSeq:      1,
+		})
+
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"]
+		h.ctrl.mu.Unlock()
+		if got.Now != "东京 03" || got.Fixed != "东京 03" {
+			t.Fatalf("原节点自身通用网络已断时不应卡在死节点上，实际：%+v", got)
+		}
+		h.s.mu.RLock()
+		_, faulted := h.s.autoFaults["香港 01"]
+		h.s.mu.RUnlock()
+		if !faulted {
+			t.Fatal("确认原节点通用断网后应记入 autoFaults")
+		}
+	})
+
+	t.Run("同帧持续低速与偶发超时日志共存时目标可达不吞没带宽复测", func(t *testing.T) {
+		var fileHits atomic.Int32
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/file" {
+				fileHits.Add(1)
+				w.Header().Set("Content-Length", fmt.Sprint(autoDownloadBytes))
+				w.WriteHeader(200)
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				time.Sleep(60 * time.Millisecond)
+				_, _ = w.Write(make([]byte, autoDownloadBytes))
+				return
+			}
+			w.WriteHeader(204)
+		})
+		// 调高阈值使香港 01 实测约 100 MiB/s 判定为低速（40ms 完成，无需睡 10s），东京 03 共享样本达标。
+		cfg.DownloadCount = 1
+		cfg.LowSpeedKiB = 512 * 1024 // 512 MiB/s
+		h.s.mu.Lock()
+		h.s.state.settings.AutoSwitch = cfg
+		r.lowSince = time.Unix(1000, 0)
+		r.lowGen = 3
+		r.busy = true
+		r.logSeq = 1
+		now := h.s.d.now()
+		h.s.autoDownloads = map[string]autoDownloadResult{
+			"东京 03": {at: now.Add(-5 * time.Second), speed: 800 * 1024 * 1024},
+		}
+		h.s.mu.Unlock()
+		h.s.d.autoTargetProbe = func(_ context.Context, _ int, _ string) (int, error) {
+			return 25, nil // 空载握手可达
+		}
+
+		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{
+			probeNode:   "香港 01",
+			low:         true,
+			fromLog:     true,
+			target:      "cdn.example:443",
+			hardFailure: true,
+			lowGen:      3,
+			logSeq:      1,
+		})
+
+		if fileHits.Load() == 0 {
+			t.Fatal("目标空载握手可达但同帧处于持续低速时，必须继续发起 /file 带宽复测")
+		}
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"]
+		h.ctrl.mu.Unlock()
+		if got.Now != "东京 03" || got.Fixed != "东京 03" {
+			t.Fatalf("持续低速带宽复测确认后应切换到东京 03，实际：%+v", got)
+		}
+	})
+
+	t.Run("UDP超时日志与非53端口UDP假活不喂入纯TCP差分探针", func(t *testing.T) {
+		h, _, r := autoHarness(t, nil)
+		h.s.mu.Lock()
+		r.busy = false
+		h.s.autoLogLocked("warning", "[UDP] dial 自动选择 192.168.1.23:5001 --> quic.example:443 error: i/o timeout")
+		logPending := r.logPending
+		logTarget := r.logTarget
+		hardPending := r.hardLogPending
+		h.s.mu.Unlock()
+		if !logPending || logTarget != "" || hardPending {
+			t.Fatalf("UDP 拨号日志应触发通用确认但不记录 TCP 差分目标或硬超时快速路径：pending=%v target=%q hard=%v", logPending, logTarget, hardPending)
+		}
+
+		run := autoSwitchRun{node: "香港 01"}
+		start := time.Unix(2000, 0)
+		udpClosed := []model.Connection{{
+			Host:    "turn.example:3478",
+			Network: "udp",
+			Upload:  512,
+			Chains:  []string{"自动选择", "香港 01"},
+		}}
+		if _, hit := run.observeTargets(start, []string{"自动选择", "香港 01"}, nil, udpClosed); hit {
+			t.Fatal("单次 UDP 零回包关闭不应触发")
+		}
+		target, hit := run.observeTargets(start.Add(5*time.Second), []string{"自动选择", "香港 01"}, nil, udpClosed)
+		if !hit || target != "" {
+			t.Fatalf("连续 2 次非 53 端口 UDP 零回包关闭应触发通用确认但返回空 TCP 探测目标：hit=%v target=%q", hit, target)
+		}
+	})
+
+	t.Run("已锁定的硬超时目标不被后续普通非超时日志覆盖错位", func(t *testing.T) {
+		h, _, r := autoHarness(t, nil)
+		h.s.mu.Lock()
+		r.busy = false
+		h.s.autoLogLocked("warning", "[TCP] dial 自动选择 192.168.1.23:5001 --> dead.example:443 error: context deadline exceeded")
+		h.s.autoLogLocked("warning", "[TCP] dial 自动选择 192.168.1.23:5002 --> alive.example:443 error: connection reset by peer")
+		hard := r.hardLogPending
+		target := r.logTarget
+		h.s.mu.Unlock()
+		if !hard || target != "dead.example:443" {
+			t.Fatalf("硬超时目标不应被后续普通日志篡改：hard=%v target=%q", hard, target)
+		}
+	})
+}
+
+// 守门：目标网站自身宕机被确认在备用节点同样不可达后，10 分钟负缓存内同一死站后台重连不重复引发探测风暴，
+// 收到真实下载回包或缓存到期后自动恢复监测。
+func TestAutoSwitchDeadTargetNegativeCache(t *testing.T) {
+	var targetProbes atomic.Int32
+	h, _, _ := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(204)
+	})
+	h.s.d.autoTargetProbe = func(_ context.Context, _ int, _ string) (int, error) {
+		targetProbes.Add(1)
+		return -1, nil
+	}
+	var clockMu sync.Mutex
+	now := time.Unix(10000, 0)
+	h.s.d.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	setNow := func(ts time.Time) {
+		clockMu.Lock()
+		now = ts
+		clockMu.Unlock()
+	}
+
+	h.s.mu.Lock()
+	h.s.autoRuns["自动选择"] = &autoSwitchRun{node: "香港 01"}
+	h.s.autoLogLocked("warning", "[TCP] dial 自动选择 127.0.0.1:5000 --> down.example:443 error: i/o timeout")
+	h.s.autoObserveWithClosedLocked(now, nil, nil)
+	h.s.mu.Unlock()
+	waitAutoRunIdle(t, h.s, "自动选择")
+
+	firstRoundProbes := targetProbes.Load()
+	if firstRoundProbes < 2 {
+		t.Fatalf("首轮应正常探测当前节点与候选节点，实际 %d 次", firstRoundProbes)
+	}
+
+	// 推进 2 分钟（已过 60 秒切换冷却，仍在 10 分钟死站负缓存内）：日志与零回包关闭均不应再触发探测风暴。
+	t1 := now.Add(2 * time.Minute)
+	setNow(t1)
+	closed := []model.Connection{{Host: "down.example:443", Upload: 512, Download: 0, Chains: []string{"自动选择", "香港 01"}}}
+	h.s.mu.Lock()
+	h.s.autoLogLocked("warning", "[TCP] dial 自动选择 127.0.0.1:5000 --> down.example:443 error: i/o timeout")
+	h.s.autoObserveWithClosedLocked(t1, nil, closed)
+	h.s.autoObserveWithClosedLocked(t1.Add(5*time.Second), nil, closed)
+	busy := h.s.autoRuns["自动选择"].busy
+	h.s.mu.Unlock()
+	if busy || targetProbes.Load() != firstRoundProbes {
+		t.Fatalf("负缓存有效期内同一死站不应再次触发探测：busy=%v probes=%d->%d", busy, firstRoundProbes, targetProbes.Load())
+	}
+
+	// 模拟该目标站点恢复上线产生有效下载回包（>= 1 KiB/s），负缓存应立即解除。
+	t2 := t1.Add(30 * time.Second)
+	setNow(t2)
+	recovered := []model.Connection{{Host: "down.example:443", Upload: 512, Download: 8192, DownSpeed: 4096, Chains: []string{"自动选择", "香港 01"}}}
+	h.s.mu.Lock()
+	h.s.autoObserveWithClosedLocked(t2, recovered, nil)
+	coolingAfterRecover := h.s.autoRuns["自动选择"].deadTargetCooling(t2, "down.example:443")
+	h.s.mu.Unlock()
+	if coolingAfterRecover {
+		t.Fatal("目标出现有效下载回包后应立即清除死站负缓存")
+	}
+}
+
+// 守门：验证 probeTargetVia 对非 443 标准 TLS 端口（如 2053）与服务端主动发 Banner 端口（如 SSH 22）
+// 能零副作用识破本地代理懒拨号返回的假 200 黑洞。
+func TestAutoSwitchProbeTargetViaExtendedPorts(t *testing.T) {
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(204)
+	}))
+	defer tlsSrv.Close()
+	tlsAddr := tlsSrv.Listener.Addr().String()
+
+	sshLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("监听模拟 SSH 服务失败：%v", err)
+	}
+	defer sshLn.Close()
+	go func() {
+		for {
+			c, err := sshLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.WriteString(c, "SSH-2.0-OpenSSH_9.6\r\n")
+			}(c)
+		}
+	}()
+	sshAddr := sshLn.Addr().String()
+
+	startProxy := func(t *testing.T, upstream string) int {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("监听模拟代理失败：%v", err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					br := bufio.NewReader(c)
+					if _, err := http.ReadRequest(br); err != nil {
+						return
+					}
+					if upstream == "" {
+						// 假 200 黑洞：返回 200 后无任何上游数据并断开。
+						_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+						return
+					}
+					up, err := net.DialTimeout("tcp", upstream, 2*time.Second)
+					if err != nil {
+						_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+						return
+					}
+					defer up.Close()
+					_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+					go io.Copy(up, br)
+					_, _ = io.Copy(c, up)
+				}(c)
+			}
+		}()
+		return ln.Addr().(*net.TCPAddr).Port
+	}
+
+	ctx := context.Background()
+	blackholePort := startProxy(t, "")
+	if d, err := probeTargetVia(ctx, blackholePort, "cf.example.com:2053"); err != nil || d >= 0 {
+		t.Fatalf("2053 TLS 端口假 200 黑洞应被识破：d=%d err=%v", d, err)
+	}
+	if d, err := probeTargetVia(ctx, startProxy(t, tlsAddr), "cf.example.com:2053"); err != nil || d <= 0 {
+		t.Fatalf("2053 TLS 端口正常隧道应通过：d=%d err=%v", d, err)
+	}
+	if d, err := probeTargetVia(ctx, blackholePort, "git.example.com:22"); err != nil || d >= 0 {
+		t.Fatalf("SSH 22 端口假 200 黑洞应被只读 Banner 等待识破：d=%d err=%v", d, err)
+	}
+	if d, err := probeTargetVia(ctx, startProxy(t, sshAddr), "git.example.com:22"); err != nil || d <= 0 {
+		t.Fatalf("SSH 22 端口收到服务端欢迎 Banner 应判定可达：d=%d err=%v", d, err)
+	}
+}
+
+// 守门：已开启自动切换的分组发生固定节点失效回退时，refreshProxies 抑制抢跑警告 Toast；
+// 若自动接管成功自愈则全程无报错 Toast，若所有备用节点均不可用无法自愈则兜底补发一次应用内警告 Toast。
+func TestAutoSwitchSuppressesPrematureFixedFallbackToast(t *testing.T) {
+	t.Run("自动接管成功自愈时不弹抢跑报错Toast", func(t *testing.T) {
+		h, _, _ := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			if node == "香港 01" {
+				autoFailConnection(w)
+				return
+			}
+			w.WriteHeader(204)
+		})
+		now := time.Unix(12000, 0)
+		h.s.d.now = func() time.Time { return now }
+		_ = h.s.TakeNotices()
+
+		h.s.mu.Lock()
+		h.s.autoRuns["自动选择"] = &autoSwitchRun{node: "香港 01"}
+		h.s.mu.Unlock()
+
+		h.ctrl.mu.Lock()
+		g := h.ctrl.proxies["自动选择"]
+		g.Fixed = "香港 01"
+		g.Now = "东京 03"
+		h.ctrl.proxies["自动选择"] = g
+		h.ctrl.mu.Unlock()
+
+		h.s.refreshProxies()
+		if ns := h.s.TakeNotices(); len(ns) != 0 {
+			t.Fatalf("自动切换托管组在接管前不应弹出抢跑报错 Toast：%+v", ns)
+		}
+
+		h.s.mu.Lock()
+		h.s.autoObserveWithClosedLocked(now.Add(time.Second), nil, nil)
+		h.s.mu.Unlock()
+		waitAutoRunIdle(t, h.s, "自动选择")
+
+		if ns := h.s.TakeNotices(); len(ns) != 0 {
+			t.Fatalf("未开启系统切换通知且自动接管成功自愈时不应产生报错 Toast：%+v", ns)
+		}
+	})
+
+	t.Run("所有备用节点全败无法自愈时兜底补发应用内回退Toast且不刷屏", func(t *testing.T) {
+		h, _, _ := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+			autoFailConnection(w)
+		})
+		now := time.Unix(15000, 0)
+		h.s.d.now = func() time.Time { return now }
+		_ = h.s.TakeNotices()
+
+		h.s.mu.Lock()
+		h.s.autoRuns["自动选择"] = &autoSwitchRun{node: "香港 01"}
+		h.s.mu.Unlock()
+
+		h.ctrl.mu.Lock()
+		g := h.ctrl.proxies["自动选择"]
+		g.Fixed = "香港 01"
+		g.Now = "东京 03"
+		h.ctrl.proxies["自动选择"] = g
+		h.ctrl.mu.Unlock()
+
+		h.s.refreshProxies()
+		if ns := h.s.TakeNotices(); len(ns) != 0 {
+			t.Fatalf("接管探测完成前不应抢跑弹 Toast：%+v", ns)
+		}
+
+		h.s.mu.Lock()
+		h.s.autoObserveWithClosedLocked(now.Add(time.Second), nil, nil)
+		h.s.mu.Unlock()
+		waitAutoRunIdle(t, h.s, "自动选择")
+
+		ns := h.s.TakeNotices()
+		if len(ns) != 1 || ns[0].Kind != "toast" || ns[0].System || !strings.Contains(ns[0].Title, "自动选择") {
+			t.Fatalf("备用节点全部失败无法自愈时应兜底补发 1 条回退警告 Toast，实际：%+v", ns)
+		}
+	})
+}

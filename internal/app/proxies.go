@@ -385,25 +385,13 @@ func (s *Service) collectFixedFallbackNoticesLocked(snap model.ProxySnapshot, ra
 			}
 		}
 
-		if s.state.fixedFallbackNotified == nil {
-			s.state.fixedFallbackNotified = map[string]string{}
+		// 已开启自动切换且成员仍在组内的分组由 autoHandleFixedFallback 立即接管修复，
+		// 跳过首次刷新时的抢跑警告 Toast；若自动接管发现所有备用节点全败，由接管流程兜底补发。
+		if !missingFromGroup && s.autoHandlesFixedFallbackLocked(g) {
+			continue
 		}
-		if s.state.fixedFallbackNotified[g.Name] != fixed {
-			s.state.fixedFallbackNotified[g.Name] = fixed
-			// 同一固定节点反复上线下线时，冷却期内只记录进入回退，不重复弹出提醒。
-			now := s.d.now()
-			if last, ok := s.state.fixedFallbackLast[g.Name]; ok && last.fixed == fixed && now.Sub(last.at) < fixedFallbackCooldown {
-				continue
-			}
-			if s.state.fixedFallbackLast == nil {
-				s.state.fixedFallbackLast = map[string]fixedFallbackStamp{}
-			}
-			s.state.fixedFallbackLast[g.Name] = fixedFallbackStamp{fixed: fixed, at: now}
-			notices = append(notices, Notice{
-				Kind:   "toast",
-				Title:  i18n.Tf("「%s」固定节点不可用", g.Name),
-				Detail: i18n.Tf("已固定节点「%s」当前不可用，暂自动回退到「%s」。", fixed, g.Now),
-			})
+		if n, ok := s.recordFixedFallbackNoticeLocked(g.Name, fixed, g.Now); ok {
+			notices = append(notices, n)
 		}
 	}
 	for name := range s.state.fixedFallbackNotified {
@@ -417,6 +405,46 @@ func (s *Service) collectFixedFallbackNoticesLocked(snap model.ProxySnapshot, ra
 		}
 	}
 	return notices
+}
+
+// recordFixedFallbackNoticeLocked 在状态首次进入回退（或固定目标变化）且未处于重复提醒冷却期时生成一条应用内 Toast。
+// 调用方须持有 Service.mu。
+func (s *Service) recordFixedFallbackNoticeLocked(group, fixed, nowNode string) (Notice, bool) {
+	if s.state.fixedFallbackNotified == nil {
+		s.state.fixedFallbackNotified = map[string]string{}
+	}
+	if s.state.fixedFallbackNotified[group] == fixed {
+		return Notice{}, false
+	}
+	s.state.fixedFallbackNotified[group] = fixed
+	// 同一固定节点反复上线下线时，冷却期内只记录进入回退，不重复弹出提醒。
+	now := s.autoNow()
+	if last, ok := s.state.fixedFallbackLast[group]; ok && last.fixed == fixed && now.Sub(last.at) < fixedFallbackCooldown {
+		return Notice{}, false
+	}
+	if s.state.fixedFallbackLast == nil {
+		s.state.fixedFallbackLast = map[string]fixedFallbackStamp{}
+	}
+	s.state.fixedFallbackLast[group] = fixedFallbackStamp{fixed: fixed, at: now}
+	return Notice{
+		Kind:   "toast",
+		Title:  i18n.Tf("「%s」固定节点不可用", group),
+		Detail: i18n.Tf("已固定节点「%s」当前不可用，暂自动回退到「%s」。", fixed, nowNode),
+	}, true
+}
+
+// notifyFixedFallbackOnAutoFail 在自动切换接管固定回退但所有备用节点均不可用时，兜底补发应用内回退提醒。
+func (s *Service) notifyFixedFallbackOnAutoFail(group, fixed, fallbackNow string) {
+	s.mu.Lock()
+	var notice Notice
+	var ok bool
+	if s.autoFixedFallbackValidLocked(group, fixed) {
+		notice, ok = s.recordFixedFallbackNoticeLocked(group, fixed, fallbackNow)
+	}
+	s.mu.Unlock()
+	if ok {
+		s.notify(notice)
+	}
 }
 
 // fixedFallbackCooldown 是同一组同一固定节点两次回退提醒之间的最短间隔。

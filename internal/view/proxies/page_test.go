@@ -1170,3 +1170,77 @@ func TestCollapsedMatchesAfterUnfixFailure(t *testing.T) {
 		t.Errorf("取消固定失败后应重新匹配 B，得到 %d 个匹配", got)
 	}
 }
+
+// recordingTagKit 包装基础测试组件以捕获分组头部 Tag 渲染的文案与状态颜色。
+type recordingTagKit struct {
+	env.Kit
+	tags map[string]string
+}
+
+func (r *recordingTagKit) Tag(c *ui.Context, text, kind string) {
+	if r.tags == nil {
+		r.tags = map[string]string{}
+	}
+	r.tags[text] = kind
+	r.Kit.Tag(c, text, kind)
+}
+
+// TestAutoSwitchTagStatusAndKind 验证代理主页面分组头部的「自动切换」标签正确透出运行状态 Tooltip 与语义颜色（含中英文前缀）。
+func TestAutoSwitchTagStatusAndKind(t *testing.T) {
+	if got := autoSwitchTooltip(""); got != "监测中" {
+		t.Fatalf("空状态应兜底为监测中，实际：%q", got)
+	}
+	if got := autoSwitchTooltip("目标 example.com:443 在备用节点同样不可达，保留当前节点"); !strings.Contains(got, "example.com:443") {
+		t.Fatalf("非空状态应原样透出为 Tooltip，实际：%q", got)
+	}
+	for _, tc := range []struct {
+		status string
+		want   string
+	}{
+		{"", "accent"},
+		{"监测中", "accent"},
+		{"手动操作后冷却中", "accent"},
+		{"下载检测冷却中", "accent"},
+		{"已切换至 东京 03：响应延迟持续超过阈值", "accent"},
+		{"直连模式不自动切换", "gray"},
+		{"当前全局路径未经过此分组", "gray"},
+		{"负载均衡分组无单一节点，无法自动切换", "gray"},
+		{"正在确认节点状态", "orange"},
+		{"没有检测通过的备用节点，保留当前节点", "orange"},
+		{"目标 down.example:443 在备用节点同样不可达，保留当前节点", "orange"},
+	} {
+		if got := autoSwitchTagKind(tc.status); got != tc.want {
+			t.Errorf("autoSwitchTagKind(%q) = %q, want %q", tc.status, got, tc.want)
+		}
+	}
+
+	api := fake.NewInstant()
+	_ = api.SaveSettings(func() model.Settings {
+		s := api.Settings()
+		s.AutoSwitch.Groups = []string{"节点选择"}
+		return s
+	}())
+	e, _ := testEnv(api)
+	rec := &recordingTagKit{Kit: e.Kit}
+	e.Kit = rec
+	p := New(e)
+	g := model.ProxyGroup{
+		Name:             "节点选择",
+		Type:             model.GroupSelect,
+		Now:              "香港 01",
+		All:              []string{"香港 01"},
+		AutoSwitchStatus: "正在确认节点状态",
+	}
+	px := model.ProxySnapshot{
+		MainGroup: "节点选择",
+		Groups:    []model.ProxyGroup{g},
+		Proxies:   map[string]model.Proxy{"香港 01": {Name: "香港 01", Type: "Trojan", Delay: 35}},
+	}
+	tt := ui.NewTester(func(c *ui.Context) {
+		p.group(c, g, g.All, len(g.All), px, groupNames(px))
+	}, 800, 400)
+	tt.Frame()
+	if !tt.HasText("自动切换") || rec.tags["自动切换"] != "orange" {
+		t.Fatalf("代理页应渲染橙色告警态「自动切换」标签，实际 tags=%v texts=%q", rec.tags, tt.Texts())
+	}
+}

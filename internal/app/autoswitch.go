@@ -32,6 +32,7 @@ const (
 	autoTinyCloseMinAge  = 5 * time.Second  // 少量回包关闭须持续挂起且存活 ≥ 5 秒才计为超时失败，避免误伤正常短 API 与空闲 Keep-Alive
 	autoTargetMaxEntries = 64               // 单组按目标追踪表的最大条目数，防止高并发下内存无界增长
 	autoTargetProbeMax   = 8                // 目标级 A/B 差分对照最多检查的通用健康候选数
+	autoDeadTargetTTL    = 10 * time.Minute // 已确认在备用节点同样不可达的目标负缓存时长，防止死站重连引发周期探测风暴
 )
 
 // autoTargetState 记录单个目标在当前节点上的假活（有发无收）与零回包关闭状态。
@@ -96,9 +97,11 @@ type autoSwitchRun struct {
 	busy, errorPending, logPending               bool
 	logSeq                                       uint64 // 每次收到匹配的拨号失败日志时递增，防止旧任务收尾覆盖更晚到达的日志事件
 	logTarget                                    string // 最近一次拨号失败日志解析出的外网目标 host:port（供差分对照）
+	hardLogPending                               bool   // 最近一次拨号失败是否为明确的连接超时，允许优先做目标差分
 	stallPending                                 bool   // 通道占用短重试期间保留的假活待办
 	stallTarget                                  string // 与 stallPending 绑定的外网目标 host:port
 	targets                                      map[string]*autoTargetState
+	deadTargets                                  map[string]time.Time // 当前节点已确认全网/备用节点同样不可达的目标负缓存
 	status                                       string
 	probeNode                                    string // 最近观察到的实际探测节点，子组换点或失效时中断低速窗口并递代
 	retryReason                                  string
@@ -119,6 +122,7 @@ type autoCheckDispatch struct {
 	retryProbeNode string // 与 retryReason 绑定的确认时实际节点
 	lowGen         uint64 // 派发时的低速窗口代次
 	logSeq         uint64 // 派发时的拨号失败日志序号
+	hardFailure    bool   // 派发时捕获的明确连接超时信号
 }
 
 type autoDownloadResult struct {
@@ -176,14 +180,79 @@ func normalizeAutoTarget(host, dstIP string) string {
 	return net.JoinHostPort(h, portStr)
 }
 
+const autoUDPTargetPrefix = "udp:"
+
 // autoConnTargetKey 返回连接用于目标级假活追踪的规范键；UDP 53（DNS）跳过不计入。
+// 非 53 端口的 UDP 连接添加 "udp:" 前缀与 TCP 目标分桶隔离，触发时仅走通用确认而不喂给纯 TCP 差分探针。
 func autoConnTargetKey(c model.Connection) (key string, skip bool) {
-	if strings.EqualFold(c.Network, "udp") {
+	isUDP := strings.EqualFold(c.Network, "udp")
+	if isUDP {
 		if _, port, err := net.SplitHostPort(strings.TrimSpace(c.Host)); err == nil && port == "53" {
 			return "", true
 		}
 	}
-	return normalizeAutoTarget(c.Host, c.DstIP), false
+	norm := normalizeAutoTarget(c.Host, c.DstIP)
+	if isUDP {
+		if norm == "" {
+			return autoUDPTargetPrefix, false
+		}
+		return autoUDPTargetPrefix + norm, false
+	}
+	return norm, false
+}
+
+// autoProbeTargetFromKey 提取可供 TCP CONNECT 差分探测的外网目标；UDP 桶键返回空串以避免协议错配。
+func autoProbeTargetFromKey(key string) string {
+	if strings.HasPrefix(key, autoUDPTargetPrefix) {
+		return ""
+	}
+	return key
+}
+
+// deadTargetCooling 判断目标是否处于“备用节点同样不可达”的短期负缓存有效期内。
+func (r *autoSwitchRun) deadTargetCooling(now time.Time, target string) bool {
+	if r == nil || target == "" || len(r.deadTargets) == 0 {
+		return false
+	}
+	at, ok := r.deadTargets[target]
+	return ok && !now.Before(at) && now.Sub(at) < autoDeadTargetTTL
+}
+
+// recordDeadTarget 记录已在当前节点和健康备用节点上均确认不可达的目标，并裁剪淘汰过期或超限条目。
+func (r *autoSwitchRun) recordDeadTarget(now time.Time, target string) {
+	if r == nil || target == "" {
+		return
+	}
+	if r.deadTargets == nil {
+		r.deadTargets = map[string]time.Time{}
+	}
+	for k, at := range r.deadTargets {
+		if now.Sub(at) >= autoDeadTargetTTL {
+			delete(r.deadTargets, k)
+		}
+	}
+	r.deadTargets[target] = now
+	for len(r.deadTargets) > autoTargetMaxEntries {
+		var oldestKey string
+		var oldestAt time.Time
+		first := true
+		for k, at := range r.deadTargets {
+			if first || at.Before(oldestAt) {
+				first = false
+				oldestKey = k
+				oldestAt = at
+			}
+		}
+		delete(r.deadTargets, oldestKey)
+	}
+}
+
+// clearDeadTarget 在观察到目标恢复下载回包时立即解除死站负缓存。
+func (r *autoSwitchRun) clearDeadTarget(target string) {
+	if r == nil || target == "" || len(r.deadTargets) == 0 {
+		return
+	}
+	delete(r.deadTargets, target)
 }
 
 // observe 只观察当前节点的真实业务连接；低流量从不直接执行切换。
@@ -299,6 +368,7 @@ func (r *autoSwitchRun) observeTargets(now time.Time, path []string, conns, clos
 	}
 	for key := range downProgress {
 		delete(r.targets, key)
+		r.clearDeadTarget(autoProbeTargetFromKey(key))
 	}
 	ensure := func(key string) *autoTargetState {
 		if r.targets == nil {
@@ -313,7 +383,7 @@ func (r *autoSwitchRun) observeTargets(now time.Time, path []string, conns, clos
 		return st
 	}
 	for key := range stalled {
-		if downProgress[key] {
+		if downProgress[key] || r.deadTargetCooling(now, autoProbeTargetFromKey(key)) {
 			continue
 		}
 		st := ensure(key)
@@ -322,7 +392,7 @@ func (r *autoSwitchRun) observeTargets(now time.Time, path []string, conns, clos
 		}
 	}
 	for key, count := range closedZeros {
-		if downProgress[key] {
+		if downProgress[key] || r.deadTargetCooling(now, autoProbeTargetFromKey(key)) {
 			continue
 		}
 		st := ensure(key)
@@ -353,6 +423,10 @@ func (r *autoSwitchRun) observeTargets(now time.Time, path []string, conns, clos
 			delete(r.targets, key)
 			continue
 		}
+		if r.deadTargetCooling(now, autoProbeTargetFromKey(key)) {
+			delete(r.targets, key)
+			continue
+		}
 		if now.Sub(st.lastSeen) > 2*autoZeroCloseWindow {
 			delete(r.targets, key)
 			continue
@@ -362,14 +436,16 @@ func (r *autoSwitchRun) observeTargets(now time.Time, path []string, conns, clos
 		if !stallHit && !closeHit {
 			continue
 		}
-		// 优先选择带明确外网 host:port 的目标，同级别按更早出现优先。
+		// 优先选择带明确外网 TCP host:port 的目标，同级别按更早出现优先。
 		candAt := st.lastSeen
 		if stallHit {
 			candAt = st.stallSince
 		} else if len(st.closedAt) > 0 {
 			candAt = st.closedAt[0]
 		}
-		if !hit || (hitKey == "" && key != "") || ((hitKey == "") == (key == "") && candAt.Before(hitAt)) {
+		candProbe := autoProbeTargetFromKey(key)
+		hitProbe := autoProbeTargetFromKey(hitKey)
+		if !hit || (hitProbe == "" && candProbe != "") || ((hitProbe == "") == (candProbe == "") && candAt.Before(hitAt)) {
 			hit = true
 			hitKey = key
 			hitAt = candAt
@@ -384,7 +460,7 @@ func (r *autoSwitchRun) observeTargets(now time.Time, path []string, conns, clos
 		st.closedAt = nil
 		delete(r.targets, hitKey)
 	}
-	return hitKey, true
+	return autoProbeTargetFromKey(hitKey), true
 }
 
 // trimAutoTargets 限制单组目标追踪表规模，超出上限时淘汰最近最少活跃条目。
@@ -547,9 +623,11 @@ func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []mod
 			r.lowSince = time.Time{}
 			r.lowGen++
 			r.targets = nil
+			r.deadTargets = nil
 			r.stallPending = false
 			r.stallTarget = ""
 			r.logTarget = ""
+			r.hardLogPending = false
 		}
 		if probeOK {
 			r.probeNode = curProbe
@@ -609,6 +687,7 @@ func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []mod
 				fixedFallback: g.Fixed,
 				lowGen:        r.lowGen,
 				logSeq:        r.logSeq,
+				hardFailure:   r.hardLogPending,
 			}
 			r.busy = true
 			r.status = i18n.T("正在确认节点状态")
@@ -634,11 +713,13 @@ func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []mod
 			retryProbeNode: r.retryProbeNode,
 			lowGen:         r.lowGen,
 			logSeq:         r.logSeq,
+			hardFailure:    r.hardLogPending,
 		}
 		r.busy = true
 		r.errorPending = false
 		r.logPending = false
 		r.logTarget = ""
+		r.hardLogPending = false
 		r.stallPending = false
 		r.stallTarget = ""
 		r.status = i18n.T("正在确认节点状态")
@@ -654,11 +735,14 @@ func autoDialTarget(payload string, snap model.ProxySnapshot) string {
 	return target
 }
 
-// autoDialEvent 解析拨号失败日志所属的代理组名与规范化外网目标地址（host:port）。
+// autoDialEvent 解析拨号失败日志所属的代理组名与规范化外网 TCP 目标地址（host:port）。
+// UDP 拨号失败仍返回组名以触发通用双源健康确认，但不返回目标地址，避免喂入纯 TCP CONNECT 差分探针。
 func autoDialEvent(payload string, snap model.ProxySnapshot) (string, string) {
+	isTCP := true
 	body, ok := strings.CutPrefix(payload, "[TCP] dial ")
 	if !ok {
 		body, ok = strings.CutPrefix(payload, "[UDP] dial ")
+		isTCP = false
 	}
 	if !ok {
 		return "", ""
@@ -691,7 +775,24 @@ func autoDialEvent(payload string, snap model.ProxySnapshot) (string, string) {
 	if source == "" || strings.Contains(source, " ") {
 		return "", ""
 	}
+	if !isTCP {
+		return target, ""
+	}
 	return target, normalizeAutoTarget(dest, "")
+}
+
+// isHardAutoDialFailure 判断内核是否明确报告连接超时。
+// 这类错误已经指向一次真实拨号失败，自动切换应优先做目标级差分，避免再等待完整通用确认轮次。
+func isHardAutoDialFailure(payload string) bool {
+	return strings.Contains(payload, "context deadline exceeded") || strings.Contains(payload, "i/o timeout")
+}
+
+// autoNow 安全获取服务时钟，兼容单元测试直接构造的零值 Service。
+func (s *Service) autoNow() time.Time {
+	if s.d.now != nil {
+		return s.d.now()
+	}
+	return time.Now()
 }
 
 // autoLogLocked 只通知拨号目标及其当前选择路径上的启用组，不能从叶节点反推父组。
@@ -730,6 +831,10 @@ func (s *Service) autoLogLocked(level, payload string) {
 			r = &autoSwitchRun{node: g.Now}
 			s.autoRuns[g.Name] = r
 		}
+		// 已确认在当前节点与健康备用节点上均不可达的目标处于负缓存期内时，忽略同一死站的重复拨号日志，避免周期探测风暴。
+		if dest != "" && len(r.deadTargets) > 0 && r.deadTargetCooling(s.autoNow(), dest) {
+			continue
+		}
 		// 真实拨号失败必须清除残留的旧带宽重试原因，避免空闲屏障吞掉故障或跳过连接确认。
 		if r.retryReason == i18n.T("下载速度持续低于阈值") {
 			r.retryReason = ""
@@ -737,7 +842,11 @@ func (s *Service) autoLogLocked(level, payload string) {
 		}
 		r.errorPending = true
 		r.logPending = true
-		if dest != "" {
+		// 仅在携带合法外网 TCP 目标且明确超时时激活快速差分标记；已锁定的硬超时目标不被后续非超时普通日志覆盖错位。
+		if dest != "" && isHardAutoDialFailure(payload) {
+			r.logTarget = dest
+			r.hardLogPending = true
+		} else if dest != "" && !r.hardLogPending {
 			r.logTarget = dest
 		}
 		r.logSeq++
@@ -888,6 +997,14 @@ func (s *Service) autoFixedFallbackValidLocked(group, fixed string) bool {
 		}
 	}
 	return false
+}
+
+// autoHandlesFixedFallbackLocked 判断该分组的固定失效回退当前是否由自动切换实时接管（用于在刷新快照时抑制抢跑警告 Toast）。
+func (s *Service) autoHandlesFixedFallbackLocked(g model.ProxyGroup) bool {
+	if s.state.st.Core != model.CoreRunning || s.state.settings.Mode == model.ModeDirect {
+		return false
+	}
+	return g.CanFix() && g.Fixed != "" && slices.Contains(s.state.settings.AutoSwitch.Groups, g.Name)
 }
 
 // autoCanFixMemberLocked 判断 node 是否是 group 中可直接固定的具体节点（非子组、非内置策略）。

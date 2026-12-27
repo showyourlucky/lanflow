@@ -388,7 +388,9 @@ func (p *Page) group(c *ui.Context, g model.ProxyGroup, nodes []string, matched 
 					}
 				}
 				if slices.Contains(p.e.API.Settings().AutoSwitch.Groups, g.Name) {
-					k.Tag(c, i18n.T("自动切换"), "accent")
+					ui.Box(c).Shrink(0).Tooltip(autoSwitchTooltip(g.AutoSwitchStatus)).Children(func() {
+						k.Tag(c, i18n.T("自动切换"), autoSwitchTagKind(g.AutoSwitchStatus))
+					})
 				}
 				meta := groupTypeName(g.Type)
 				if now != "" && !inForce {
@@ -594,4 +596,30 @@ func bigListRows(c *ui.Context, n int) int {
 	_, h := c.Size()
 	rows := int(h * 0.55 / nodeRowH)
 	return min(max(rows, bigGroupRows), maxBigGroupRows, n)
+}
+
+// autoSwitchTooltip 返回代理分组头部「自动切换」标签的悬停提示文案，未填充快照时兜底显示监测中。
+func autoSwitchTooltip(status string) string {
+	if status == "" {
+		return i18n.T("监测中")
+	}
+	return status
+}
+
+// autoSwitchTagKind 按运行状态映射标签视觉颜色：
+// 正常监测/冷却/已切换为 accent，暂停或未经过全局路径为 gray，正在确认或无可用备用节点告警为 orange。
+func autoSwitchTagKind(status string) string {
+	switch status {
+	case "", i18n.T("监测中"), i18n.T("手动操作后冷却中"), i18n.T("下载检测冷却中"):
+		return "accent"
+	case i18n.T("直连模式不自动切换"),
+		i18n.T("当前全局路径未经过此分组"),
+		i18n.T("负载均衡分组无单一节点，无法自动切换"),
+		i18n.T("当前成员无法解析到可探测节点，暂不自动切换"):
+		return "gray"
+	}
+	if prefix, _, ok := strings.Cut(i18n.T("已切换至 %s：%s"), "%s"); ok && prefix != "" && strings.HasPrefix(status, prefix) {
+		return "accent"
+	}
+	return "orange"
 }

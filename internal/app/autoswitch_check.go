@@ -36,6 +36,7 @@ func (s *Service) autoCheck(group string, r *autoSwitchRun, cfg model.AutoSwitch
 		d.retryProbeNode = r.retryProbeNode
 		d.lowGen = r.lowGen
 		d.logSeq = r.logSeq
+		d.hardFailure = r.hardLogPending
 	}
 	s.mu.RUnlock()
 	s.autoCheckWith(group, r, cfg, d)
@@ -82,7 +83,11 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 						if dispatch.fromLog {
 							r.errorPending = true
 							r.logPending = true
-							if dispatch.target != "" {
+							// 恢复日志待办时保持硬超时标记与对应目标严格成对，不覆盖期间新到的硬超时目标。
+							if dispatch.hardFailure && dispatch.target != "" {
+								r.logTarget = dispatch.target
+								r.hardLogPending = true
+							} else if !r.hardLogPending && dispatch.target != "" {
 								r.logTarget = dispatch.target
 							}
 						} else if dispatch.fromStall {
@@ -169,6 +174,26 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 		status, retrySoon, stale, switched = s.autoHandleFixedFallback(ctx, group, oldNode, probeNode, r, cfg, dispatch)
 		return
 	}
+	// 内核明确报告 TCP 连接超时时，优先做目标级差分；若找到可达候选则直接切换。
+	// 若未发生切换：
+	//   - 当前节点目标已可达且同帧无持续低速（!download），直接结束避免多余请求；
+	//   - 同帧存在持续低速（download），或目标不可达但无可用候选/候选同样不可达时，落回常规 autoConfirm，
+	//     既保留持续低速的 4MiB 带宽复测，又在整节点彻底断网时补齐 autoFaults 降权、通用候选切换与 errorPending 重试。
+	var hardDiffFallbackStatus string
+	ranHardDiff := false
+	if dispatch.hardFailure && dispatch.target != "" && dispatch.fromLog {
+		diffRes := s.autoRunTargetDiff(ctx, group, oldNode, probeNode, r, cfg, dispatch)
+		if diffRes.switched || diffRes.retrySoon || diffRes.stale || diffRes.abortedErr || ctx.Err() != nil {
+			status, retrySoon, stale, switched = diffRes.status, diffRes.retrySoon, diffRes.stale, diffRes.switched
+			return
+		}
+		if diffRes.currentReachable && !download {
+			status = diffRes.status
+			return
+		}
+		ranHardDiff = true
+		hardDiffFallbackStatus = diffRes.status
+	}
 	validDownloadLocked := func() bool {
 		return ctx.Err() == nil && s.autoCheckValidLocked(group, r, cfg, probeNode, true, dispatch.lowGen)
 	}
@@ -222,6 +247,13 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 		return
 	}
 	if reason == "" {
+		// 硬超时快速路径已提前跑完目标差分且确认当前节点通用探针/带宽均健康时，保留差分结论（如目标站自身不可达）避免重复探测。
+		if ranHardDiff {
+			if hardDiffFallbackStatus != "" {
+				status = hardDiffFallbackStatus
+			}
+			return
+		}
 		// 通用双探针健康但触发源携带具体失败目标时，进入目标级 A/B 差分对照，避免“其他页面正常但当前页打不开”。
 		if dispatch.target != "" && (dispatch.fromLog || dispatch.fromStall) {
 			status, retrySoon, stale, switched = s.autoHandleTargetDiff(ctx, group, oldNode, probeNode, r, cfg, dispatch)
@@ -603,9 +635,11 @@ func (s *Service) autoCommitWith(group, node, probeNode string, r *autoSwitchRun
 		r.errorPending = false
 		r.logPending = false
 		r.logTarget = ""
+		r.hardLogPending = false
 		r.stallPending = false
 		r.stallTarget = ""
 		r.targets = nil
+		r.deadTargets = nil
 		r.lastDownload = time.Time{}
 		r.lastDownloadProbeNode = ""
 		r.lowSince = time.Time{}
@@ -719,30 +753,59 @@ func (s *Service) autoHandleFixedFallback(ctx context.Context, group, oldNode, p
 	}
 	status = i18n.T("没有检测通过的备用节点，保留当前节点")
 	s.alog.Warnf(i18n.T("分组「%s」%s，原因：%s"), group, status, reason)
+	// 自动接管未能切换到任何健康备用节点时，兜底补发应用内固定节点回退警告 Toast（受同一去重与冷却保护）。
+	s.notifyFixedFallbackOnAutoFail(group, dispatch.fixedFallback, oldNode)
 	return status, false, false, false
+}
+
+// targetDiffResult 汇总一次目标级 A/B 差分探测的细分结果，供常规差分与硬超时快速路径复用。
+type targetDiffResult struct {
+	status           string
+	retrySoon        bool
+	stale            bool
+	switched         bool
+	abortedErr       bool // 控制器或探测通道报错中断，调用方不得继续追加通用探测
+	currentReachable bool // 当前节点目标已可达（或跳过探测/命中死站负缓存）
 }
 
 // autoHandleTargetDiff 在通用双探针正常但具体业务目标持续失败时执行 A/B 差分对照：
 // 仅当当前节点连不上该目标且存在既通过通用健康检查又能连上该目标的候选节点时才切换，
 // 避免目标网站自身宕机时误切健康节点。
 func (s *Service) autoHandleTargetDiff(ctx context.Context, group, oldNode, probeNode string, r *autoSwitchRun, cfg model.AutoSwitchSettings, dispatch autoCheckDispatch) (status string, retrySoon, stale, switched bool) {
-	status = i18n.T("监测中")
-	if !s.autoCheckValid(group, r, cfg, probeNode, false, dispatch.lowGen) || ctx.Err() != nil {
-		return status, false, ctx.Err() == nil, false
+	res := s.autoRunTargetDiff(ctx, group, oldNode, probeNode, r, cfg, dispatch)
+	return res.status, res.retrySoon, res.stale, res.switched
+}
+
+func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNode string, r *autoSwitchRun, cfg model.AutoSwitchSettings, dispatch autoCheckDispatch) targetDiffResult {
+	res := targetDiffResult{status: i18n.T("监测中")}
+	s.mu.RLock()
+	validNow := ctx.Err() == nil && s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen)
+	deadCooling := validNow && len(r.deadTargets) > 0 && r.deadTargetCooling(s.autoNow(), dispatch.target)
+	s.mu.RUnlock()
+	if !validNow {
+		res.stale = ctx.Err() == nil
+		return res
+	}
+	if deadCooling {
+		res.status = i18n.Tf("目标 %s 在备用节点同样不可达，保留当前节点", dispatch.target)
+		res.currentReachable = true
+		return res
 	}
 	reachable, skipped, err := s.autoTargetCheck(ctx, probeNode, dispatch.target, cfg)
 	if err != nil {
-		retrySoon = errors.Is(err, errAutoProbeBusy)
+		res.retrySoon = errors.Is(err, errAutoProbeBusy)
+		res.abortedErr = !res.retrySoon
 		if ctx.Err() == nil {
-			status = err.Error()
-			if !retrySoon {
+			res.status = err.Error()
+			if !res.retrySoon {
 				s.alog.Warnf(i18n.T("分组「%s」自动切换检测未完成：%v"), group, err)
 			}
 		}
-		return status, retrySoon, false, false
+		return res
 	}
 	if skipped || reachable {
-		return status, false, false, false
+		res.currentReachable = true
+		return res
 	}
 	reason := i18n.Tf("无法访问目标 %s", dispatch.target)
 	checked := 0
@@ -754,18 +817,21 @@ func (s *Service) autoHandleTargetDiff(ctx context.Context, group, oldNode, prob
 			break
 		}
 		if !s.autoCheckValid(group, r, cfg, probeNode, false, dispatch.lowGen) || ctx.Err() != nil {
-			return status, false, ctx.Err() == nil, false
+			res.stale = ctx.Err() == nil
+			return res
 		}
 		candOK, candErr := s.autoCandidateWith(ctx, node, cfg, false, nil, nil)
 		if candErr != nil {
 			if errors.Is(candErr, errAutoStale) {
-				return status, false, true, false
+				res.stale = true
+				return res
 			}
-			retrySoon = errors.Is(candErr, errAutoProbeBusy)
+			res.retrySoon = errors.Is(candErr, errAutoProbeBusy)
+			res.abortedErr = !res.retrySoon
 			if ctx.Err() == nil {
-				status = candErr.Error()
+				res.status = candErr.Error()
 			}
-			return status, retrySoon, false, false
+			return res
 		}
 		if !candOK {
 			continue
@@ -773,35 +839,52 @@ func (s *Service) autoHandleTargetDiff(ctx context.Context, group, oldNode, prob
 		checked++
 		targetOK, targetSkipped, targetErr := s.autoTargetCheck(ctx, node, dispatch.target, cfg)
 		if targetErr != nil {
-			retrySoon = errors.Is(targetErr, errAutoProbeBusy)
+			res.retrySoon = errors.Is(targetErr, errAutoProbeBusy)
+			res.abortedErr = !res.retrySoon
 			if ctx.Err() == nil {
-				status = targetErr.Error()
+				res.status = targetErr.Error()
 			}
-			return status, retrySoon, false, false
+			return res
 		}
 		if targetSkipped || !targetOK {
 			continue
 		}
 		if err := s.autoCommit(group, node, probeNode, r, cfg, false, dispatch.lowGen); err != nil {
 			if errors.Is(err, errAutoStale) {
-				return status, false, true, false
+				res.stale = true
+				return res
 			}
+			res.abortedErr = true
 			if ctx.Err() == nil {
-				status = err.Error()
+				res.status = err.Error()
 			}
-			return status, false, false, false
+			return res
 		}
-		status = fmt.Sprintf(i18n.T("已切换至 %s：%s"), node, reason)
+		res.switched = true
+		res.status = fmt.Sprintf(i18n.T("已切换至 %s：%s"), node, reason)
 		s.alog.Infof(i18n.T("分组「%s」自动固定切换：%s → %s，原因：%s"), group, oldNode, node, reason)
 		s.autoNotify(group, node, reason)
-		return status, false, false, true
+		return res
 	}
-	if !s.autoCheckValid(group, r, cfg, probeNode, false, dispatch.lowGen) || ctx.Err() != nil {
-		return status, false, ctx.Err() == nil, false
+	s.mu.Lock()
+	stillValid := ctx.Err() == nil && s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen)
+	if stillValid && checked > 0 {
+		// 仅在确实有通用健康的备用节点参与了目标探测且全部不可达时，写入短期死站负缓存防周期探测风暴。
+		r.recordDeadTarget(s.autoNow(), dispatch.target)
 	}
-	// 所有候选均无法访问该目标时视为目标站点自身异常，保留当前节点且不记入节点故障降权。
-	status = i18n.Tf("目标 %s 在备用节点同样不可达，保留当前节点", dispatch.target)
-	return status, false, false, false
+	s.mu.Unlock()
+	if !stillValid {
+		res.stale = ctx.Err() == nil
+		return res
+	}
+	if checked == 0 {
+		// 没有任何备用节点通过通用健康检查时，实际未对备用节点执行过目标探测，不能误报目标站点自身不可达。
+		res.status = i18n.T("没有检测通过的备用节点，保留当前节点")
+		return res
+	}
+	// 所有健康候选均无法访问该目标时视为目标站点自身异常，保留当前节点且不记入节点故障降权。
+	res.status = i18n.Tf("目标 %s 在备用节点同样不可达，保留当前节点", dispatch.target)
+	return res
 }
 
 // autoTargetCheck 通过独立探测通道对指定外网目标执行只读建连/TLS 握手探测。
@@ -842,7 +925,8 @@ func (s *Service) autoTargetCheck(ctx context.Context, node, target string, cfg 
 }
 
 // probeTargetVia 通过本地 HTTP 代理端口对目标做无副作用只读建连探测：
-// 443/8443 补做 TLS 握手（含 SNI），80 域名补做极简 HEAD 请求，避免代理协议懒拨号导致的假 200。
+// 常见 TLS 端口补做 TLS 握手（含 SNI），常见 HTTP 端口域名补做极简 HEAD 请求，
+// 服务端主动发首包（Banner）端口只读等待首字节，避免流代理协议懒拨号导致的本地 CONNECT 假 200。
 func probeTargetVia(ctx context.Context, port int, target string) (int, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -886,7 +970,7 @@ func probeTargetVia(ctx context.Context, port int, target string) (int, error) {
 		return -1, nil
 	}
 	switch dstPort {
-	case "443", "8443":
+	case "443", "8443", "2053", "2083", "2087", "2096", "9443", "853", "465", "993", "995", "636":
 		tlsCfg := &tls.Config{InsecureSkipVerify: true}
 		if net.ParseIP(host) == nil {
 			tlsCfg.ServerName = host
@@ -898,7 +982,7 @@ func probeTargetVia(ctx context.Context, port int, target string) (int, error) {
 			}
 			return -1, nil
 		}
-	case "80":
+	case "80", "8080", "8880", "2052", "2082", "2086", "2095":
 		// 仅对域名目标发只读 HEAD 检查端到端连通，纯 IP（如 MTProto 等非 HTTP 协议）止步于 CONNECT。
 		if net.ParseIP(host) == nil {
 			head := fmt.Sprintf("HEAD / HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", host)
@@ -915,6 +999,14 @@ func probeTargetVia(ctx context.Context, port int, target string) (int, error) {
 				}
 				return -1, nil
 			}
+		}
+	case "22", "21", "25", "587", "110", "143":
+		// SSH/FTP/SMTP/POP3/IMAP 由服务端主动发送欢迎 Banner，只读等待首字节即可零副作用击穿假 200 黑洞。
+		if _, err := br.Peek(1); err != nil {
+			if ctx.Err() != nil {
+				return -1, ctx.Err()
+			}
+			return -1, nil
 		}
 	}
 	return max(1, int(time.Since(start)/time.Millisecond)), nil
