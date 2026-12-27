@@ -156,6 +156,7 @@ type state struct {
 
 	proxies     model.ProxySnapshot
 	rawProxy    map[string]controller.Proxy
+	proxiesAt   time.Time // 最近一次从控制器成功同步代理快照的时间（供后台选点按需刷新）
 	testing     map[string]bool
 	snapPending bool // delay results wait for flushSnapshot (proxies.go)
 	// 自动组固定节点不可用回退时已提醒过的固定节点名（按组名去重）。

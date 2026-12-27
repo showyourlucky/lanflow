@@ -57,6 +57,7 @@ func init() {
 			"无法访问目标 %s":                      "Cannot reach target %s",
 			"目标 %s 在备用节点同样不可达，保留当前节点":        "Target %s is also unreachable on backup nodes. Keeping the current node.",
 			"探测通道不可用：%w":                     "Probe channel unavailable: %w",
+			"响应延迟明显劣化，已切至更优节点":               "Response latency degraded significantly; switched to a much faster node",
 		}
 	})
 }

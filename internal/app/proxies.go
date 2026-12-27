@@ -291,6 +291,7 @@ func (s *Service) refreshProxiesCtx(parent context.Context) bool {
 	changed := !proxySnapshotEqual(snap, s.state.proxies)
 	countChanged := visibleGroupCount(snap.Groups) != visibleGroupCount(s.state.proxies.Groups)
 	s.state.proxies = snap
+	s.state.proxiesAt = s.autoNow()
 	s.state.snapPending = false
 	s.backfillUnfixAutoRunsLocked(reqSeq)
 	s.mu.Unlock()
@@ -669,6 +670,73 @@ func (s *Service) disconnectGroup(group string) {
 		closed++
 	}
 	s.alog.Infof("closed %d connection(s) of %q after switching its node", closed, group)
+}
+
+// refreshProxiesIfStaleForAuto 在窗口隐藏于托盘后台（刷新降频至 60 秒）且快照已过期超过 15 秒时，
+// 于自动切换排序选点前按需同步一次最新代理快照，确保拿到内核最新的健康检查延迟历史。
+func (s *Service) refreshProxiesIfStaleForAuto(ctx context.Context) {
+	if !s.background.Load() {
+		return
+	}
+	s.mu.RLock()
+	at := s.state.proxiesAt
+	s.mu.RUnlock()
+	if at.IsZero() || s.autoNow().Sub(at) <= 15*time.Second {
+		return
+	}
+	s.refreshProxiesCtx(ctx)
+}
+
+// disconnectStaleAutoConns 在自动切换因故障换点成功后，即使全局 DisconnectOnSwitch 关闭，
+// 也精准断开仍挂在该组旧故障节点路径上的存量业务连接，消除浏览器 HTTP/2 连接池继续复用旧死连接导致的“切完仍卡”。
+func (s *Service) disconnectStaleAutoConns(group, oldMember, oldProbeNode string) {
+	if group == "" || (oldMember == "" && oldProbeNode == "") {
+		return
+	}
+	s.mu.Lock()
+	// 全局开关已开启时 selectProxy 内部的 disconnectGroup 已统一关闭过本组连接，无需重复请求。
+	if s.state.settings.DisconnectOnSwitch {
+		s.mu.Unlock()
+		return
+	}
+	var ids []string
+	for _, c := range s.state.conns {
+		if c.ID == "" || c.IsInner() || c.CaptureReturn || slices.Contains(c.Chains, probeGroup) {
+			continue
+		}
+		chains := c.Chains
+		if c.CaptureLeg && len(c.CaptureReturnChains) > 0 {
+			chains = c.CaptureReturnChains
+		}
+		idx := slices.Index(chains, group)
+		if idx < 0 {
+			continue
+		}
+		tail := chains[idx+1:]
+		if (oldMember != "" && slices.Contains(tail, oldMember)) || (oldProbeNode != "" && slices.Contains(tail, oldProbeNode)) {
+			ids = append(ids, c.ID)
+		}
+	}
+	s.mu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	ctx, cancel := s.svcCtx(ctrlTimeout)
+	defer cancel()
+	closed := 0
+	for _, id := range ids {
+		if err := s.d.ctrl.CloseConnection(ctx, id); err != nil {
+			continue
+		}
+		closed++
+	}
+	if closed > 0 {
+		oldName := oldProbeNode
+		if oldName == "" {
+			oldName = oldMember
+		}
+		s.alog.Infof("closed %d stale connection(s) of %q on old node %q after auto-switch", closed, group, oldName)
+	}
 }
 
 // TestGroupDelay tests every node of group, nested groups' nodes included

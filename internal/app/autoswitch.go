@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"lanflow/internal/i18n"
@@ -24,15 +25,19 @@ const autoDownloadBytes = 4 << 20
 const autoDownloadCooldown = 5 * time.Minute
 
 const (
-	autoStallDuration    = 10 * time.Second // 同一目标挂起无有效回包的触发时长
-	autoZeroCloseWindow  = 30 * time.Second // 同一目标异常关闭的统计时间窗
-	autoZeroCloseCount   = 2                // 时间窗内异常关闭达到该次数时触发连通确认
-	autoMinProgressBps   = 1024             // 活跃连接视为有效下载回包的最低速率（1 KiB/s），过滤偶发几十字节滴水/控制帧
-	autoTinyCloseBytes   = 16 << 10         // 握手少量回包后超时关闭的下载上限（16 KiB，覆盖 TLS 证书链与极小错误响应）
-	autoTinyCloseMinAge  = 5 * time.Second  // 少量回包关闭须持续挂起且存活 ≥ 5 秒才计为超时失败，避免误伤正常短 API 与空闲 Keep-Alive
-	autoTargetMaxEntries = 64               // 单组按目标追踪表的最大条目数，防止高并发下内存无界增长
-	autoTargetProbeMax   = 8                // 目标级 A/B 差分对照最多检查的通用健康候选数
-	autoDeadTargetTTL    = 10 * time.Minute // 已确认在备用节点同样不可达的目标负缓存时长，防止死站重连引发周期探测风暴
+	autoStallDuration     = 10 * time.Second        // 同一目标挂起无有效回包的触发时长
+	autoZeroCloseWindow   = 30 * time.Second        // 同一目标异常关闭的统计时间窗
+	autoZeroCloseCount    = 2                       // 时间窗内异常关闭达到该次数时触发连通确认
+	autoMinProgressBps    = 1024                    // 活跃连接视为有效下载回包的最低速率（1 KiB/s），过滤偶发几十字节滴水/控制帧
+	autoTinyCloseBytes    = 16 << 10                // 握手少量回包后超时关闭的下载上限（16 KiB，覆盖 TLS 证书链与极小错误响应）
+	autoTinyCloseMinAge   = 5 * time.Second         // 少量回包关闭须持续挂起且存活 ≥ 5 秒才计为超时失败，避免误伤正常短 API 与空闲 Keep-Alive
+	autoTargetMaxEntries  = 64                      // 单组按目标追踪表的最大条目数，防止高并发下内存无界增长
+	autoTargetProbeMax    = 8                       // 目标级 A/B 差分对照最多检查的通用健康候选数
+	autoDeadTargetTTL     = 10 * time.Minute        // 已确认在备用节点同样不可达的目标负缓存时长，防止死站重连引发周期探测风暴
+	autoSlowTTFBWait      = 3500 * time.Millisecond // 单连接发请求后零回包达到该时长计为一次慢首包（填补网页转圈但未满 10s 假活的盲区）
+	autoSlowTTFBWindow    = 30 * time.Second        // 多连接慢首包的滑窗统计时长
+	autoSlowTTFBCount     = 3                       // 时间窗内达到该数量的独立慢首包连接时触发轻量延迟择优确认
+	autoDownloadEarlyStop = 4 * time.Second         // 下载复测持续满该时长且实时均速不足阈值一半时提前结束单轮采样
 )
 
 // autoTargetState 记录单个目标在当前节点上的假活（有发无收）与零回包关闭状态。
@@ -100,6 +105,11 @@ type autoSwitchRun struct {
 	hardLogPending                               bool   // 最近一次拨号失败是否为明确的连接超时，允许优先做目标差分
 	stallPending                                 bool   // 通道占用短重试期间保留的假活待办
 	stallTarget                                  string // 与 stallPending 绑定的外网目标 host:port
+	slowPending                                  bool   // 通道占用短重试期间保留的多连接慢首包待办
+	wakeAt                                       time.Time
+	slowFirstSeen                                map[string]time.Time // 当前正处于发请求零回包等待态的连接首次观察时间
+	slowCounted                                  map[string]time.Time // 滑窗内已计入过慢首包的连接去重表
+	slowHits                                     []time.Time          // 滑窗内命中的慢首包时间戳列表
 	targets                                      map[string]*autoTargetState
 	deadTargets                                  map[string]time.Time // 当前节点已确认全网/备用节点同样不可达的目标负缓存
 	status                                       string
@@ -116,6 +126,7 @@ type autoCheckDispatch struct {
 	low            bool   // 本轮是否由持续低速窗口触发
 	fromLog        bool   // 本轮是否消费了独立到达的拨号失败日志
 	fromStall      bool   // 本轮是否由目标级假活/零回包触发
+	fromSlowTTFB   bool   // 本轮是否由多连接慢首包（网页加载转圈慢）触发
 	target         string // 触发来源携带的外网目标 host:port，供目标级 A/B 差分对照使用
 	fixedFallback  string // 固定节点失效回退时的原固定节点名（g.Fixed），非空表示固定回退接管
 	retryReason    string // 派发时已有的重试原因
@@ -267,6 +278,9 @@ func (r *autoSwitchRun) observe(now time.Time, path []string, conns []model.Conn
 		for _, st := range r.targets {
 			st.stallSince = time.Time{}
 		}
+		r.wakeAt = now
+		r.slowFirstSeen = nil
+		r.slowHits = nil
 	}
 	r.lastSample = now
 	var speed int64
@@ -320,9 +334,10 @@ func isAutoFailedClose(c model.Connection, st *autoTargetState, now time.Time) b
 }
 
 // observeTargets 按目标 host:port 追踪当前选择链上的假活连接：
-// 1. 建连零回包（Upload > 0 && Download == 0）或已建连后发出新请求无有效回包（UpSpeed > 0 && DownSpeed < 1 KiB/s）点亮挂起，
-//    只要该目标仍有活跃连接且持续无有效回包（DownSpeed < 1 KiB/s）满 10 秒即命中；纯空闲 Keep-Alive 长连接不会点亮；
-// 2. 30 秒内同一目标连续 ≥ 2 条异常关闭（零回包关闭，或挂起 ≥ 5 秒且下载 < 16 KiB 的超时关闭）也命中；
+//  1. 建连零回包（Upload > 0 && Download == 0）或已建连后发出新请求无有效回包（UpSpeed > 0 && DownSpeed < 1 KiB/s）点亮挂起，
+//     只要该目标仍有活跃连接且持续无有效回包（DownSpeed < 1 KiB/s）满 10 秒即命中；纯空闲 Keep-Alive 长连接不会点亮；
+//  2. 30 秒内同一目标连续 ≥ 2 条异常关闭（零回包关闭，或挂起 ≥ 5 秒且下载 < 16 KiB 的超时关闭）也命中；
+//
 // 同组其他页面的正常流量不会掩盖卡死目标；命中后返回触发目标并清理该目标计数。
 func (r *autoSwitchRun) observeTargets(now time.Time, path []string, conns, closed []model.Connection) (string, bool) {
 	if len(path) == 0 {
@@ -480,6 +495,102 @@ func (r *autoSwitchRun) trimAutoTargets() {
 	}
 }
 
+// autoSlowConnKey 生成用于多连接慢首包去重的连接键；优先使用内核连接 ID，兼容未填 ID 的测试夹具。
+func autoSlowConnKey(c model.Connection, idx int) string {
+	if c.ID != "" {
+		return c.ID
+	}
+	return fmt.Sprintf("%s|%s|%d|%d", strings.TrimSpace(c.Host), strings.TrimSpace(c.SourcePort), c.Start.UnixNano(), idx)
+}
+
+// observeSlowTTFB 观察间歇浏览网页/调用 API 时的多连接慢首包（发请求后超 3.5 秒仍零回包）：
+// 填补“未断连、非持续大下载、单连接未满 10 秒假活，但打开页面普遍转圈卡顿”的感知盲区；
+// 纯空闲 Keep-Alive 长连接（Download > 0）不会计入。30 秒内累计 ≥ 3 条独立连接慢首包时触发。
+func (r *autoSwitchRun) observeSlowTTFB(now time.Time, path []string, conns []model.Connection) bool {
+	if len(path) == 0 {
+		r.slowFirstSeen = nil
+		r.slowCounted = nil
+		r.slowHits = nil
+		return false
+	}
+	for k, ts := range r.slowCounted {
+		if now.Sub(ts) > autoSlowTTFBWindow {
+			delete(r.slowCounted, k)
+		}
+	}
+	if len(r.slowHits) > 0 {
+		keep := r.slowHits[:0]
+		for _, ts := range r.slowHits {
+			if now.Sub(ts) <= autoSlowTTFBWindow {
+				keep = append(keep, ts)
+			}
+		}
+		r.slowHits = keep
+	}
+	waitingNow := map[string]bool{}
+	for i, c := range conns {
+		if !autoConnMatchesPath(c, path) {
+			continue
+		}
+		targetKey, skip := autoConnTargetKey(c)
+		if skip || r.deadTargetCooling(now, autoProbeTargetFromKey(targetKey)) {
+			continue
+		}
+		if c.Upload <= 0 || c.Download != 0 {
+			continue
+		}
+		cid := autoSlowConnKey(c, i)
+		if _, already := r.slowCounted[cid]; already {
+			continue
+		}
+		waitingNow[cid] = true
+		var waited time.Duration
+		if !c.Start.IsZero() && (r.wakeAt.IsZero() || !c.Start.Before(r.wakeAt)) && !now.Before(c.Start) && now.Sub(c.Start) <= autoSlowTTFBWindow {
+			waited = now.Sub(c.Start)
+		} else {
+			if r.slowFirstSeen == nil {
+				r.slowFirstSeen = map[string]time.Time{}
+			}
+			first, ok := r.slowFirstSeen[cid]
+			if !ok {
+				r.slowFirstSeen[cid] = now
+				continue
+			}
+			waited = now.Sub(first)
+		}
+		if waited >= autoSlowTTFBWait {
+			if r.slowCounted == nil {
+				r.slowCounted = map[string]time.Time{}
+			}
+			r.slowCounted[cid] = now
+			r.slowHits = append(r.slowHits, now)
+			delete(r.slowFirstSeen, cid)
+		}
+	}
+	for cid := range r.slowFirstSeen {
+		if !waitingNow[cid] {
+			delete(r.slowFirstSeen, cid)
+		}
+	}
+	for len(r.slowFirstSeen) > autoTargetMaxEntries {
+		for k := range r.slowFirstSeen {
+			delete(r.slowFirstSeen, k)
+			break
+		}
+	}
+	for len(r.slowCounted) > autoTargetMaxEntries {
+		for k := range r.slowCounted {
+			delete(r.slowCounted, k)
+			break
+		}
+	}
+	if len(r.slowHits) < autoSlowTTFBCount {
+		return false
+	}
+	r.slowHits = nil
+	return true
+}
+
 // 下载冷却只属于采样时的实际节点。读取快照和处理连接帧时使用同一判据。
 func (r *autoSwitchRun) downloadCooling(now time.Time, probe string) bool {
 	return probe != "" && probe == r.lastDownloadProbeNode && !r.lastDownload.IsZero() && now.Sub(r.lastDownload) < autoDownloadCooldown
@@ -624,6 +735,10 @@ func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []mod
 			r.lowGen++
 			r.targets = nil
 			r.deadTargets = nil
+			r.slowFirstSeen = nil
+			r.slowCounted = nil
+			r.slowHits = nil
+			r.slowPending = false
 			r.stallPending = false
 			r.stallTarget = ""
 			r.logTarget = ""
@@ -658,8 +773,9 @@ func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []mod
 		}
 		low := r.observe(now, path, conns, cfg)
 		stallTarget, stalledNow := r.observeTargets(now, path, conns, closed)
-		// 真实假活/零回包信号与拨号失败一样，须清除残留的旧带宽重试原因，避免跳过连通确认或在空闲时触发下载测速。
-		if stalledNow && r.retryReason == i18n.T("下载速度持续低于阈值") {
+		slowNow := r.observeSlowTTFB(now, path, conns)
+		// 真实假活/零回包或慢首包信号与拨号失败一样，须清除残留的旧带宽重试原因，避免跳过连通确认或在空闲时触发下载测速。
+		if (stalledNow || slowNow) && r.retryReason == i18n.T("下载速度持续低于阈值") {
 			r.retryReason = ""
 			r.retryProbeNode = ""
 			if !r.logPending {
@@ -669,6 +785,7 @@ func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []mod
 		ready := !r.busy && !now.Before(r.cooldown)
 		fromFixed := fixedFallback && ready
 		fromStall := (stalledNow || r.stallPending) && ready
+		fromSlow := (slowNow || r.slowPending) && ready
 		if stallTarget == "" && r.stallPending {
 			stallTarget = r.stallTarget
 		}
@@ -677,7 +794,7 @@ func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []mod
 		if r.retryReason == i18n.T("下载速度持续低于阈值") && r.lowSince.IsZero() && !r.logPending {
 			fromError = false
 		}
-		if !low && !fromError && !fromStall && !fromFixed {
+		if !low && !fromError && !fromStall && !fromSlow && !fromFixed {
 			continue
 		}
 		if fromFixed {
@@ -708,6 +825,7 @@ func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []mod
 			low:            low,
 			fromLog:        r.logPending && fromError,
 			fromStall:      fromStall,
+			fromSlowTTFB:   fromSlow,
 			target:         target,
 			retryReason:    r.retryReason,
 			retryProbeNode: r.retryProbeNode,
@@ -722,6 +840,7 @@ func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []mod
 		r.hardLogPending = false
 		r.stallPending = false
 		r.stallTarget = ""
+		r.slowPending = false
 		r.status = i18n.T("正在确认节点状态")
 		name := g.Name
 		s.goBackground(func() { s.autoCheckWith(name, r, cfg, dispatch) })
@@ -781,10 +900,15 @@ func autoDialEvent(payload string, snap model.ProxySnapshot) (string, string) {
 	return target, normalizeAutoTarget(dest, "")
 }
 
-// isHardAutoDialFailure 判断内核是否明确报告连接超时。
-// 这类错误已经指向一次真实拨号失败，自动切换应优先做目标级差分，避免再等待完整通用确认轮次。
+// isHardAutoDialFailure 判断内核是否明确报告建连超时、远端端口拒连或路由不可达。
+// 这类错误已经指向一次真实建连层失败，自动切换应优先做目标级差分，避免再等待完整通用确认轮次。
 func isHardAutoDialFailure(payload string) bool {
-	return strings.Contains(payload, "context deadline exceeded") || strings.Contains(payload, "i/o timeout")
+	return strings.Contains(payload, "context deadline exceeded") ||
+		strings.Contains(payload, "i/o timeout") ||
+		strings.Contains(payload, "connection refused") ||
+		strings.Contains(payload, "actively refused") ||
+		strings.Contains(payload, "network is unreachable") ||
+		strings.Contains(payload, "no route to host")
 }
 
 // autoNow 安全获取服务时钟，兼容单元测试直接构造的零值 Service。
@@ -851,6 +975,68 @@ func (s *Service) autoLogLocked(level, payload string) {
 		}
 		r.logSeq++
 	}
+}
+
+// autoDispatchFromLogLocked 在实时日志流 onLog 写入拨号失败待办后立即尝试零等待派发检测，
+// 消除窗口隐藏到托盘后台（/connections 降频至 3–8 秒一帧）时的无谓等帧延迟。调用方持有 mu。
+func (s *Service) autoDispatchFromLogLocked(now time.Time) bool {
+	if s.streamCtx == nil || s.state.st.Core != model.CoreRunning || s.state.settings.Mode == model.ModeDirect {
+		return false
+	}
+	cfg := s.state.settings.AutoSwitch
+	if len(cfg.Groups) == 0 || len(s.autoRuns) == 0 {
+		return false
+	}
+	dispatched := false
+	byName := groupIndex(s.state.proxies)
+	for _, g := range s.state.proxies.Groups {
+		if !slices.Contains(cfg.Groups, g.Name) {
+			continue
+		}
+		r := s.autoRuns[g.Name]
+		if r == nil || !r.logPending || r.busy || now.Before(r.cooldown) || r.commitTarget != "" || r.unfixPending || r.node != g.Now {
+			continue
+		}
+		// 固定节点失效回退保留给连接帧按 fromFixed 独立接管。
+		if g.CanFix() && g.Fixed != "" && g.Now != "" && g.Now != "COMPATIBLE" && hasLoadedMembers(g.All) && g.Fixed != g.Now {
+			continue
+		}
+		curProbe, probeOK := resolveAutoProbeNode(s.state.proxies, byName, g.Now)
+		if !probeOK || (r.probeNode != "" && curProbe != r.probeNode) {
+			continue
+		}
+		r.probeNode = curProbe
+		low := !r.lowSince.IsZero() && now.Sub(r.lowSince) >= time.Duration(cfg.LowSeconds)*time.Second && (r.lastDownload.IsZero() || now.Sub(r.lastDownload) >= autoDownloadCooldown)
+		dispatch := autoCheckDispatch{
+			probeNode:      curProbe,
+			low:            low,
+			fromLog:        true,
+			fromStall:      r.stallPending,
+			fromSlowTTFB:   r.slowPending,
+			target:         r.logTarget,
+			retryReason:    r.retryReason,
+			retryProbeNode: r.retryProbeNode,
+			lowGen:         r.lowGen,
+			logSeq:         r.logSeq,
+			hardFailure:    r.hardLogPending,
+		}
+		if dispatch.target == "" && r.stallPending {
+			dispatch.target = r.stallTarget
+		}
+		r.busy = true
+		r.errorPending = false
+		r.logPending = false
+		r.logTarget = ""
+		r.hardLogPending = false
+		r.stallPending = false
+		r.stallTarget = ""
+		r.slowPending = false
+		r.status = i18n.T("正在确认节点状态")
+		name := g.Name
+		s.goBackground(func() { s.autoCheckWith(name, r, cfg, dispatch) })
+		dispatched = true
+	}
+	return dispatched
 }
 
 // backfillUnfixAutoRunsLocked 仅接受取消固定之后发起并成功落地的代理刷新来回填成员，
@@ -1071,9 +1257,17 @@ func (e *autoDownloadNetworkError) Unwrap() error { return e.error }
 
 // measureAutoDownload 限量读取正文，压缩、短文件和错误状态均不是有效带宽样本。
 func measureAutoDownload(ctx context.Context, client *http.Client, address string) (int64, error) {
+	return measureAutoDownloadWithLimit(ctx, client, address, 0)
+}
+
+// measureAutoDownloadWithLimit 在限量读取 4MiB 样本的基础上，当提供正阈值 minSpeedBps 时支持低速早停：
+// 若正文传输已持续满 4 秒且实时平均吞吐不足阈值一半，提前结束采样以缩短低速确认耗时并节省测速流量。
+func measureAutoDownloadWithLimit(ctx context.Context, client *http.Client, address string, minSpeedBps int64) (int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	readCtx, cancelRead := context.WithCancel(ctx)
+	defer cancelRead()
+	req, err := http.NewRequestWithContext(readCtx, http.MethodGet, address, nil)
 	if err != nil {
 		return 0, fmt.Errorf(i18n.T("下载测试地址无效：%w"), err)
 	}
@@ -1089,15 +1283,63 @@ func measureAutoDownload(ctx context.Context, client *http.Client, address strin
 		return 0, fmt.Errorf(i18n.T("下载测试源响应无效（HTTP %d）"), resp.StatusCode)
 	}
 	start := time.Now()
-	n, err := io.CopyN(io.Discard, resp.Body, autoDownloadBytes)
-	elapsed := time.Since(start).Seconds()
-	// 到达10秒且仍在收取正文是有效低速样本；其他中途错误不冒充带宽不足。
-	if err != nil && !(n > 0 && ctx.Err() == context.DeadlineExceeded) {
-		var networkErr net.Error
-		if errors.As(err, &networkErr) {
-			return 0, &autoDownloadNetworkError{fmt.Errorf(i18n.T("下载测试样本不足或中断：%w"), err)}
+	var n int64
+	var readErr error
+	var received atomic.Int64
+	var earlyStopped atomic.Bool
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	if minSpeedBps > 0 {
+		go func() {
+			defer close(watchDone)
+			timer := time.NewTimer(autoDownloadEarlyStop)
+			defer timer.Stop()
+			select {
+			case <-stopWatch:
+				return
+			case <-timer.C:
+				if float64(received.Load())/time.Since(start).Seconds() < float64(minSpeedBps)*0.5 {
+					earlyStopped.Store(true)
+					cancelRead()
+				}
+			}
+		}()
+	} else {
+		close(watchDone)
+	}
+	buf := make([]byte, 32<<10)
+	for n < autoDownloadBytes {
+		want := min(int64(len(buf)), autoDownloadBytes-n)
+		nr, rerr := resp.Body.Read(buf[:want])
+		if nr > 0 {
+			n += int64(nr)
+			received.Store(n)
+			if minSpeedBps > 0 && n < autoDownloadBytes {
+				if elapsed := time.Since(start); elapsed >= autoDownloadEarlyStop && float64(n)/elapsed.Seconds() < float64(minSpeedBps)*0.5 {
+					earlyStopped.Store(true)
+					break
+				}
+			}
 		}
-		return 0, fmt.Errorf(i18n.T("下载测试样本不足或中断：%w"), err)
+		if rerr != nil {
+			if rerr == io.EOF && n >= autoDownloadBytes {
+				readErr = nil
+			} else {
+				readErr = rerr
+			}
+			break
+		}
+	}
+	close(stopWatch)
+	<-watchDone
+	elapsed := time.Since(start).Seconds()
+	// 到达10秒且仍在收取正文，或已满4秒确认不足半速提前早停，均是有效低速样本；其他中途错误不冒充带宽不足。
+	if readErr != nil && !earlyStopped.Load() && !(n > 0 && ctx.Err() == context.DeadlineExceeded) {
+		var networkErr net.Error
+		if errors.As(readErr, &networkErr) {
+			return 0, &autoDownloadNetworkError{fmt.Errorf(i18n.T("下载测试样本不足或中断：%w"), readErr)}
+		}
+		return 0, fmt.Errorf(i18n.T("下载测试样本不足或中断：%w"), readErr)
 	}
 	return int64(float64(n) / max(elapsed, 0.000001)), nil
 }

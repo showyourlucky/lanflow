@@ -2,17 +2,29 @@ package app
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"lanflow/internal/i18n"
 	"lanflow/internal/model"
+)
+
+const (
+	autoConfirmRetryWait   = 1500 * time.Millisecond // 确认轮次之间的等待间隔（由 5 秒收敛为 1.5 秒以加快故障确认）
+	autoPrefilterMax       = 6                       // 缺乏近期延迟历史时，单次并发 ProxyDelay 竞速预筛的最大候选数
+	autoPrefilterTimeout   = 2 * time.Second         // 内核并发 ProxyDelay 预筛超时上限（不占 probeExitMu）
+	autoDegradedDelayMinMs = 600                     // 触发卡顿/慢首包时，判定当前节点明显偏慢并尝试相对择优的最低延迟门槛
+	autoDegradedFastMaxMs  = 250                     // 相对延迟劣化择优时，目标优质候选需达到的快速响应上限
+	autoDegradedMinSaveMs  = 400                     // 相对延迟劣化择优时，候选相比当前节点至少需节省的 RTT 毫秒数
 )
 
 // 冷却只限制当前节点的下载，不能阻止遍历其他候选。
@@ -93,6 +105,8 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 						} else if dispatch.fromStall {
 							r.stallPending = true
 							r.stallTarget = dispatch.target
+						} else if dispatch.fromSlowTTFB {
+							r.slowPending = true
 						} else if dispatch.fixedFallback == "" {
 							r.errorPending = !download
 						}
@@ -146,8 +160,8 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 			if !s.autoFixedFallbackValidLocked(group, dispatch.fixedFallback) {
 				staleStart = true
 			}
-		} else if dispatch.fromLog || dispatch.fromStall {
-			// 同帧消费了真实拨号失败日志或假活信号：若带宽窗口同时恢复，仅关闭下载分支，保留连接确认。
+		} else if dispatch.fromLog || dispatch.fromStall || dispatch.fromSlowTTFB {
+			// 同帧消费了真实拨号失败日志、假活或慢首包信号：若带宽窗口同时恢复，仅关闭下载分支，保留连接确认。
 			if lowBroken {
 				download = false
 			}
@@ -204,9 +218,10 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 	}
 	var err error
 	var usedDownload bool
+	var curDelay int
 	confirming := reason == ""
 	if confirming {
-		reason, usedDownload, err = s.autoConfirm(ctx, probeNode, cfg, download, validDownload, validDownloadLocked)
+		reason, usedDownload, curDelay, err = s.autoConfirmWithDelay(ctx, probeNode, cfg, download, validDownload, validDownloadLocked)
 	}
 	// 仅在本轮确实使用或复用了有效带宽结果且低速窗口未中断时，才更新本组 5 分钟配额。
 	s.mu.Lock()
@@ -232,7 +247,7 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 		}
 		// 共享下载冷却属于防刷流保护让出，不写故障级 Warning、不设短重试、不改变配额。
 		if errors.Is(err, errAutoDownloadCooling) {
-			deferCheckLow = download && !dispatch.fromLog && !dispatch.fromStall
+			deferCheckLow = download && !dispatch.fromLog && !dispatch.fromStall && !dispatch.fromSlowTTFB
 			status = i18n.T("下载检测冷却中")
 			return
 		}
@@ -257,10 +272,24 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 		// 通用双探针健康但触发源携带具体失败目标时，进入目标级 A/B 差分对照，避免“其他页面正常但当前页打不开”。
 		if dispatch.target != "" && (dispatch.fromLog || dispatch.fromStall) {
 			status, retrySoon, stale, switched = s.autoHandleTargetDiff(ctx, group, oldNode, probeNode, r, cfg, dispatch)
-			return
+			if switched || retrySoon || stale || !(dispatch.fromStall || dispatch.fromSlowTTFB) || curDelay < autoDegradedDelayMinMs {
+				return
+			}
+		}
+		// 业务已感知卡顿（多连接慢首包或连接假活）且当前节点实测延迟明显偏慢（>= 600ms，虽未超绝对阈值）时，
+		// 检查是否存在延迟快 3 倍以上且 <= 250ms 的显著更优候选节点，果断择优切换以消除网页转圈慢。
+		if (dispatch.fromSlowTTFB || dispatch.fromStall) && curDelay >= autoDegradedDelayMinMs {
+			degStatus, degRetry, degStale, degSwitched := s.autoTryDegradedSwitch(ctx, group, oldNode, probeNode, curDelay, r, cfg, dispatch)
+			if degSwitched || degRetry || degStale || degStatus != "" {
+				if degStatus != "" {
+					status = degStatus
+				}
+				retrySoon, stale, switched = degRetry, degStale, degSwitched
+				return
+			}
 		}
 		// 带宽下载途中窗口已中断而未确认异常时，启用 defer 锁内代次复核，不清除新建 lowSince 也不追加完整冷却。
-		if download && !dispatch.fromLog && !dispatch.fromStall {
+		if download && !dispatch.fromLog && !dispatch.fromStall && !dispatch.fromSlowTTFB {
 			deferCheckLow = true
 			if !lowStillValid {
 				stale = true
@@ -269,8 +298,8 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 		return
 	}
 	bandwidthReason := reason == i18n.T("下载速度持续低于阈值")
-	deferCheckLow = bandwidthReason && !dispatch.fromLog && !dispatch.fromStall
-	for _, node := range s.rankedAutoCandidates(group, cfg.SlowDelayMs) {
+	deferCheckLow = bandwidthReason && !dispatch.fromLog && !dispatch.fromStall && !dispatch.fromSlowTTFB
+	for _, node := range s.orderedAutoCandidates(ctx, group, probeNode, cfg) {
 		// 外组选子组且当前实际节点也在外组候选列表中时，跳过该节点避免固定到同一个实际节点。
 		if node == probeNode {
 			continue
@@ -340,8 +369,19 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 	s.alog.Warnf(i18n.T("分组「%s」%s，原因：%s"), group, status, reason)
 }
 
+// autoCandidateReqTimeout 返回挑选候选节点时的单地址响应超时：
+// 候选目标在于快速挑出响应良好的更优节点，无需陪死节点硬等满 5 秒。
+func autoCandidateReqTimeout(cfg model.AutoSwitchSettings) time.Duration {
+	t := time.Duration(cfg.SlowDelayMs)*time.Millisecond + time.Second
+	return max(2*time.Second, min(5*time.Second, t))
+}
+
 // autoResponse 区分业务请求失败与本地控制器、探测通道故障。
 func (s *Service) autoResponse(ctx context.Context, node string, cfg model.AutoSwitchSettings) (int, error) {
+	return s.autoResponseWithTimeout(ctx, node, cfg, 5*time.Second)
+}
+
+func (s *Service) autoResponseWithTimeout(ctx context.Context, node string, cfg model.AutoSwitchSettings, reqTimeout time.Duration) (int, error) {
 	ping, cancel := context.WithTimeout(ctx, ctrlTimeout)
 	_, err := s.d.ctrl.Version(ping)
 	cancel()
@@ -353,12 +393,12 @@ func (s *Service) autoResponse(ctx context.Context, node string, cfg model.AutoS
 		return 0, errAutoProbeBusy
 	}
 	defer s.probeExitMu.Unlock()
-	client, err := s.exitClient(ctx, s.probeMember(node), 5*time.Second)
+	client, err := s.exitClient(ctx, s.probeMember(node), reqTimeout)
 	if err != nil {
 		return 0, err
 	}
 	primary, _ := s.delayParams()
-	delay, sourceErr := autoResponseTime(ctx, client, primary)
+	delay, sourceErr := autoResponseTimeWithTimeout(ctx, client, primary, reqTimeout)
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
@@ -370,7 +410,7 @@ func (s *Service) autoResponse(ctx context.Context, node string, cfg model.AutoS
 		return 0, i18n.Error("备用确认地址与主测速地址相同，无法独立确认节点故障")
 	}
 	// 两个独立地址都失败才计为失败，单一站点异常不能直接切换。
-	confirmed, confirmErr := autoResponseTime(ctx, client, cfg.ConfirmURL)
+	confirmed, confirmErr := autoResponseTimeWithTimeout(ctx, client, cfg.ConfirmURL, reqTimeout)
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
@@ -384,7 +424,11 @@ func (s *Service) autoResponse(ctx context.Context, node string, cfg model.AutoS
 }
 
 func autoResponseTime(ctx context.Context, client *http.Client, address string) (int, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	return autoResponseTimeWithTimeout(ctx, client, address, 5*time.Second)
+}
+
+func autoResponseTimeWithTimeout(ctx context.Context, client *http.Client, address string, timeout time.Duration) (int, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, address, nil)
 	if err != nil {
@@ -394,7 +438,7 @@ func autoResponseTime(ctx context.Context, client *http.Client, address string) 
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
-		// 区分父任务取消与单次 5 秒超时/网络故障：取消必须立即向上传播。
+		// 区分父任务取消与单次请求超时/网络故障：取消必须立即向上传播。
 		if ctx.Err() != nil {
 			return -1, ctx.Err()
 		}
@@ -407,17 +451,117 @@ func autoResponseTime(ctx context.Context, client *http.Client, address string) 
 	return max(1, int(time.Since(start)/time.Millisecond)), nil
 }
 
+// orderedAutoCandidates 在进入候选逐个验证前执行两步选优增强：
+//  1. 托盘后台模式下若代理快照已超过 15 秒未同步，先向本地控制器拉一次最新快照以获取最新测速历史；
+//  2. 若候选池首位缺乏近 15 分钟已知达标延迟（如手动 Selector 组）且存在 ≥ 2 个未知非故障候选，
+//     调用内核原生 ProxyDelay 对前 6 个未知候选并发执行一次 2 秒竞速预筛（不占 probeExitMu），
+//     将实测最低延迟的健康节点排到队首、超时死节点推后，避免按列表顺序盲摸慢节点或串行卡在死节点上。
+func (s *Service) orderedAutoCandidates(ctx context.Context, group, probeNode string, cfg model.AutoSwitchSettings) []string {
+	s.refreshProxiesIfStaleForAuto(ctx)
+	s.mu.RLock()
+	var nodes []string
+	for _, g := range s.state.proxies.Groups {
+		if g.Name == group {
+			nodes = autoCandidates(g, s.state.proxies)
+			break
+		}
+	}
+	now := s.autoNow()
+	baseRank := make(map[string]int, len(nodes))
+	for _, node := range nodes {
+		baseRank[node] = s.autoRankLocked(node, now, cfg.SlowDelayMs)
+	}
+	s.mu.RUnlock()
+	slices.SortStableFunc(nodes, func(a, b string) int { return cmp.Compare(baseRank[a], baseRank[b]) })
+
+	if s.d.ctrl == nil || ctx.Err() != nil {
+		return nodes
+	}
+	unknownVal := cfg.SlowDelayMs + 1
+	faultVal := cfg.SlowDelayMs + 2
+	hasKnownTop := false
+	var toPrefilter []string
+	for _, node := range nodes {
+		if node == probeNode {
+			continue
+		}
+		r := baseRank[node]
+		if r <= cfg.SlowDelayMs {
+			hasKnownTop = true
+			break
+		}
+		if r == unknownVal && len(toPrefilter) < autoPrefilterMax {
+			toPrefilter = append(toPrefilter, node)
+		}
+	}
+	if hasKnownTop || len(toPrefilter) < 2 {
+		return nodes
+	}
+	primary, _ := s.delayParams()
+	pCtx, cancel := context.WithTimeout(ctx, autoPrefilterTimeout)
+	defer cancel()
+	type probeRes struct {
+		node  string
+		delay int
+		err   error
+	}
+	results := make([]probeRes, len(toPrefilter))
+	var wg sync.WaitGroup
+	for i, n := range toPrefilter {
+		wg.Add(1)
+		go func(idx int, node string) {
+			defer wg.Done()
+			d, err := s.d.ctrl.ProxyDelay(pCtx, node, primary, autoPrefilterTimeout)
+			results[idx] = probeRes{node: node, delay: d, err: err}
+		}(i, n)
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return nodes
+	}
+
+	// 5 层评分：实测达标(1..SlowDelayMs) < 未预筛未知(+1) < 实测超慢(+2) < 实测超时失败(+3) < 近期已确认故障(+4)。
+	score := make(map[string]int, len(nodes))
+	for _, node := range nodes {
+		if baseRank[node] == faultVal {
+			score[node] = cfg.SlowDelayMs + 4
+		} else {
+			score[node] = baseRank[node]
+		}
+	}
+	for _, res := range results {
+		switch {
+		case res.err == nil && res.delay > 0 && res.delay <= cfg.SlowDelayMs:
+			score[res.node] = res.delay
+		case res.err == nil && res.delay > cfg.SlowDelayMs:
+			score[res.node] = cfg.SlowDelayMs + 2
+		default:
+			score[res.node] = cfg.SlowDelayMs + 3
+		}
+	}
+	slices.SortStableFunc(nodes, func(a, b string) int { return cmp.Compare(score[a], score[b]) })
+	return nodes
+}
+
 // autoConfirm 的计数只属于本轮异常确认，避免历史偶发错误累积成切换。
 // 返回值中的 downloaded 表示本轮是否实际执行或复用了有效带宽下载样本。
 func (s *Service) autoConfirm(ctx context.Context, node string, cfg model.AutoSwitchSettings, download bool, validDownload, validDownloadLocked func() bool) (string, bool, error) {
-	failures, slow := 0, 0
+	reason, downloaded, _, err := s.autoConfirmWithDelay(ctx, node, cfg, download, validDownload, validDownloadLocked)
+	return reason, downloaded, err
+}
+
+func (s *Service) autoConfirmWithDelay(ctx context.Context, node string, cfg model.AutoSwitchSettings, download bool, validDownload, validDownloadLocked func() bool) (string, bool, int, error) {
+	failures, slow, lastDelay := 0, 0, 0
 	for i := 0; i < max(cfg.FailureCount, cfg.SlowCount); i++ {
 		delay, err := s.autoResponse(ctx, node, cfg)
 		if err != nil {
-			return "", false, err
+			return "", false, 0, err
 		}
 		if ctx.Err() != nil {
-			return "", false, ctx.Err()
+			return "", false, 0, ctx.Err()
+		}
+		if delay > 0 {
+			lastDelay = delay
 		}
 		switch {
 		case delay < 0:
@@ -431,32 +575,93 @@ func (s *Service) autoConfirm(ctx context.Context, node string, cfg model.AutoSw
 			slow = 0
 		}
 		if failures >= cfg.FailureCount {
-			return i18n.T("多个测试地址连续连接失败"), false, nil
+			return i18n.T("多个测试地址连续连接失败"), false, lastDelay, nil
 		}
 		if slow >= cfg.SlowCount {
-			return i18n.T("响应延迟持续超过阈值"), false, nil
+			return i18n.T("响应延迟持续超过阈值"), false, lastDelay, nil
 		}
 		if delay >= 0 && delay <= cfg.SlowDelayMs {
 			break
 		}
-		if i+1 < max(cfg.FailureCount, cfg.SlowCount) && !autoWait(ctx, 5*time.Second) {
-			return "", false, ctx.Err()
+		if i+1 < max(cfg.FailureCount, cfg.SlowCount) && !autoWait(ctx, autoConfirmRetryWait) {
+			return "", false, lastDelay, ctx.Err()
 		}
 	}
 	if !download {
-		return "", false, nil
+		return "", false, lastDelay, nil
 	}
 	if validDownload != nil && !validDownload() {
-		return "", false, errAutoStale
+		return "", false, lastDelay, errAutoStale
 	}
 	speed, err := s.autoDownloadWith(ctx, node, cfg, validDownload, validDownloadLocked)
 	if err != nil {
-		return "", errors.Is(err, errAutoDownloadCooling), err
+		return "", errors.Is(err, errAutoDownloadCooling), lastDelay, err
 	}
 	if speed < int64(cfg.LowSpeedKiB)*1024 {
-		return i18n.T("下载速度持续低于阈值"), true, nil
+		return i18n.T("下载速度持续低于阈值"), true, lastDelay, nil
 	}
-	return "", true, nil
+	return "", true, lastDelay, nil
+}
+
+// autoTryDegradedSwitch 在业务已感知卡顿（多连接慢首包或假活）且当前节点延迟明显偏慢（>= 600ms）时，
+// 检查排名前列的候选是否存在响应快 3 倍以上、<= 250ms 且至少省下 400ms 的显著更优节点，实现体验导向的择优切换。
+func (s *Service) autoTryDegradedSwitch(ctx context.Context, group, oldNode, probeNode string, curDelay int, r *autoSwitchRun, cfg model.AutoSwitchSettings, dispatch autoCheckDispatch) (status string, retrySoon, stale, switched bool) {
+	maxFast := min(autoDegradedFastMaxMs, curDelay/3, cfg.SlowDelayMs)
+	if maxFast < 1 || curDelay-maxFast < autoDegradedMinSaveMs {
+		return "", false, false, false
+	}
+	checked := 0
+	for _, node := range s.orderedAutoCandidates(ctx, group, probeNode, cfg) {
+		if node == probeNode {
+			continue
+		}
+		if checked >= 3 {
+			break
+		}
+		if !s.autoCheckValid(group, r, cfg, probeNode, false, dispatch.lowGen) || ctx.Err() != nil {
+			return "", false, ctx.Err() == nil, false
+		}
+		checked++
+		candDelay, err := s.autoResponseWithTimeout(ctx, node, cfg, autoCandidateReqTimeout(cfg))
+		if err != nil {
+			retrySoon = errors.Is(err, errAutoProbeBusy)
+			if ctx.Err() == nil {
+				status = err.Error()
+			}
+			return status, retrySoon, false, false
+		}
+		if candDelay <= 0 || candDelay > maxFast || curDelay-candDelay < autoDegradedMinSaveMs {
+			continue
+		}
+		if dispatch.target != "" {
+			targetOK, targetSkipped, targetErr := s.autoTargetCheck(ctx, node, dispatch.target, cfg)
+			if targetErr != nil {
+				retrySoon = errors.Is(targetErr, errAutoProbeBusy)
+				if ctx.Err() == nil {
+					status = targetErr.Error()
+				}
+				return status, retrySoon, false, false
+			}
+			if !targetSkipped && !targetOK {
+				continue
+			}
+		}
+		reason := i18n.T("响应延迟明显劣化，已切至更优节点")
+		if err := s.autoCommit(group, node, probeNode, r, cfg, false, dispatch.lowGen); err != nil {
+			if errors.Is(err, errAutoStale) {
+				return "", false, true, false
+			}
+			if ctx.Err() == nil {
+				status = err.Error()
+			}
+			return status, false, false, false
+		}
+		status = fmt.Sprintf(i18n.T("已切换至 %s：%s"), node, reason)
+		s.alog.Infof(i18n.T("分组「%s」自动固定切换：%s → %s，原因：%s"), group, oldNode, node, reason)
+		s.autoNotify(group, node, reason)
+		return status, false, false, true
+	}
+	return "", false, false, false
 }
 
 func (s *Service) autoCandidate(ctx context.Context, node string, cfg model.AutoSwitchSettings, download bool) (bool, error) {
@@ -464,7 +669,7 @@ func (s *Service) autoCandidate(ctx context.Context, node string, cfg model.Auto
 }
 
 func (s *Service) autoCandidateWith(ctx context.Context, node string, cfg model.AutoSwitchSettings, download bool, validDownload, validDownloadLocked func() bool) (bool, error) {
-	delay, err := s.autoResponse(ctx, node, cfg)
+	delay, err := s.autoResponseWithTimeout(ctx, node, cfg, autoCandidateReqTimeout(cfg))
 	if err != nil {
 		return false, err
 	}
@@ -572,7 +777,7 @@ func (s *Service) autoDownloadWith(ctx context.Context, node string, cfg model.A
 		if result.speed >= int64(cfg.LowSpeedKiB)*1024 {
 			return result.speed, nil
 		}
-		if i+1 < cfg.DownloadCount && !autoWait(ctx, 5*time.Second) {
+		if i+1 < cfg.DownloadCount && !autoWait(ctx, autoConfirmRetryWait) {
 			result.err = ctx.Err()
 			return 0, result.err
 		}
@@ -590,7 +795,7 @@ func (s *Service) autoMeasure(ctx context.Context, node string, cfg model.AutoSw
 	if err != nil {
 		return 0, err
 	}
-	return measureAutoDownload(ctx, client, cfg.DownloadURL)
+	return measureAutoDownloadWithLimit(ctx, client, cfg.DownloadURL, int64(cfg.LowSpeedKiB)*1024)
 }
 
 // autoCommit 与手动选择互斥，并在配置操作锁内重新确认任务、选择链与低速窗口仍有效。
@@ -611,6 +816,7 @@ func (s *Service) autoCommitWith(group, node, probeNode string, r *autoSwitchRun
 		return errAutoStale
 	}
 	// 在调用控制器前登记提交目标，使 selectProxy 刷新快照期间的连接回调不会误替换本记录。
+	oldMember := r.node
 	r.commitTarget = node
 	s.mu.Unlock()
 	if err := s.selectProxy(group, node); err != nil {
@@ -629,7 +835,7 @@ func (s *Service) autoCommitWith(group, node, probeNode string, r *autoSwitchRun
 		r.unfixPending = false
 		r.unfixAfterSeq = 0
 		r.unfixOrig = ""
-		// 旧节点的重试原因、目标假活状态和下载配额不能沿用到新节点。
+		// 旧节点的重试原因、目标假活状态、慢首包状态和下载配额不能沿用到新节点。
 		r.retryReason = ""
 		r.retryProbeNode = ""
 		r.errorPending = false
@@ -638,6 +844,10 @@ func (s *Service) autoCommitWith(group, node, probeNode string, r *autoSwitchRun
 		r.hardLogPending = false
 		r.stallPending = false
 		r.stallTarget = ""
+		r.slowPending = false
+		r.slowFirstSeen = nil
+		r.slowCounted = nil
+		r.slowHits = nil
 		r.targets = nil
 		r.deadTargets = nil
 		r.lastDownload = time.Time{}
@@ -645,6 +855,8 @@ func (s *Service) autoCommitWith(group, node, probeNode string, r *autoSwitchRun
 		r.lowSince = time.Time{}
 	}
 	s.mu.Unlock()
+	// 即使全局未开「切换时断开连接」，自动故障换点后也精准清理仍挂在旧故障节点上的连接，让浏览器立即重连走新节点。
+	s.disconnectStaleAutoConns(group, oldMember, probeNode)
 	return nil
 }
 
@@ -713,7 +925,7 @@ func (s *Service) autoHandleFixedFallback(ctx context.Context, group, oldNode, p
 	if probeOK {
 		reason = i18n.T("固定节点不可用，已切至可用节点")
 	}
-	for _, node := range s.rankedAutoCandidates(group, cfg.SlowDelayMs) {
+	for _, node := range s.orderedAutoCandidates(ctx, group, probeNode, cfg) {
 		if node == probeNode || node == dispatch.fixedFallback {
 			continue
 		}
@@ -809,7 +1021,7 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 	}
 	reason := i18n.Tf("无法访问目标 %s", dispatch.target)
 	checked := 0
-	for _, node := range s.rankedAutoCandidates(group, cfg.SlowDelayMs) {
+	for _, node := range s.orderedAutoCandidates(ctx, group, probeNode, cfg) {
 		if node == probeNode {
 			continue
 		}

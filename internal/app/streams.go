@@ -524,7 +524,11 @@ func (s *Service) onLog(l controller.Log) {
 	s.mu.Lock()
 	s.state.logs.Push(e)
 	s.autoLogLocked(e.Level, e.Payload)
+	emitProxies := s.autoDispatchFromLogLocked(e.Time)
 	s.mu.Unlock()
+	if emitProxies {
+		s.em.emit(TopicProxies)
+	}
 	s.emitUI(TopicLogs)
 }
 

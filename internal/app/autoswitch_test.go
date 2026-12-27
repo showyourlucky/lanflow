@@ -48,6 +48,40 @@ func autoHarness(t *testing.T, handler func(*harness, http.ResponseWriter, *http
 	return h, cfg, r
 }
 
+// 守门：多个独立业务连接同时慢首包时触发检测，单条慢连接与空闲连接不触发。
+func TestAutoSwitchObserveSlowTTFB(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.Local)
+	path := []string{"自动选择", "香港 01"}
+	newConn := func(id, host string, start time.Time, upload, download int64) model.Connection {
+		return model.Connection{
+			ID: id, Host: host, Chains: path, Start: start, Upload: upload, Download: download,
+		}
+	}
+
+	t.Run("独立慢首包达到阈值后触发", func(t *testing.T) {
+		r := &autoSwitchRun{}
+		conns := []model.Connection{
+			newConn("1", "one.example:443", now.Add(-4*time.Second), 1, 0),
+			newConn("2", "two.example:443", now.Add(-4*time.Second), 1, 0),
+			newConn("3", "three.example:443", now.Add(-4*time.Second), 1, 0),
+		}
+		if !r.observeSlowTTFB(now, path, conns) {
+			t.Fatal("三个慢首包连接未触发检测")
+		}
+	})
+
+	t.Run("单条慢连接和空闲连接不触发", func(t *testing.T) {
+		r := &autoSwitchRun{}
+		conns := []model.Connection{
+			newConn("1", "one.example:443", now.Add(-4*time.Second), 1, 0),
+			newConn("2", "idle.example:443", now.Add(-10*time.Second), 0, 0),
+		}
+		if r.observeSlowTTFB(now, path, conns) {
+			t.Fatal("不足三个慢首包连接时不应触发检测")
+		}
+	})
+}
+
 // 守门：确认异常后必须实际固定到配置顺序的下一个可用节点。
 func TestAutoSwitchFixesNextHealthyNode(t *testing.T) {
 	h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
@@ -426,6 +460,31 @@ func TestAutoSwitchCandidateOrder(t *testing.T) {
 }
 
 // 守门：真实HTTP响应决定下载样本有效性，短文件和错误页不能被当成慢节点。
+func TestAutoDownloadStopsBlockedLowSpeedReadEarly(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1048576")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("x"))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	started := time.Now()
+	speed, err := measureAutoDownloadWithLimit(context.Background(), srv.Client(), srv.URL, 1024)
+	if err != nil {
+		t.Fatalf("低速早停不应当作下载错误：%v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 7*time.Second {
+		t.Fatalf("阻塞读取未在早停窗口附近结束：耗时 %v", elapsed)
+	}
+	if speed >= 512 {
+		t.Fatalf("应保留低速样本结果，实际速度 %d B/s", speed)
+	}
+}
+
 func TestAutoDownloadSamples(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
