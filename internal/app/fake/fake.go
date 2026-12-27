@@ -814,6 +814,10 @@ func (f *Fake) disconnectGroupLocked(group string) {
 	f.conns = kept
 }
 
+func (f *Fake) SetAutoSwitchNodeDeprioritized(group, name string) error {
+	return f.do(func() error { return nil }, app.TopicProxies)
+}
+
 func (f *Fake) SelectProxy(group, name string) error {
 	return f.do(func() error {
 		for i, g := range f.px.Groups {

@@ -181,6 +181,11 @@ func (cl *Client) SelectProxy(group string, name string) (err error) {
 	return
 }
 
+func (cl *Client) SetAutoSwitchNodeDeprioritized(group string, name string) (err error) {
+	err = cl.call("SetAutoSwitchNodeDeprioritized", []any{group, name})
+	return
+}
+
 func (cl *Client) UnfixProxy(group string) (err error) {
 	err = cl.call("UnfixProxy", []any{group})
 	return

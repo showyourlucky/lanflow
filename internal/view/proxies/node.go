@@ -1,6 +1,7 @@
 package proxies
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -191,6 +192,12 @@ func (p *Page) nodeContextMenu(c *ui.Context, m *ui.Menu, g model.ProxyGroup, n,
 			}
 		}
 		m.Separator()
+	}
+	if !builtin && !isGroup && slices.Contains(p.e.API.Settings().AutoSwitch.Groups, g.Name) {
+		if m.Item(i18n.T("降权至重启")).Chosen() {
+			group, node := g.Name, n
+			p.e.Run(func() error { return p.e.API.SetAutoSwitchNodeDeprioritized(group, node) }, i18n.T("已降权至重启"))
+		}
 	}
 	pinLabel := i18n.T("收藏置顶")
 	if p.isPinned(n) {

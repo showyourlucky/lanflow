@@ -3923,7 +3923,11 @@ func TestAutoSwitchTargetDiffSkipsWhenCurrentReachesTarget(t *testing.T) {
 
 // 守门：验证 probeTargetVia 对本地 CONNECT 代理的真实建连、假 200 黑洞 TLS 识别与本地端口故障区分。
 func TestAutoSwitchProbeTargetViaRealLocalProxy(t *testing.T) {
+	var tlsRequests atomic.Int32
 	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && r.URL.Path == "/" {
+			tlsRequests.Add(1)
+		}
 		w.WriteHeader(204)
 	}))
 	defer tlsSrv.Close()
@@ -3980,6 +3984,12 @@ func TestAutoSwitchProbeTargetViaRealLocalProxy(t *testing.T) {
 	}
 	if d, err := probeTargetVia(ctx, startMockProxy(t, "tls-ok"), "example.com:443"); err != nil || d <= 0 {
 		t.Fatalf("正常 TLS 隧道应返回正延迟：d=%d err=%v", d, err)
+	}
+	if d, err := probeTargetVia(ctx, startMockProxy(t, "tls-ok"), "example.com:853"); err != nil || d <= 0 {
+		t.Fatalf("DoT 目标应通过 TLS 握手确认可达: d=%d err=%v", d, err)
+	}
+	if tlsRequests.Load() != 1 {
+		t.Fatalf("TLS 握手成功后还应确认目标返回 HTTP 响应，实际收到 HEAD 请求 %d 次", tlsRequests.Load())
 	}
 	// 获取一个未监听端口验证本地代理故障返回 error。
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -4490,4 +4500,82 @@ func TestAutoSwitchSuppressesPrematureFixedFallbackToast(t *testing.T) {
 			t.Fatalf("备用节点全部失败无法自愈时应兜底补发 1 条回退警告 Toast，实际：%+v", ns)
 		}
 	})
+}
+
+// 守门：节点对单个目标失败后只临时跳过该节点-目标组合，其他目标不受影响且到期可重新探测。
+func TestAutoSwitchNodeTargetFailureCoolingIsIsolatedAndExpires(t *testing.T) {
+	now := time.Unix(20000, 0)
+	r := &autoSwitchRun{}
+	r.recordTargetFailure(now, "节点A", "linux.do:443")
+
+	if !r.targetFailureCooling(now.Add(time.Minute), "节点A", "linux.do:443") {
+		t.Fatal("失败节点访问同一目标应在降权期内被跳过")
+	}
+	if r.targetFailureCooling(now.Add(time.Minute), "节点A", "example.com:443") {
+		t.Fatal("同一节点访问其他目标不应受影响")
+	}
+	if r.targetFailureCooling(now.Add(time.Minute), "节点B", "linux.do:443") {
+		t.Fatal("其他节点访问同一目标不应受影响")
+	}
+	if r.targetFailureCooling(now.Add(autoDeadTargetTTL), "节点A", "linux.do:443") {
+		t.Fatal("节点-目标降权到期后应允许重新探测")
+	}
+
+	r.clearTargetFailure("节点A", "linux.do:443")
+	if r.targetFailureCooling(now.Add(time.Minute), "节点A", "linux.do:443") {
+		t.Fatal("该节点成功访问目标后应清除对应降权")
+	}
+
+	r.recordTargetFailure(now.Add(time.Hour), "节点A", "future.example:443")
+	if r.targetFailureCooling(now, "节点A", "future.example:443") {
+		t.Fatal("系统时间回拨时，未来时间戳不应继续让目标永久处于降权状态")
+	}
+	for i := 0; i < autoTargetMaxEntries+10; i++ {
+		r.recordTargetFailure(now, "节点A", fmt.Sprintf("site-%d.example:443", i))
+	}
+	if len(r.targetFailures) > autoTargetMaxEntries {
+		t.Fatalf("节点-目标降权记录应受容量上限约束，实际 %d 条", len(r.targetFailures))
+	}
+}
+
+// 守门：手动降权只影响指定自动组，并在自动运行记录重建后持续生效。
+func TestAutoSwitchManualDeprioritizeUntilRestart(t *testing.T) {
+	h, cfg, _ := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { t.Error("排序不应请求网络") })
+	now := h.s.d.now()
+	h.s.mu.Lock()
+	h.s.state.rawProxy = sampleProxies()
+	h.s.state.rawProxy["美国 05"] = controller.Proxy{History: []controller.DelayHistory{{Time: now, Delay: 10}}}
+	h.s.state.rawProxy["东京 03"] = controller.Proxy{History: []controller.DelayHistory{{Time: now, Delay: 50}}}
+	// 让东京节点处于确认故障状态，并增加两个未知候选，强制进入并发延迟预筛路径。
+	if h.s.autoFaults == nil {
+		h.s.autoFaults = map[string]time.Time{}
+	}
+	h.s.autoFaults["东京 03"] = now
+	h.s.state.proxies.Proxies["未知候选 A"] = model.Proxy{Name: "未知候选 A", Type: "Shadowsocks"}
+	h.s.state.proxies.Proxies["未知候选 B"] = model.Proxy{Name: "未知候选 B", Type: "Shadowsocks"}
+	for i := range h.s.state.proxies.Groups {
+		if h.s.state.proxies.Groups[i].Name == "自动选择" {
+			h.s.state.proxies.Groups[i].All = append(h.s.state.proxies.Groups[i].All, "未知候选 A", "未知候选 B")
+			break
+		}
+	}
+	h.s.mu.Unlock()
+
+	if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "美国 05"); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.s.rankedAutoCandidates("自动选择", cfg.SlowDelayMs); !slices.Equal(got, []string{"未知候选 A", "未知候选 B", "东京 03", "美国 05"}) {
+		t.Fatalf("降权后候选顺序为 %v，期望东京优先、美国靠后", got)
+	}
+
+	h.s.mu.Lock()
+	h.s.resetAutoRunsLocked()
+	h.s.mu.Unlock()
+	if got := h.s.rankedAutoCandidates("自动选择", cfg.SlowDelayMs); !slices.Equal(got, []string{"未知候选 A", "未知候选 B", "东京 03", "美国 05"}) {
+		t.Fatalf("自动运行记录重建后候选顺序为 %v，期望降权仍保留", got)
+	}
+	if got := h.s.orderedAutoCandidates(context.Background(), "自动选择", "", cfg); got[len(got)-1] != "美国 05" {
+		t.Fatalf("自动切换实际候选顺序为 %v，期望降权节点排最后", got)
+	}
+
 }

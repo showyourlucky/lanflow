@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -564,6 +565,32 @@ func (s *Service) isSelectGroup(group string) bool {
 
 // SelectProxy selects name in group (for selector groups) or fixes name in
 // url-test / fallback groups.
+// SetAutoSwitchNodeDeprioritized 将指定节点放到该自动切换组候选末尾，仅在当前进程中生效。
+func (s *Service) SetAutoSwitchNodeDeprioritized(group, name string) error {
+	s.mu.Lock()
+	enabled := slices.Contains(s.state.settings.AutoSwitch.Groups, group)
+	member := false
+	for _, g := range s.state.proxies.Groups {
+		if g.Name == group {
+			member = slices.Contains(g.All, name) && s.state.proxies.Proxies[name].Name != ""
+			break
+		}
+	}
+	if !enabled || !member {
+		s.mu.Unlock()
+		return errors.New(i18n.T("该节点不属于已启用自动切换的代理组"))
+	}
+	if s.manualAutoDeprioritized == nil {
+		s.manualAutoDeprioritized = map[string]map[string]struct{}{}
+	}
+	if s.manualAutoDeprioritized[group] == nil {
+		s.manualAutoDeprioritized[group] = map[string]struct{}{}
+	}
+	s.manualAutoDeprioritized[group][name] = struct{}{}
+	s.mu.Unlock()
+	return nil
+}
+
 func (s *Service) SelectProxy(group, name string) error {
 	s.autoSelectMu.Lock()
 	defer s.autoSelectMu.Unlock()

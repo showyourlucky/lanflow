@@ -111,6 +111,7 @@ type autoSwitchRun struct {
 	slowCounted                                  map[string]time.Time // 滑窗内已计入过慢首包的连接去重表
 	slowHits                                     []time.Time          // 滑窗内命中的慢首包时间戳列表
 	targets                                      map[string]*autoTargetState
+	targetFailures                               map[string]time.Time // 节点-目标失败降权，避免同一节点反复探测已确认不可达的目标
 	deadTargets                                  map[string]time.Time // 当前节点已确认全网/备用节点同样不可达的目标负缓存
 	status                                       string
 	probeNode                                    string // 最近观察到的实际探测节点，子组换点或失效时中断低速窗口并递代
@@ -256,6 +257,57 @@ func (r *autoSwitchRun) recordDeadTarget(now time.Time, target string) {
 		}
 		delete(r.deadTargets, oldestKey)
 	}
+}
+
+// targetFailureKey 组合节点与目标，避免一个站点失败影响该节点访问其他站点或其他节点。
+func targetFailureKey(node, target string) string {
+	return node + "\x00" + target
+}
+
+// targetFailureCooling 判断指定节点访问指定目标的失败记录是否仍在降权期内。
+func (r *autoSwitchRun) targetFailureCooling(now time.Time, node, target string) bool {
+	if r == nil || node == "" || target == "" || len(r.targetFailures) == 0 {
+		return false
+	}
+	at, ok := r.targetFailures[targetFailureKey(node, target)]
+	return ok && !now.Before(at) && now.Sub(at) < autoDeadTargetTTL
+}
+
+// recordTargetFailure 记录节点-目标失败，并复用目标负缓存时长与容量上限控制记录增长。
+func (r *autoSwitchRun) recordTargetFailure(now time.Time, node, target string) {
+	if r == nil || node == "" || target == "" {
+		return
+	}
+	if r.targetFailures == nil {
+		r.targetFailures = map[string]time.Time{}
+	}
+	for key, at := range r.targetFailures {
+		if at.After(now) || now.Sub(at) >= autoDeadTargetTTL {
+			delete(r.targetFailures, key)
+		}
+	}
+	r.targetFailures[targetFailureKey(node, target)] = now
+	for len(r.targetFailures) > autoTargetMaxEntries {
+		var oldestKey string
+		var oldestAt time.Time
+		first := true
+		for key, at := range r.targetFailures {
+			if first || at.Before(oldestAt) {
+				first = false
+				oldestKey = key
+				oldestAt = at
+			}
+		}
+		delete(r.targetFailures, oldestKey)
+	}
+}
+
+// clearTargetFailure 在该节点成功访问目标后解除对应的节点-目标降权。
+func (r *autoSwitchRun) clearTargetFailure(node, target string) {
+	if r == nil || node == "" || target == "" || len(r.targetFailures) == 0 {
+		return
+	}
+	delete(r.targetFailures, targetFailureKey(node, target))
 }
 
 // clearDeadTarget 在观察到目标恢复下载回包时立即解除死站负缓存。
@@ -632,6 +684,14 @@ func (s *Service) autoRankLocked(node string, now time.Time, maxDelay int) int {
 	return maxDelay + 1
 }
 
+// autoCandidateRankLocked 将用户手动降权的节点排到自动候选末尾；调用方持有 mu。
+func (s *Service) autoCandidateRankLocked(group, node string, now time.Time, maxDelay int) int {
+	if _, ok := s.manualAutoDeprioritized[group][node]; ok {
+		return maxDelay + 5
+	}
+	return s.autoRankLocked(node, now, maxDelay)
+}
+
 // rankedAutoCandidates 只在锁内取本组候选和排序值，排序与后续网络验证均在锁外进行。
 func (s *Service) rankedAutoCandidates(group string, maxDelay int) []string {
 	s.mu.RLock()
@@ -645,7 +705,7 @@ func (s *Service) rankedAutoCandidates(group string, maxDelay int) []string {
 	now := s.d.now()
 	rank := make(map[string]int, len(nodes))
 	for _, node := range nodes {
-		rank[node] = s.autoRankLocked(node, now, maxDelay)
+		rank[node] = s.autoCandidateRankLocked(group, node, now, maxDelay)
 	}
 	s.mu.RUnlock()
 	// 同延迟、未知或全部降权时，稳定排序保留从当前节点下一位开始的循环顺序。

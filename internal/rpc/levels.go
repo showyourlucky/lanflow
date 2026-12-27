@@ -47,17 +47,18 @@ var methodLevels = map[string]Level{
 	"ResolveRecovery":    LevelUI,
 
 	// ---- proxies ----
-	"SelectProxy":         LevelWrite,
-	"UnfixProxy":          LevelWrite,
-	"TestGroupDelay":      LevelRead,
-	"TestProxyDelay":      LevelRead,
-	"TestAllDelays":       LevelRead,
-	"SetMainGroup":        LevelWrite,
-	"ProxyProviders":      LevelRead,
-	"UpdateProxyProvider":     LevelWrite,
-	"UpdateAllProxyProviders": LevelWrite,
-	"HealthCheckProvider": LevelRead,
-	"IconData":            LevelRead,
+	"SelectProxy":                    LevelWrite,
+	"SetAutoSwitchNodeDeprioritized": LevelWrite,
+	"UnfixProxy":                     LevelWrite,
+	"TestGroupDelay":                 LevelRead,
+	"TestProxyDelay":                 LevelRead,
+	"TestAllDelays":                  LevelRead,
+	"SetMainGroup":                   LevelWrite,
+	"ProxyProviders":                 LevelRead,
+	"UpdateProxyProvider":            LevelWrite,
+	"UpdateAllProxyProviders":        LevelWrite,
+	"HealthCheckProvider":            LevelRead,
+	"IconData":                       LevelRead,
 
 	// ---- UI state ----
 	"UIState":       LevelUI,
@@ -101,11 +102,11 @@ var methodLevels = map[string]Level{
 	"ResetTrafficStats":  LevelDanger,
 
 	// ---- rules ----
-	"SaveCustomRule":     LevelWrite,
-	"DeleteCustomRule":   LevelWrite,
-	"MoveCustomRule":     LevelWrite,
-	"SetRuleDisabled":    LevelWrite,
-	"TestRule":           LevelRead,
+	"SaveCustomRule":         LevelWrite,
+	"DeleteCustomRule":       LevelWrite,
+	"MoveCustomRule":         LevelWrite,
+	"SetRuleDisabled":        LevelWrite,
+	"TestRule":               LevelRead,
 	"UpdateRuleProvider":     LevelWrite,
 	"UpdateAllRuleProviders": LevelWrite,
 
@@ -199,10 +200,10 @@ var methodLevels = map[string]Level{
 	"TestMirrors": LevelRead,
 
 	// ---- WebDAV backup ----
-	"WebDAVInfo":                  LevelRead,
-	"SetWebDAVPassword":           LevelDanger,
-	"SetWebDAVBackupPassphrase":   LevelUI,
-	"HasWebDAVBackupPassphrase":   LevelRead,
+	"WebDAVInfo":                LevelRead,
+	"SetWebDAVPassword":         LevelDanger,
+	"SetWebDAVBackupPassphrase": LevelUI,
+	"HasWebDAVBackupPassphrase": LevelRead,
 	// Testing and listing sign in with the stored password and confirm
 	// the server for automatic backups (webdavClient): to a server that
 	// arrived through sync or an import they would send the password.

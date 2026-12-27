@@ -469,7 +469,7 @@ func (s *Service) orderedAutoCandidates(ctx context.Context, group, probeNode st
 	now := s.autoNow()
 	baseRank := make(map[string]int, len(nodes))
 	for _, node := range nodes {
-		baseRank[node] = s.autoRankLocked(node, now, cfg.SlowDelayMs)
+		baseRank[node] = s.autoCandidateRankLocked(group, node, now, cfg.SlowDelayMs)
 	}
 	s.mu.RUnlock()
 	slices.SortStableFunc(nodes, func(a, b string) int { return cmp.Compare(baseRank[a], baseRank[b]) })
@@ -992,7 +992,9 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 	res := targetDiffResult{status: i18n.T("监测中")}
 	s.mu.RLock()
 	validNow := ctx.Err() == nil && s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen)
-	deadCooling := validNow && len(r.deadTargets) > 0 && r.deadTargetCooling(s.autoNow(), dispatch.target)
+	now := s.autoNow()
+	deadCooling := validNow && len(r.deadTargets) > 0 && r.deadTargetCooling(now, dispatch.target)
+	currentCooling := validNow && r.targetFailureCooling(now, probeNode, dispatch.target)
 	s.mu.RUnlock()
 	if !validNow {
 		res.stale = ctx.Err() == nil
@@ -1003,7 +1005,11 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 		res.currentReachable = true
 		return res
 	}
-	reachable, skipped, err := s.autoTargetCheck(ctx, probeNode, dispatch.target, cfg)
+	reachable, skipped := false, false
+	var err error
+	if !currentCooling {
+		reachable, skipped, err = s.autoTargetCheck(ctx, probeNode, dispatch.target, cfg)
+	}
 	if err != nil {
 		res.retrySoon = errors.Is(err, errAutoProbeBusy)
 		res.abortedErr = !res.retrySoon
@@ -1016,8 +1022,22 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 		return res
 	}
 	if skipped || reachable {
+		if reachable {
+			s.mu.Lock()
+			if s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen) {
+				r.clearTargetFailure(probeNode, dispatch.target)
+			}
+			s.mu.Unlock()
+		}
 		res.currentReachable = true
 		return res
+	}
+	if !currentCooling {
+		s.mu.Lock()
+		if s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen) {
+			r.recordTargetFailure(s.autoNow(), probeNode, dispatch.target)
+		}
+		s.mu.Unlock()
 	}
 	reason := i18n.Tf("无法访问目标 %s", dispatch.target)
 	checked := 0
@@ -1049,6 +1069,12 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 			continue
 		}
 		checked++
+		s.mu.RLock()
+		targetCooling := r.targetFailureCooling(s.autoNow(), node, dispatch.target)
+		s.mu.RUnlock()
+		if targetCooling {
+			continue
+		}
 		targetOK, targetSkipped, targetErr := s.autoTargetCheck(ctx, node, dispatch.target, cfg)
 		if targetErr != nil {
 			res.retrySoon = errors.Is(targetErr, errAutoProbeBusy)
@@ -1059,8 +1085,20 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 			return res
 		}
 		if targetSkipped || !targetOK {
+			if !targetSkipped {
+				s.mu.Lock()
+				if s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen) {
+					r.recordTargetFailure(s.autoNow(), node, dispatch.target)
+				}
+				s.mu.Unlock()
+			}
 			continue
 		}
+		s.mu.Lock()
+		if s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen) {
+			r.clearTargetFailure(node, dispatch.target)
+		}
+		s.mu.Unlock()
 		if err := s.autoCommit(group, node, probeNode, r, cfg, false, dispatch.lowGen); err != nil {
 			if errors.Is(err, errAutoStale) {
 				res.stale = true
@@ -1193,6 +1231,24 @@ func probeTargetVia(ctx context.Context, port int, target string) (int, error) {
 				return -1, ctx.Err()
 			}
 			return -1, nil
+		}
+		// HTTPS 的 TLS 握手成功后还需收到无副作用 HEAD 的 HTTP 响应；非 HTTP TLS 服务只验证握手。
+		if slices.Contains([]string{"443", "8443", "2053", "2083", "2087", "2096", "9443"}, dstPort) {
+			head := fmt.Sprintf("HEAD / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", target)
+			if _, err := tlsConn.Write([]byte(head)); err != nil {
+				if ctx.Err() != nil {
+					return -1, ctx.Err()
+				}
+				return -1, nil
+			}
+			tlsResp, err := http.ReadResponse(bufio.NewReader(tlsConn), &http.Request{Method: http.MethodHead})
+			if err != nil {
+				if ctx.Err() != nil {
+					return -1, ctx.Err()
+				}
+				return -1, nil
+			}
+			_ = tlsResp.Body.Close()
 		}
 	case "80", "8080", "8880", "2052", "2082", "2086", "2095":
 		// 仅对域名目标发只读 HEAD 检查端到端连通，纯 IP（如 MTProto 等非 HTTP 协议）止步于 CONNECT。

@@ -1244,3 +1244,32 @@ func TestAutoSwitchTagStatusAndKind(t *testing.T) {
 		t.Fatalf("代理页应渲染橙色告警态「自动切换」标签，实际 tags=%v texts=%q", rec.tags, tt.Texts())
 	}
 }
+
+// TestAutoSwitchDeprioritizeContextMenu 验证启用自动切换的节点可从右键菜单执行进程内降权。
+func TestAutoSwitchDeprioritizeContextMenu(t *testing.T) {
+	api := fake.NewInstant()
+	settings := api.Settings()
+	for _, group := range api.Proxies().Groups {
+		settings.AutoSwitch.Groups = append(settings.AutoSwitch.Groups, group.Name)
+	}
+	if err := api.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	_ = api.SaveUIState(model.UIState{OpenGroups: map[string]bool{"节点选择": true}})
+	e, toasts := testEnv(api)
+	p := New(e)
+	tt := ui.NewTester(p.View, 900, 700)
+
+	if err := tt.RightClick("香港 01"); err != nil {
+		t.Fatalf("右键节点失败：%v", err)
+	}
+	if !slices.Contains(tt.Menu(), "降权至重启") {
+		t.Fatalf("自动切换组节点缺少降权菜单：%q", tt.Menu())
+	}
+	if err := tt.ChooseMenuItem("降权至重启"); err != nil {
+		t.Fatalf("选择降权菜单失败：%v", err)
+	}
+	if len(*toasts) == 0 || (*toasts)[len(*toasts)-1] != "已降权至重启" {
+		t.Fatalf("降权成功提示不正确：%v", *toasts)
+	}
+}
