@@ -4820,3 +4820,77 @@ func TestAutoDownloadZeroBytesDoesNotEarlyStopAsValidSample(t *testing.T) {
 		t.Fatalf("零字节正文阻塞不应在 4 秒早停窗口被提前取消，实际耗时 %v", elapsed)
 	}
 }
+
+// 守门（R2-B2-01）：延迟劣化择优切换对候选节点执行目标探测成功并切换后，
+// 必须清除该候选节点对应的旧节点-目标失败冷却，确保后续同目标差分会重新探测当前节点而不误切。
+func TestAutoSwitchDegradedSwitchClearsTargetFailureCooling(t *testing.T) {
+	h, cfg, r := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(204)
+	})
+	now := time.Unix(24000, 0)
+	h.s.d.now = func() time.Time { return now }
+
+	// 预置候选节点「东京 03」对目标 degraded.example:443 存在未过期的失败冷却。
+	h.s.mu.Lock()
+	r.node = "香港 01"
+	r.probeNode = "香港 01"
+	r.busy = true
+	r.recordTargetFailure(now, "东京 03", "degraded.example:443")
+	h.s.mu.Unlock()
+
+	var targetProbeCalls atomic.Int32
+	var probedTokyoAfterSwitch atomic.Int32
+	switchedPhase := atomic.Bool{}
+	h.s.d.autoTargetProbe = func(_ context.Context, _ int, _ string) (int, error) {
+		targetProbeCalls.Add(1)
+		h.ctrl.mu.Lock()
+		node := h.ctrl.proxies[probeGroup].Now
+		h.ctrl.mu.Unlock()
+		if switchedPhase.Load() && node == "东京 03" {
+			probedTokyoAfterSwitch.Add(1)
+		}
+		return 20, nil
+	}
+
+	_, retrySoon, stale, switched := h.s.autoTryDegradedSwitch(
+		context.Background(),
+		"自动选择",
+		"香港 01",
+		"香港 01",
+		900,
+		r,
+		cfg,
+		autoCheckDispatch{
+			probeNode: "香港 01",
+			target:    "degraded.example:443",
+		},
+	)
+	if retrySoon || stale || !switched {
+		t.Fatalf("延迟劣化择优应成功切换至更优候选：retrySoon=%v stale=%v switched=%v", retrySoon, stale, switched)
+	}
+	h.ctrl.mu.Lock()
+	got := h.ctrl.proxies["自动选择"]
+	h.ctrl.mu.Unlock()
+	if got.Now != "东京 03" || got.Fixed != "东京 03" {
+		t.Fatalf("应切换至「东京 03」，实际：%+v", got)
+	}
+	h.s.mu.RLock()
+	stillCooling := r.targetFailureCooling(now.Add(time.Minute), "东京 03", "degraded.example:443")
+	h.s.mu.RUnlock()
+	if stillCooling {
+		t.Fatal("降级择优目标探测成功切换后必须清除「东京 03」对应的 targetFailures 冷却记录")
+	}
+
+	// 冷却有效期内同一目标再次触发差分时，应真实探测当前节点「东京 03」并保留当前节点，不得跳过或误切。
+	switchedPhase.Store(true)
+	res := h.s.autoRunTargetDiff(context.Background(), "自动选择", "东京 03", "东京 03", r, cfg, autoCheckDispatch{
+		probeNode: "东京 03",
+		target:    "degraded.example:443",
+	})
+	if probedTokyoAfterSwitch.Load() == 0 {
+		t.Fatal("切换后再次触发同目标差分时，必须重新探测当前节点「东京 03」")
+	}
+	if res.switched || !res.currentReachable {
+		t.Fatalf("当前节点「东京 03」可达时应保留当前节点，实际：%+v", res)
+	}
+}

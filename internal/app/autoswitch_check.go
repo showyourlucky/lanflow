@@ -645,6 +645,15 @@ func (s *Service) autoTryDegradedSwitch(ctx context.Context, group, oldNode, pro
 			if !targetSkipped && !targetOK {
 				continue
 			}
+			if !targetSkipped && targetOK {
+				// 候选节点实际探测该目标成功，在锁内复核任务有效后清除对应的旧节点-目标失败冷却，
+				// 避免切到该节点后后续目标差分误跳过当前节点探测。
+				s.mu.Lock()
+				if s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen) {
+					r.clearTargetFailure(node, dispatch.target)
+				}
+				s.mu.Unlock()
+			}
 		}
 		reason := i18n.T("响应延迟明显劣化，已切至更优节点")
 		if err := s.autoCommit(group, node, probeNode, r, cfg, false, dispatch.lowGen); err != nil {
