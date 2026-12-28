@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -97,6 +98,45 @@ func (t *androidTunnel) Binary() (string, error) {
 		return "", fmt.Errorf("%w: %s!/%s", core.ErrNotFound, apk, coreInAPK)
 	}
 	return apk + "!/" + coreInAPK, nil
+}
+
+var _ Permission = (*androidTunnel)(nil)
+
+// VPNState is never VPNOff: another app's VPN gives way as ours starts.
+func (t *androidTunnel) VPNState(ctx context.Context) (VPNState, error) {
+	v, err := vpn()
+	if err != nil {
+		return VPNMissing, err
+	}
+	st, err := v.Permission(ctx)
+	if err != nil {
+		return VPNMissing, err
+	}
+	switch st {
+	case "allowed":
+		return VPNReady, nil
+	case "restricted":
+		return VPNForbidden, nil
+	}
+	return VPNMissing, nil
+}
+
+func (t *androidTunnel) AskVPN(ctx context.Context) (bool, error) {
+	v, err := vpn()
+	if err != nil {
+		return false, err
+	}
+	return v.Prepare(context.WithoutCancel(ctx))
+}
+
+func (t *androidTunnel) EnableVPN(context.Context) error { return nil }
+
+func (t *androidTunnel) OpenVPNSettings(ctx context.Context) error {
+	v, err := vpn()
+	if err != nil {
+		return err
+	}
+	return v.OpenVPNSettings(ctx)
 }
 
 func fileExists(p string) bool {
@@ -230,7 +270,6 @@ type vpnRunner struct {
 const stopGrace = 5 * time.Second
 
 var (
-	errVPNDenied  = i18n.Error("未获得建立 VPN 的许可")
 	errVPNRevoked = i18n.Error("VPN 已被关闭（系统设置或其他 VPN 接管）")
 	errVPNEnded   = i18n.Error("系统结束了 VPN 服务")
 )
@@ -241,6 +280,11 @@ func (r *vpnRunner) StageConfig(_ context.Context, spec core.Spec) (string, erro
 	path, _, err := stage(spec)
 	return path, err
 }
+
+var _ core.TUNKeeper = (*vpnRunner)(nil)
+
+// KeepsTUN implements core.TUNKeeper.
+func (r *vpnRunner) KeepsTUN(runs, next []byte) bool { return keepsFD(runs, next) }
 
 func stage(spec core.Spec) (string, FDInterface, error) {
 	src, err := os.ReadFile(spec.Config)
@@ -282,12 +326,12 @@ func (r *vpnRunner) Start(ctx context.Context, spec core.Spec) (err error) {
 	if err != nil {
 		return err
 	}
-	ok, err := v.Prepare(ctx)
+	ok, err := v.Ready(ctx)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		return errVPNDenied
+		return core.ErrVPNMissing
 	}
 
 	// Watch the VPN before it is up: an event that came before the watch
@@ -520,25 +564,20 @@ func (t *androidTunnel) UpdateNotification(st NotificationStats) {
 		return
 	}
 	modeLabel := modeName(st.Mode)
-	title := i18n.Tf("澜流 · %s", modeLabel)
+	title := modeLabel
 	if st.Node != "" && st.Mode != model.ModeDirect {
-		title = fmt.Sprintf("%s · %s", title, st.Node)
+		title = st.Node + " · " + modeLabel
 	}
-	text := i18n.T("VPN 运行中")
+	text := ""
 	if st.ShowSpeed {
 		text = i18n.Tf("代理 ↑%s ↓%s\n直连 ↑%s ↓%s",
 			fmtSpeed(st.ProxyUp), fmtSpeed(st.ProxyDown),
 			fmtSpeed(st.DirectUp), fmtSpeed(st.DirectDown))
 	}
-	sub := ""
-	if st.Connections > 0 {
-		sub = i18n.Tn(st.Connections, "%d 个连接", st.Connections)
-	}
 	_ = v.UpdateNotification(android.NotifyStats{
 		Title:     title,
 		Text:      text,
-		SubText:   sub,
-		ShowSpeed: st.ShowSpeed,
+		Locked:    i18n.T("VPN 已连接"),
 		StopLabel: i18n.T("停止"),
 		ModeLabel: i18n.Tf("模式：%s", modeLabel),
 	})
@@ -624,6 +663,22 @@ func (t *androidTunnel) BatteryStatus(ctx context.Context) (model.AndroidBattery
 	}, nil
 }
 
+var notifications = sync.OnceValues(android.NewNotifications)
+
+// ChannelsOff implements AndroidHost.
+func (t *androidTunnel) ChannelsOff(ctx context.Context) (off model.AndroidChannels, err error) {
+	n, err := notifications()
+	if err != nil {
+		return off, err
+	}
+	ids, err := n.Blocked(ctx)
+	return model.AndroidChannels{
+		ConnOff:   slices.Contains(ids, android.ChannelConn),
+		SubsOff:   slices.Contains(ids, android.ChannelSubs),
+		StatusOff: slices.Contains(ids, android.ChannelStatus),
+	}, err
+}
+
 // RequestIgnoreBatteryOptimizations asks Android to exempt Lanflow from battery optimization.
 func (t *androidTunnel) RequestIgnoreBatteryOptimizations(ctx context.Context) error {
 	v, err := vpn()
@@ -696,7 +751,7 @@ func (t *androidTunnel) UpdateExternalState(st ExternalState) {
 		UpSpeed:     fmtSpeed(st.Up),
 		DownSpeed:   fmtSpeed(st.Down),
 		Appearance:  app,
-		Title:       i18n.T("澜流 Lanflow"),
+		Title:       "Lanflow",
 		ToggleLabel: toggleLabel,
 		IdleHint:    i18n.T("点击按钮开启代理"),
 	})
@@ -719,7 +774,7 @@ func mapInstallAPKError(err error) error {
 	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "ERR_PERMISSION_DENIED"):
-		return i18n.Error("尚未授予「安装未知应用」权限，请在系统设置中允许后再次点击安装")
+		return ErrInstallPermission
 	case strings.Contains(msg, "ERR_SIGNATURE_MISMATCH"):
 		return i18n.Error("安装包签名与当前版本不一致，无法直接覆盖更新；请先备份设置后卸载重装")
 	case strings.Contains(msg, "ERR_PACKAGE_MISMATCH"):

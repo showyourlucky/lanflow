@@ -2,6 +2,7 @@ package profile
 
 import (
 	"context"
+	"errors"
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
@@ -138,13 +139,13 @@ func TestFetchTimeout(t *testing.T) {
 	defer srv.Close()
 	client := &http.Client{Timeout: 100 * time.Millisecond}
 	_, err := Fetch(context.Background(), client, srv.URL, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "下载超时") {
+	if !errors.Is(err, ErrTimeout) || !strings.HasPrefix(err.Error(), "下载超时") {
 		t.Fatalf("client timeout: got %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	_, err = Fetch(ctx, srv.Client(), srv.URL, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "下载超时") {
+	if !errors.Is(err, ErrTimeout) || !strings.HasPrefix(err.Error(), "下载超时") {
 		t.Fatalf("context timeout: got %v", err)
 	}
 }
@@ -264,7 +265,7 @@ func TestFetchAndOverrideBlockMetadataTargets(t *testing.T) {
 		if _, err := Fetch(context.Background(), nil, u, ""); err == nil || !strings.HasPrefix(err.Error(), "订阅链接无效") {
 			t.Errorf("Fetch(%q): got %v, want 订阅链接无效 error", u, err)
 		}
-		if _, err := FetchOverride(context.Background(), nil, u); err == nil || !strings.HasPrefix(err.Error(), "覆写链接无效") {
+		if _, _, err := FetchOverride(context.Background(), nil, u); err == nil || !strings.HasPrefix(err.Error(), "覆写链接无效") {
 			t.Errorf("FetchOverride(%q): got %v, want 覆写链接无效 error", u, err)
 		}
 	}
@@ -277,7 +278,7 @@ func TestFetchAndOverrideBlockMetadataTargets(t *testing.T) {
 	if _, err := Fetch(context.Background(), nil, srv.URL, ""); err == nil || !strings.Contains(err.Error(), "安全策略拦截") {
 		t.Fatalf("Fetch redirect to metadata: got %v, want 安全策略拦截", err)
 	}
-	if _, err := FetchOverride(context.Background(), nil, srv.URL); err == nil || !strings.Contains(err.Error(), "安全策略拦截") {
+	if _, _, err := FetchOverride(context.Background(), nil, srv.URL); err == nil || !strings.Contains(err.Error(), "安全策略拦截") {
 		t.Fatalf("FetchOverride redirect to metadata: got %v, want 安全策略拦截", err)
 	}
 }

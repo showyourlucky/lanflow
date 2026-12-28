@@ -188,12 +188,10 @@ func (e *e2eEnv) newService(t *testing.T) (*Service, model.Settings) {
 		}
 	})
 	set := s.Settings()
-	set.CorePath, set.MixedPort, set.ProbeExits, set.DisableUpdateCheck = filepath.Join(e.res, "mihomo"), freePort(t), false, true
+	set.CorePath, set.ProbeExits, set.DisableUpdateCheck = filepath.Join(e.res, "mihomo"), false, true
 	set.TUN, set.Mode, set.AutoSystemProxy, set.DisconnectOnSwitch = false, model.ModeRule, false, false
 	set.DNS = e2eDNS()
-	if err := s.SaveSettings(set); err != nil {
-		t.Fatal(err)
-	}
+	saveWithFreePort(t, s, &set)
 	if subs := s.Subscriptions(); len(subs) > 0 {
 		if err := s.UseSubscription(subs[0].ID); err != nil {
 			t.Fatal(err)
@@ -1163,7 +1161,7 @@ func TestLiveLeaks(t *testing.T) {
 		// exit" and "real address" are one and the same: undecidable here.
 		e2eReport(t, "leak/sysproxy/leakcheck-webrtc-matches-capture", "INFO", "inconclusive in this environment (fleet egress == VM egress "+mapped+"): "+rtcEv)
 	} else {
-		e2eCheck(t, "leak/sysproxy/leakcheck-webrtc-matches-capture", (stunBypass && stunAnswered && rtc == model.LeakWarn) || (!stunAnswered && rtc == model.LeakOK), rtcEv)
+		e2eCheck(t, "leak/sysproxy/leakcheck-webrtc-matches-capture", (stunBypass && stunAnswered && rtc == model.LeakWarn) || (!stunAnswered && rtc == model.LeakUnknown), rtcEv)
 	}
 	dnsItem := leakStatus(s, "DNS")
 	e2eCheck(t, "leak/sysproxy/leakcheck-dns-matches-capture", dnsBypass && dnsItem != model.LeakOK, fmt.Sprintf("capture: app DNS bypassing=%v; leak check DNS=%s (%s)", dnsBypass, dnsItem, leakSummary(s, "DNS")))

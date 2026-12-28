@@ -1,11 +1,14 @@
 package subs
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/egoist/mygo/ui"
 
@@ -20,7 +23,7 @@ import (
 // with source cards and templates, an advanced mode with every section),
 // on the right the 预览 of the generated profile (a visualisation or the
 // YAML). aggregate_left.go, aggregate_right.go and aggregate_dialogs.go
-// draw the parts.
+// draw the parts; aggregate_phone.go draws the same editor on a phone.
 
 // Source kinds, in the order of a card's kind icons.
 var aggKinds = []string{model.AggSourceURL, model.AggSourceYAML, model.AggSourceLinks, model.AggSourceSub}
@@ -49,7 +52,8 @@ type aggSrcForm struct {
 	url     string
 	yaml    string
 	links   string
-	sub     string // the chosen subscription's label (subChoices)
+	sub     string // the ID of the subscription read from; kept when it is gone
+	subAuto bool   // sub is the first choice, not one the user made
 	prefix  string
 	enabled bool
 	height  float32 // of the card's text area, as dragged; 0 = by its lines
@@ -88,14 +92,20 @@ type aggEditor struct {
 	ruleValue  string
 	ruleTarget string
 	ruleNoRes  bool
+	ruleErr    string // why the rule of ruleErrOf was not added (ruleWrong)
+	ruleErrOf  string
 
 	dlg aggDialogs
 
 	templates []model.AggregateTemplate // 我的模板
-	tplErr    string
+	// tplGone are the IDs of the templates whose deletion is done, which a
+	// list read before still has. It outlives the editor.
+	tplGone *sync.Map
+	tplErr  string
 
 	saving     bool
-	err        string
+	err        string // why the form errOf was not built or saved (wrong)
+	errOf      string
 	previewing bool
 	preview    *model.AggregatePreview
 	previewOf  model.AggregateSpec // the spec the preview was built from
@@ -103,24 +113,48 @@ type aggEditor struct {
 	view       int // aggViewYAML / aggViewGraph
 	groupOpen  map[string]bool
 	memberQ    map[string]string // the search in an opened group's members, by group
+
+	// opened is what the form held when it was filled (contents), to tell
+	// unsaved changes; phone is what only the phone's drawing keeps.
+	opened string
+	phone  aggPhone
 }
 
 // openAggregate opens the editor: a new aggregate subscription when sub
-// is nil, else the stored one (its spec is read in the background).
+// is nil, else the stored one, once its sources can be read.
 func (p *Page) openAggregate(sub *model.Subscription) {
+	if sub == nil {
+		p.showAggregate(nil)
+		return
+	}
+	s := *sub
+	show := func() { p.showAggregate(&s) } // lost, it says what to do instead
+	p.e.Reading("aggregate:"+s.ID, func(u model.Unreadable) bool { return isAmong(u.Aggregates, s.ID) }, show, show)
+}
+
+// showAggregate opens the editor; a stored spec is read in the background.
+func (p *Page) showAggregate(sub *model.Subscription) {
 	d := &p.agg
-	*d = aggEditor{open: true, session: d.session + 1, use: !p.e.API.Status().HasSubscriptions, view: aggViewGraph,
+	gone := d.tplGone
+	if gone == nil {
+		gone = &sync.Map{}
+	}
+	*d = aggEditor{open: true, tplGone: gone, session: d.session + 1, use: !p.e.API.Status().HasSubscriptions, view: aggViewGraph,
 		sections: map[string]bool{"sources": true, "nodes": true, "groups": true}, cats: map[string]bool{profile.AggCatCore: true},
 		groupOpen: map[string]bool{}, memberQ: map[string]string{}, ruleType: model.AggRuleDomainSuffix}
 	p.loadTemplates()
 	if sub == nil {
 		d.name = i18n.T("聚合订阅")
 		d.auto = autoIndex(12)
-		d.fillSpec(profile.DefaultAggregateSpec(), nil)
+		d.fillSpec(profile.SettleAggregateLang(profile.DefaultAggregateSpec(), nil))
+		if d.spec.Lang == "" {
+			d.spec.Lang = i18n.ZH // said, as the interface's may change from here on
+		}
 		// One card of each kind to fill in; the empty ones are left out.
 		d.addSource(model.AggSourceURL)
 		d.addSource(model.AggSourceYAML)
 		d.addSource(model.AggSourceLinks)
+		d.opened = d.contents()
 		return
 	}
 	s := *sub
@@ -138,10 +172,11 @@ func (p *Page) openAggregate(sub *model.Subscription) {
 		p.agg.loading = false
 		if err != nil {
 			p.agg.open = false
-			p.e.Toast(err.Error(), true)
+			p.e.Failed(i18n.Tf("没能打开「%s」", s.Name), err)
 			return
 		}
-		p.agg.fillSpec(spec, p.e.API.Subscriptions())
+		p.agg.fillSpec(spec)
+		p.agg.opened = p.agg.contents()
 		// A stored subscription opens on the advanced mode when it uses
 		// more than a template gives.
 		if p.agg.spec.Template == "" || len(p.agg.spec.Rules) > 0 || len(p.agg.spec.Relays) > 0 {
@@ -168,22 +203,65 @@ func (p *Page) loadTemplates() {
 	})
 }
 
+// templateKey names a template whose deletion can be taken back.
+func templateKey(id string) string { return "aggtpl:" + id }
+
+// myTemplates are the user's templates without the deleted ones.
+func (p *Page) myTemplates() []model.AggregateTemplate {
+	d := &p.agg
+	out := make([]model.AggregateTemplate, 0, len(d.templates))
+	for _, t := range d.templates {
+		if _, gone := d.tplGone.Load(t.ID); !gone && !p.e.Undoing(templateKey(t.ID)) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// deleteTemplate deletes a template, which 撤销 brings back.
+func (p *Page) deleteTemplate(t model.AggregateTemplate) {
+	gone := p.agg.tplGone
+	p.e.Undoable(env.Undo{
+		Key:   templateKey(t.ID),
+		Title: i18n.Tf("已删除「%s」", t.Name),
+		Commit: func() error {
+			err := p.e.API.DeleteAggregateTemplate(t.ID)
+			if err == nil {
+				gone.Store(t.ID, true)
+			}
+			return err
+		},
+	})
+}
+
+// leaveEditor closes the editor, asking first when there are unsaved
+// changes.
+func (p *Page) leaveEditor() {
+	d := &p.agg
+	switch {
+	case d.saving:
+	case d.loading || d.contents() == d.opened:
+		d.open = false
+	default:
+		session := d.session
+		p.e.ConfirmDiscard("", "", func() {
+			if p.agg.session == session {
+				p.agg.open = false
+			}
+		})
+	}
+}
+
 // fillSpec loads a stored spec into the form.
-func (d *aggEditor) fillSpec(spec model.AggregateSpec, subs []model.Subscription) {
+func (d *aggEditor) fillSpec(spec model.AggregateSpec) {
 	spec = profile.UpgradeAggregateSpec(spec).Clone()
-	labels := subChoices(subs, d.id)
 	d.sources = nil
 	for _, src := range spec.Sources {
-		f := aggSrcForm{uid: d.nextUID, id: src.ID, name: src.Name, url: src.URL, yaml: src.YAML, links: src.Links, prefix: src.Prefix, enabled: !src.Disabled}
+		f := aggSrcForm{uid: d.nextUID, id: src.ID, name: src.Name, url: src.URL, yaml: src.YAML, links: src.Links, sub: src.SubID, prefix: src.Prefix, enabled: !src.Disabled}
 		d.nextUID++
 		for i, k := range aggKinds {
 			if k == src.Kind {
 				f.kind = i
-			}
-		}
-		for _, l := range labels {
-			if l.id == src.SubID {
-				f.sub = l.label
 			}
 		}
 		d.sources = append(d.sources, f)
@@ -208,16 +286,34 @@ func (d *aggEditor) addSource(kind string) {
 	d.sources = append(d.sources, f)
 }
 
+// moveSource moves the source at i one place up (dir -1) or down (+1).
+func (d *aggEditor) moveSource(i, dir int) {
+	if j := i + dir; i >= 0 && i < len(d.sources) && j >= 0 && j < len(d.sources) {
+		d.sources[i], d.sources[j] = d.sources[j], d.sources[i]
+	}
+}
+
+func (d *aggEditor) removeSource(i int) {
+	d.sources = append(d.sources[:i:i], d.sources[i+1:]...)
+}
+
+// openSource opens the source at i in the large editor (展开编辑).
+func (d *aggEditor) openSource(i int) {
+	d.dlg.src, d.dlg.srcOpen = i, true
+}
+
 // subChoice is a subscription a source can read from.
 type subChoice struct{ id, label string }
 
 // subChoices are the subscriptions an aggregate can use as a source: not
-// itself and not another aggregate. Names that repeat get their ID.
+// itself and not another aggregate. Names that repeat get their ID, so no
+// two labels are the same.
 func subChoices(subs []model.Subscription, self string) []subChoice {
 	count := map[string]int{}
 	for _, s := range subs {
 		count[s.Name]++
 	}
+	used := map[string]bool{}
 	var out []subChoice
 	for _, s := range subs {
 		if s.ID == self || s.Source == model.SourceAggregate {
@@ -227,15 +323,36 @@ func subChoices(subs []model.Subscription, self string) []subChoice {
 		if count[s.Name] > 1 {
 			label = fmt.Sprintf("%s (%s)", s.Name, s.ID)
 		}
+		for used[label] { // a name that looks like another's label
+			label = fmt.Sprintf("%s (%s)", label, s.ID)
+		}
+		used[label] = true
 		out = append(out, subChoice{s.ID, label})
 	}
 	return out
 }
 
+func subLabels(choices []subChoice) []string {
+	out := make([]string, len(choices))
+	for i, l := range choices {
+		out[i] = l.label
+	}
+	return out
+}
+
+// subIndex is the position among choices of the subscription the source
+// reads from. A source without one gets the first; one whose subscription
+// was deleted keeps its ID and gives -1.
+func (f *aggSrcForm) subIndex(choices []subChoice) int {
+	if f.sub == "" && len(choices) > 0 {
+		f.sub, f.subAuto = choices[0].id, true
+	}
+	return slices.IndexFunc(choices, func(l subChoice) bool { return l.id == f.sub })
+}
+
 // fullSpec builds the spec the form describes. Source cards left empty
 // are not part of it.
-func (d *aggEditor) fullSpec(subs []model.Subscription) model.AggregateSpec {
-	labels := subChoices(subs, d.id)
+func (d *aggEditor) fullSpec() model.AggregateSpec {
 	spec := d.spec.Clone()
 	spec.Version = model.AggregateSpecVersion
 	spec.Include, spec.Exclude = strings.TrimSpace(spec.Include), strings.TrimSpace(spec.Exclude)
@@ -250,11 +367,7 @@ func (d *aggEditor) fullSpec(subs []model.Subscription) model.AggregateSpec {
 		case model.AggSourceLinks:
 			src.Links = strings.TrimSpace(f.links)
 		case model.AggSourceSub:
-			for _, l := range labels {
-				if l.label == f.sub {
-					src.SubID = l.id
-				}
-			}
+			src.SubID = f.sub
 		}
 		if src.URL == "" && src.YAML == "" && src.Links == "" && src.SubID == "" {
 			continue
@@ -273,6 +386,46 @@ func (d *aggEditor) fullSpec(subs []model.Subscription) model.AggregateSpec {
 		spec.ListenBase, _ = strconv.Atoi(strings.TrimSpace(d.listen))
 	}
 	return spec
+}
+
+// contents is what saving the form would store, as text to compare: the
+// sources' IDs, which a preview gives them, are left out, and so is a new
+// source nothing was chosen or typed in, as an empty card.
+func (d *aggEditor) contents() string {
+	form := *d
+	form.sources = slices.Clone(d.sources)
+	for i := range form.sources {
+		if f := &form.sources[i]; f.subAuto && strings.TrimSpace(f.name) == "" && f.prefix == "" {
+			f.sub = ""
+		}
+	}
+	return form.filled()
+}
+
+// filled is contents with the sources nobody chose, which are saved too.
+func (d *aggEditor) filled() string {
+	spec := d.fullSpec()
+	for i := range spec.Sources {
+		spec.Sources[i].ID = ""
+	}
+	// The texts the record and the spec keep only when they are valid.
+	listen := ""
+	if d.listenOn {
+		listen = d.listen
+	}
+	b, _ := json.Marshal([]any{d.record(), spec, d.timeout, listen})
+	return string(b)
+}
+
+// fail keeps why the form as it is now was not built or saved, and wrong is
+// that until the form is changed.
+func (d *aggEditor) fail(why string) { d.err, d.errOf = why, d.filled() }
+
+func (d *aggEditor) wrong() string {
+	if d.err == "" || d.filled() != d.errOf {
+		return ""
+	}
+	return d.err
 }
 
 // nameSources gives the cards without one an ID, so a preview's reports
@@ -429,6 +582,11 @@ func (d *aggEditor) toggleMember(gv *model.AggregateGroupView, ref string) {
 	})
 }
 
+// resetMembers undoes the changes to the group's members (恢复成员).
+func (d *aggEditor) resetMembers(gv *model.AggregateGroupView) {
+	d.editMembers(gv, func(g *model.AggregateGroup) { g.Default, g.Excluded = "", nil })
+}
+
 // withoutItem is list without s, nil when nothing is left.
 func withoutItem(list []string, s string) []string {
 	var out []string
@@ -447,6 +605,31 @@ func (d *aggEditor) dropTargets(id string) {
 		if d.spec.Rules[i].Target == id {
 			d.spec.Rules[i].Target = profile.AggModSelect
 		}
+	}
+}
+
+// removeGroup removes the custom group at i.
+func (d *aggEditor) removeGroup(i int) {
+	id := d.spec.Groups[i].ID
+	d.spec.Groups = append(d.spec.Groups[:i:i], d.spec.Groups[i+1:]...)
+	d.dropTargets(id)
+	d.spec.Template = ""
+}
+
+func (d *aggEditor) removeRelay(i int) {
+	d.spec.Relays = append(d.spec.Relays[:i:i], d.spec.Relays[i+1:]...)
+}
+
+// relayMenu fills the menu of 添加中转组.
+func (d *aggEditor) relayMenu(m *ui.Menu) {
+	for _, preset := range profile.AggRelayPresets(d.spec.Lang) {
+		if env.Item(m, preset.Name).Chosen() {
+			d.spec.Relays = append(d.spec.Relays, preset)
+		}
+	}
+	m.Separator()
+	if env.Item(m, i18n.T("自定义名称")).Chosen() {
+		d.spec.Relays = append(d.spec.Relays, model.AggregateRelay{Name: profile.AggRelayName(d.spec.Lang)})
 	}
 }
 
@@ -482,12 +665,12 @@ func (d *aggEditor) applyTemplate(id string) {
 	d.spec.Template = id
 }
 
-// applyMyTemplate replaces everything but the sources with a template of
-// the user's own.
+// applyMyTemplate replaces everything but the sources and the language
+// with a template of the user's own.
 func (d *aggEditor) applyMyTemplate(t model.AggregateTemplate) {
 	spec := profile.UpgradeAggregateSpec(t.Spec).Clone()
 	spec.Sources = nil
-	spec.Hidden, spec.NodeOrder = d.spec.Hidden, d.spec.NodeOrder
+	spec.Lang, spec.Hidden, spec.NodeOrder = d.spec.Lang, d.spec.Hidden, d.spec.NodeOrder
 	spec.Template = "my:" + t.ID
 	d.spec = spec
 	d.listenOn = spec.ListenBase > 0
@@ -496,7 +679,8 @@ func (d *aggEditor) applyMyTemplate(t model.AggregateTemplate) {
 	}
 }
 
-// groupLabel is how the editor names group g.
+// groupLabel is how the editor names group g among the modules, in the
+// interface's language; in the profile it is profile.AggGroupName.
 func groupLabel(g model.AggregateGroup) string {
 	if g.Name != "" {
 		return g.Name
@@ -507,11 +691,30 @@ func groupLabel(g model.AggregateGroup) string {
 	return g.ID
 }
 
+// moduleMeta is the line under a module's name: what it covers, its group's
+// type and the number of rule sets. A description that is empty, or that says
+// no more than the name shown (Netflix in English), is left out.
+func moduleMeta(m profile.AggregateModule, g model.AggregateGroup) string {
+	var parts []string
+	name := g.Name
+	if name == "" {
+		name = i18n.T(m.Label)
+	}
+	if m.Desc != "" && i18n.T(m.Desc) != name {
+		parts = append(parts, i18n.T(m.Desc))
+	}
+	parts = append(parts, typeLabel(profile.AggGroupType(g)))
+	if n := len(profile.AggGroupRules(g)); n > 0 {
+		parts = append(parts, i18n.Tf("%d 规则集", n))
+	}
+	return strings.Join(parts, " · ")
+}
+
 // targetChoices are the targets a custom rule can have: the spec's groups,
-// DIRECT and REJECT, as labels and IDs.
+// by the names the profile has, DIRECT and REJECT, as labels and IDs.
 func (d *aggEditor) targetChoices() (labels, ids []string) {
 	for _, g := range d.spec.Groups {
-		labels, ids = append(labels, groupLabel(g)), append(ids, g.ID)
+		labels, ids = append(labels, profile.AggGroupName(g, d.spec.Lang)), append(ids, g.ID)
 	}
 	return append(labels, "DIRECT", "REJECT"), append(ids, "DIRECT", "REJECT")
 }
@@ -630,11 +833,37 @@ func (d *aggEditor) addRule(r model.AggregateRule) string {
 	return ""
 }
 
+func (d *aggEditor) removeRule(i int) {
+	d.spec.Rules = append(d.spec.Rules[:i:i], d.spec.Rules[i+1:]...)
+}
+
+// addManualRule adds the rule of the form 方法二, labels and ids being
+// targetChoices'.
+func (p *Page) addManualRule(labels, ids []string) {
+	d := &p.agg
+	r := model.AggregateRule{Type: d.ruleType, Value: d.ruleValue, Target: ids[indexOf(labels, d.ruleTarget)], NoResolve: d.ruleNoRes}
+	d.ruleErr, d.ruleErrOf = d.addRule(r), d.ruleForm()
+	if d.ruleErr == "" {
+		d.ruleValue = ""
+	}
+}
+
+// ruleForm is what the form 方法二 has of a rule, and ruleWrong what is wrong with
+// that, until it is changed.
+func (d *aggEditor) ruleForm() string { return d.ruleType + "," + d.ruleValue }
+
+func (d *aggEditor) ruleWrong() string {
+	if d.ruleForm() != d.ruleErrOf {
+		return ""
+	}
+	return d.ruleErr
+}
+
 // ---- preview and save ----
 
 // previewStale reports whether the form changed since the preview.
-func (d *aggEditor) previewStale(subs []model.Subscription) bool {
-	return d.preview != nil && !reflect.DeepEqual(d.previewOf, d.fullSpec(subs))
+func (d *aggEditor) previewStale() bool {
+	return d.preview != nil && !reflect.DeepEqual(d.previewOf, d.fullSpec())
 }
 
 // sourceReport is the preview's report on the source with id, nil if none.
@@ -673,12 +902,12 @@ func aggSourceDesc(src model.AggregateSource, subs []model.Subscription) string 
 }
 
 // previewAggregate builds the profile in the background.
-func (p *Page) previewAggregate(subs []model.Subscription) {
+func (p *Page) previewAggregate() {
 	d := &p.agg
 	d.nameSources()
-	spec := d.fullSpec(subs)
+	spec := d.fullSpec()
 	if msg := d.check(spec); msg != "" {
-		d.err = msg
+		d.fail(msg)
 		return
 	}
 	d.err, d.previewing = "", true
@@ -706,36 +935,63 @@ func (p *Page) previewAggregate(subs []model.Subscription) {
 }
 
 // saveAggregate builds, checks and stores the subscription; the editor
-// closes when it worked.
-func (p *Page) saveAggregate(subs []model.Subscription) {
+// closes when it worked. The list then shows that, and the editor why it did
+// not: a notification only tells what is out of sight.
+func (p *Page) saveAggregate() {
 	d := &p.agg
-	spec := d.fullSpec(subs)
+	spec := d.fullSpec()
 	if msg := d.check(spec); msg != "" {
-		d.err = msg
+		d.fail(msg)
 		return
 	}
-	d.err, d.saving = "", true
+	p.e.FlushUndo()
+	d.err = ""
 	rec, use, session := d.record(), d.use && d.id == "", d.session
+	failed := i18n.Tf("「%s」没有保存", rec.Name)
+	if rec.ID != "" { // it may be stored, and the core refuse it
+		failed = i18n.Tf("「%s」的修改没有生效", rec.Name)
+	}
 	var saved model.Subscription
-	p.e.Then(func() (err error) {
-		saved, err = p.e.API.SaveAggregate(rec, spec, use)
+	var startErr error
+	p.e.WithKey(env.KeyWork{Name: "save-aggregate:" + strconv.Itoa(session), Do: func() (err error) {
+		before := p.e.API.Status()
+		if saved, err = p.e.API.SaveAggregate(rec, spec, use); err == nil {
+			startErr = coreNotStarted(p.e.API, before, saved.ID)
+		}
 		return err
-	}, func(err error) {
-		if p.agg.session != session {
-			return
+	}, Busy: func(on bool) {
+		if p.agg.session == session {
+			p.agg.saving = on
 		}
-		p.agg.saving = false
-		if err != nil {
-			p.agg.err = err.Error()
-			return
+	}, Done: func(err error) {
+		d := &p.agg
+		same := d.session == session // else another is being edited by now
+		if same {
+			if err != nil {
+				d.fail(err.Error())
+			} else {
+				d.open = false
+			}
 		}
-		p.agg.open = false
-		p.e.Toast(i18n.Tf("已导入澜流：「%s」", saved.Name), false)
-	})
+		switch {
+		case err != nil:
+			if !same || !p.shown || d.dlg.open() || d.phone.picking { // the editor's own is not in sight
+				p.e.Failed(failed, err)
+			}
+		case startErr != nil:
+			p.e.Note(importedNotStarted(saved.Name, startErr))
+		case !p.shown:
+			p.e.Toast(i18n.Tf("已保存「%s」", saved.Name), false)
+		}
+	}})
 }
 
 // aggregateView draws the editor in place of the table.
 func (p *Page) aggregateView(c *ui.Context) {
+	if env.PhoneUI && p.e.Phone {
+		p.phoneAggregateView(c)
+		return
+	}
 	k := p.e.Kit
 	d := &p.agg
 	subs := p.e.API.Subscriptions()
@@ -746,34 +1002,30 @@ func (p *Page) aggregateView(c *ui.Context) {
 	w, _ := c.Size()
 	two := w <= 0 || w >= aggTwoColumns
 	k.Header(c, title, d.name, func() {
+		tools := env.Tools{Buttons: []env.Btn{{Label: i18n.T("取消"), Disabled: d.saving, OnClick: p.leaveEditor}}}
 		if !two {
-			ui.Segmented(c.Key("agg-narrow"), &d.narrow, i18n.T("配置"), i18n.T("预览")).Label(i18n.T("显示"))
+			tools.Left = func() {
+				env.Segment(c.Key("agg-narrow"), []string{i18n.T("配置"), i18n.T("预览")}, d.narrow, func(i int) {
+					d.narrow = i
+					c.Invalidate()
+				}).Label(i18n.T("显示"))
+			}
 		}
-		cancel := ui.Button(c, i18n.T("取消")).Disabled(d.saving)
-		if p.e.Phone {
-			cancel.MinHeight(env.TouchSize)
-		}
-		if cancel.Clicked() {
-			d.open = false
-		}
+		env.HeaderTools(c, tools)
 	})
 	if d.loading {
 		ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-			ui.Spinner(c).Size(16, 16).Label(i18n.T("正在读取…"))
+			env.Spinner(c, env.Sizes(c).Icon, i18n.T("正在读取…"))
 		})
 		return
 	}
-	body := ui.Row(c.Key(d.session)).Grow(1).Shrink(1).Basis(0).Padding(0, 24, 16, 24).Gap(16).AlignItems(ui.Stretch)
-	if p.e.Phone {
-		// One panel at a time on the narrow screen: give it the width.
-		body.Padding(0, 10, 10, 10)
-	}
-	body.Children(func() {
+	pad := env.Sizes(c).PagePad
+	ui.Row(c.Key(d.session)).Grow(1).Shrink(1).Basis(0).Padding(0, pad, 16, pad).Gap(16).AlignItems(ui.Stretch).Children(func() {
 		if two || d.narrow == 0 {
 			p.aggLeft(c, subs)
 		}
 		if two || d.narrow == 1 {
-			p.aggRight(c, subs)
+			p.aggRight(c, subs, two)
 		}
 	})
 	p.aggDialogs(c, subs)
@@ -782,16 +1034,15 @@ func (p *Page) aggregateView(c *ui.Context) {
 // aggPanel draws one of the two rounded columns: a header row, a
 // scrolling body and a footer of buttons.
 func aggPanel(c *ui.Context, key string, grow float32, header, body, footer func()) {
-	t := c.Theme()
-	ui.Column(c.Key(key)).Grow(grow).Basis(0).Shrink(1).MinWidth(0).Radius(12).Background(t.Surface).
-		Border(1, t.Border.Alpha(0.65)).Clip().Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(12, 16).MinHeight(52).Shrink(0).Children(header)
+	k := env.Tokens(c)
+	env.Card(c.Key(key)).Grow(grow).Basis(0).Shrink(1).MinWidth(0).Clip().Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(12).MinHeight(52).Shrink(0).Children(header)
 		ui.Scroll(c.Key(key + "-scroll")).Grow(1).Shrink(1).Basis(0).Children(func() {
-			ui.Column(c).Gap(10).Padding(0, 12, 12, 12).Children(body)
+			ui.Column(c).Gap(8).Padding(0, 12, 12, 12).Children(body)
 		})
 		if footer != nil {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Justify(ui.Center).Padding(10, 12).Shrink(0).
-				BorderWidth(1, 0, 0, 0).BorderColor(t.Border.Alpha(0.5)).Children(footer)
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Justify(ui.Center).Wrap().Padding(10, 12).MinHeight(52).Shrink(0).
+				BorderWidth(1, 0, 0, 0).BorderColor(k.Hair).Children(footer)
 		}
 	})
 }

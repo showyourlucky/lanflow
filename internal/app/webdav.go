@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"lanflow/internal/i18n"
+	"lanflow/internal/netx"
 )
 
 // A minimal WebDAV client over net/http for the backup feature
@@ -35,6 +36,9 @@ type webdavClient struct {
 	user string
 	pass string
 	http *http.Client
+	// failed says what a failure to reach the server is (Service.localNetwork);
+	// nil leaves it as it is.
+	failed func(error) error
 }
 
 // newWebDAVClient validates rawURL and returns a client using c.
@@ -150,8 +154,27 @@ func (c *webdavClient) href(p string) string {
 	return u.String()
 }
 
-// do sends one request and checks the status against ok.
+// errWebDAVDotSegment refuses a remote path with a "." or ".." segment:
+// the request would reach outside the configured directory.
+var errWebDAVDotSegment = i18n.Error("WebDAV 远端目录不能包含「.」或「..」。")
+
+// hasDotSegment reports whether the slash-separated path p has a "." or
+// ".." segment.
+func hasDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// do sends one request and checks the status against ok. A path with a
+// "." or ".." segment is refused before anything is sent.
 func (c *webdavClient) do(ctx context.Context, method, p string, body []byte, hdr map[string]string, ok ...int) (*http.Response, error) {
+	if hasDotSegment(p) {
+		return nil, errWebDAVDotSegment
+	}
 	var r io.Reader
 	if body != nil {
 		r = bytes.NewReader(body)
@@ -175,6 +198,11 @@ func (c *webdavClient) do(ctx context.Context, method, p string, body []byte, hd
 		if ctx.Err() != nil {
 			return nil, errors.New(i18n.T("连接 WebDAV 服务器超时"))
 		}
+		if c.failed != nil {
+			if told := c.failed(err); told != err {
+				return nil, told
+			}
+		}
 		return nil, fmt.Errorf(i18n.T("无法连接 WebDAV 服务器：%v"), err)
 	}
 	for _, s := range ok {
@@ -183,7 +211,18 @@ func (c *webdavClient) do(ctx context.Context, method, p string, body []byte, hd
 		}
 	}
 	resp.Body.Close()
-	return nil, statusError(resp.StatusCode)
+	err = statusError(resp.StatusCode)
+	if c.failed != nil && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout) {
+		at := req.URL
+		if resp.Request != nil {
+			at = resp.Request.URL
+		}
+		failure := netx.Fail(err, netx.ErrProxyFailed, at)
+		if told := c.failed(failure); told != failure {
+			return nil, told
+		}
+	}
+	return nil, err
 }
 
 // statusError words an unexpected status.
@@ -244,7 +283,7 @@ func (c *webdavClient) get(ctx context.Context, p string) ([]byte, error) {
 		return nil, fmt.Errorf(i18n.T("下载备份失败：%v"), err)
 	}
 	if len(data) > maxBackupBytes {
-		return nil, errors.New(i18n.T("备份文件过大，不像是澜流的设置文件。"))
+		return nil, errors.New(i18n.T("备份文件过大，不像是 Lanflow 的设置文件。"))
 	}
 	return data, nil
 }

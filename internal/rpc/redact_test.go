@@ -355,6 +355,26 @@ func TestSummarizeSecretMethods(t *testing.T) {
 		})
 	}
 
+	for _, method := range []string{"RestoreBackupWithPassphrase", "ImportConfigFile", "ExportLanflowPack", "ImportLanflowPackPlan"} {
+		t.Run(method+"/passphrase", func(t *testing.T) {
+			args := []reflect.Value{reflect.ValueOf("/tmp/x.lanflow"), reflect.ValueOf("pack-passphrase-secret")}
+			if method == "ExportLanflowPack" {
+				args = append(args, reflect.ValueOf(true))
+			}
+			got := summarize(method, args)
+			assertNoSecrets(t, got, "pack-passphrase-secret")
+			if !strings.Contains(got, `"***"`) || !strings.Contains(got, `"/tmp/x.lanflow"`) {
+				t.Errorf("summarize(%s) = %q, want path kept and passphrase masked", method, got)
+			}
+		})
+		t.Run(method+"/empty", func(t *testing.T) {
+			got := summarize(method, []reflect.Value{reflect.ValueOf("/tmp/x.lanflow"), reflect.ValueOf("")})
+			if strings.Contains(got, "***") {
+				t.Errorf("summarize(%s) with empty passphrase = %q, want the empty choice visible", method, got)
+			}
+		})
+	}
+
 	t.Run("ImportSubscriptionURL", func(t *testing.T) {
 		args := []reflect.Value{
 			reflect.ValueOf("https://alice:urlpass@sub.example.com/api/sub?token=subsecret123#frag"),
@@ -386,6 +406,7 @@ func TestSummarizeSecretMethods(t *testing.T) {
 	t.Run("SaveOverride", func(t *testing.T) {
 		got := summarize("SaveOverride", []reflect.Value{
 			reflect.ValueOf("global"),
+			reflect.ValueOf("yaml"),
 			reflect.ValueOf("authentication:\n  - alice:ov-arg-secret\n"),
 		})
 		assertNoSecrets(t, got, "ov-arg-secret")
@@ -393,6 +414,108 @@ func TestSummarizeSecretMethods(t *testing.T) {
 			t.Errorf("expected masked auth in SaveOverride summary, got: %q", got)
 		}
 	})
+
+	t.Run("SaveOverrideScript", func(t *testing.T) {
+		// 脚本不是 YAML：单行脚本会被当成一个普通标量，按 YAML 脱敏会把它
+		// 原样交回（凭据照样进审计日志），所以这里必须走脚本字面量那条路。
+		script := `function main(c) { c.authentication = ["alice:one-line-pass"]; c["token"] = "one-line-secret"; return c }`
+		for _, method := range []string{"SaveOverride", "PreviewOverride"} {
+			got := summarize(method, []reflect.Value{
+				reflect.ValueOf("global"),
+				reflect.ValueOf(model.OverrideJS),
+				reflect.ValueOf(script),
+			})
+			assertNoSecrets(t, got, "one-line-pass", "one-line-secret")
+			if strings.Contains(got, "authentication:\n") {
+				t.Errorf("%s rewrote the script as YAML: %q", method, got)
+			}
+		}
+	})
+}
+
+// REV-004：业务层可继承已存类型，授权和审计生成摘要时却只有调用参数。
+func TestOverrideSummaryRedaction(t *testing.T) {
+	const script = `function main(c){c.authentication=["alice:demo-pass"];c["token"]="demo-token";return c;}`
+	const config = "mode: rule\nauthentication: [\"alice:demo-pass\"]\n"
+	for _, tc := range []struct{ name, typ, text, keep string }{
+		{"显式脚本", model.OverrideJS, script, "return c;"},
+		{"继承脚本", "", script, "return c;"},
+		{"脚本含冒号", "", `function main(c){c.note="a: b";c.authentication=["alice:demo-pass"];return c;}`, "return c;"},
+		{"凭据含空格", "", `function main(c){c.authentication=["alice: demo-pass"];return c;}`, "return c;"},
+		{"未知类型", "unknown", script, "return c;"},
+		{"显式配置", model.OverrideYAML, config, "alice:***"},
+		{"默认配置", "", config, "alice:***"},
+	} {
+		for _, method := range []string{"SaveOverride", "PreviewOverride"} {
+			t.Run(method+"/"+tc.name, func(t *testing.T) {
+				args := []reflect.Value{reflect.ValueOf("global"), reflect.ValueOf(tc.typ), reflect.ValueOf(tc.text)}
+				summary := summarize(method, args)
+				assertNoSecrets(t, summary, "demo-pass", "demo-token")
+				if !strings.Contains(summary, tc.keep) || !strings.Contains(summary, "***") {
+					t.Errorf("摘要应保留非敏感内容及掩码，实际为 %q", summary)
+				}
+				audit := &auditLog{}
+				audit.add(&session{}, method, args, nil)
+				if entries := audit.recent(1); len(entries) != 1 || entries[0].Params != summary {
+					t.Errorf("审计参数与授权摘要不一致：%+v", entries)
+				}
+			})
+		}
+	}
+}
+
+// REV-015：旧字段没有自己的类型，列表也可能缺失或来自脚本类型引入前的版本。
+func TestRedactOverridesLegacyViews(t *testing.T) {
+	const global = `function main(c){c.authentication=["alice:global-pass"];return c;}`
+	const sub = `function main(c){c["token"]="sub-token";return c;}`
+	const config = "mode: rule\nauthentication: [\"bob:yaml-pass\"]\n"
+	t.Run("同一标识的旧正文不同", func(t *testing.T) {
+		in := model.Overrides{Global: global, List: []model.Override{{ID: "global", Type: model.OverrideYAML, Text: config}}}
+		got := redactOverrides(in)
+		assertNoSecrets(t, mustJSON(t, got), "global-pass", "yaml-pass")
+		if !strings.Contains(got.Global, "return c;") || !strings.Contains(got.List[0].Text, "mode: rule") {
+			t.Error("不同版本的正文应分别保留")
+		}
+	})
+	for _, tc := range []struct {
+		name, typ string
+		withList  bool
+	}{
+		{"有类型", model.OverrideJS, true}, {"缺类型", "", true}, {"缺列表", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := model.Overrides{Global: global, PerSub: map[string]string{"sub": sub, "cfg": config}}
+			if tc.withList {
+				in.List = []model.Override{
+					{ID: "sub", Type: tc.typ, Text: sub},
+					{ID: "cfg", Text: config},
+					{ID: "global", Type: tc.typ, Text: global},
+				}
+			}
+			before := mustJSON(t, in)
+			got := redactOverrides(in)
+			assertNoSecrets(t, mustJSON(t, got), "global-pass", "sub-token", "yaml-pass")
+			if !strings.Contains(got.Global, "return c;") || !strings.Contains(got.PerSub["sub"], "return c;") ||
+				!strings.Contains(got.PerSub["cfg"], "bob:***") || !strings.Contains(got.PerSub["cfg"], "mode: rule") {
+				t.Errorf("旧字段丢失了非敏感内容：%+v", got)
+			}
+			if (in.List == nil) != (got.List == nil) || len(in.List) != len(got.List) {
+				t.Fatal("脱敏改变了列表结构")
+			}
+			for _, item := range got.List {
+				legacy := got.PerSub[item.ID]
+				if item.ID == "global" {
+					legacy = got.Global
+				}
+				if item.Text != legacy {
+					t.Errorf("条目 %s 的列表与旧字段正文不一致", item.ID)
+				}
+			}
+			if mustJSON(t, in) != before {
+				t.Error("脱敏修改了原始覆写")
+			}
+		})
+	}
 }
 
 func TestPatchSettingsSummaryRedactsAuthentication(t *testing.T) {
@@ -503,5 +626,67 @@ func TestKeepManualNodeSecrets(t *testing.T) {
 				t.Fatalf("got err %v, want CodeInvalidParams", err)
 			}
 		})
+	}
+}
+
+// TestRedactScriptOverride: a JavaScript override is not YAML, so its
+// credentials are found in the code: the literals given to credential keys.
+func TestRedactScriptOverride(t *testing.T) {
+	js := `function main(c) {
+  c.proxies.push({name: "x", type: "ss", server: "1.2.3.4", password: "js-secret-1", cipher: "aes"});
+  c["secret"] = "js-secret-2";
+  const token = 'js-secret-3';
+  c.authentication = ["alice:js-secret-4", ` + "`bob:js-secret-8`" + `];
+  c.proxies[0].uuid = "js-secret-5";
+  c["proxy-providers"] = {p: {url: "https://sub.example.com/api?token=js-secret-6"}};
+  if (c.secret == "keep-me") {}
+  return c;
+}`
+	got := redactOverride(model.Override{Type: model.OverrideJS, Text: js}).Text
+	assertNoSecrets(t, got, "js-secret-1", "js-secret-2", "js-secret-3", "js-secret-4", "js-secret-5", "js-secret-6", "js-secret-8")
+	for _, keep := range []string{`server: "1.2.3.4"`, `cipher: "aes"`, `"keep-me"`, "return c;"} {
+		if !strings.Contains(got, keep) {
+			t.Errorf("lost %q:\n%s", keep, got)
+		}
+	}
+}
+
+func TestRedactScriptOverrideOneLine(t *testing.T) {
+	// A one-line script is valid YAML as a plain scalar, so it used to skip the
+	// script literals and come back with its credentials intact.
+	js := `function main(c){c.authentication=["alice:one-line-pass"];c["secret"]="one-line-secret";return c;}`
+	got := redactOverride(model.Override{Type: model.OverrideJS, Text: js}).Text
+	assertNoSecrets(t, got, "one-line-pass", "one-line-secret")
+	for _, keep := range []string{"function main(c)", "return c;"} {
+		if !strings.Contains(got, keep) {
+			t.Errorf("lost %q:\n%s", keep, got)
+		}
+	}
+}
+
+func TestRedactUnfinishedAssignment(t *testing.T) {
+	// Text that is not YAML and ends with an assignment whose value is missing:
+	// maskScriptValue used to read text[i] past the end and panic, which turned
+	// the whole call into an internal error.
+	for _, text := range []string{
+		"password =",
+		"password:",
+		"x: [1, 2\npassword =",
+		"function main(c) {\n\tc.secret =",
+	} {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%q panicked: %v", text, r)
+				}
+			}()
+			if got := redactScriptLiterals(text); got != text {
+				t.Errorf("%q: got %q, want it unchanged", text, got)
+			}
+			if got := redactOverride(model.Override{Type: model.OverrideJS, Text: text}).Text; got != text {
+				t.Errorf("%q: script override got %q, want it unchanged", text, got)
+			}
+			_ = redactYAML(text)
+		}()
 	}
 }

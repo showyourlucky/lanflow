@@ -41,7 +41,32 @@ const (
 	SyncStateOK      = "ok"      // the file and this machine agree
 	SyncStateWaiting = "waiting" // iCloud is still downloading the file
 	SyncStateError   = "error"   // the last external change was refused, or the file cannot be written
+	SyncStatePending = "pending" // an external change could not be verified and waits for the user (ConfigSyncStatus.Pending)
 )
+
+// Why a change found in the sync folder is not verified
+// (SyncPending.Reason; the data bundle's manifest uses the same codes).
+// An unverified change is never loaded or applied automatically.
+const (
+	SyncUnverifiedUnsigned = "unsigned" // no sync passphrase: the file has no encryption block
+	SyncUnverifiedLocked   = "locked"   // sealed, but this machine has no key that opens it
+	SyncUnverifiedNoMAC    = "nomac"    // sealed and this machine has the key, but there is no MAC (an older version wrote it, or it was removed)
+	SyncUnverifiedBadMAC   = "badmac"   // the MAC does not match: the content was changed
+	SyncUnverifiedRollback = "rollback" // the MAC matches, but the write sequence number is older than one this machine accepted
+	// SyncPendingBoth: nothing is wrong with the file, but this machine
+	// changed too (or it is not known), so the user says which side wins.
+	SyncPendingBoth = "both"
+)
+
+// SyncPending is an external change of the sync file that waits for the
+// user's confirmation (API.ConfirmSyncFile). Nothing in it reveals a link.
+type SyncPending struct {
+	Hash    string   // the file content's hash, to pass to API.ConfirmSyncFile
+	Reason  string   // SyncUnverified*
+	Detail  string   // why it is not verified, one sentence for people
+	Summary string   // what loading it would do (as ConfigApplyResult.Summary)
+	Changed []string // the parts it would change (as ConfigApplyResult.Changed)
+}
 
 // ConfigSyncStatus is the cheap read of the sync state (API.ConfigSyncStatus).
 type ConfigSyncStatus struct {
@@ -55,8 +80,20 @@ type ConfigSyncStatus struct {
 	// ICloudDir is the folder the iCloud mode uses; ICloudHasFile is true
 	// when lanflow.yaml (or its iCloud placeholder) already exists there.
 	ICloudAvailable bool
-	ICloudDir       string
-	ICloudHasFile   bool
+	// ICloudUnknown: nothing has looked for it, so ICloudAvailable says
+	// nothing yet (API.LookForICloud).
+	ICloudUnknown bool
+	// Denied: the system does not let the folder be read, so sync stopped;
+	// Error says so.
+	Denied bool
+	// Paused: something the file carries cannot be read on this machine
+	// (API.Unreadable), so sync waits; Error says so.
+	Paused bool
+	// NewKeyBackups: Paused is for the user's yes to a new local key
+	// (API.NewLocalKey), as so many old backups open only with the lost one.
+	NewKeyBackups int
+	ICloudDir     string
+	ICloudHasFile bool
 
 	// AutoSync is true when background automatic push/pull is enabled
 	// (!Settings.Sync.Manual). PendingLocal is true when local changes
@@ -73,6 +110,15 @@ type ConfigSyncStatus struct {
 	// unknown. The running configuration was left as it was.
 	Error     string
 	ErrorLine int
+	// WriteFailed: Error is that this machine's configuration could not be
+	// written, not that a change of the file was refused.
+	WriteFailed bool
+
+	// Pending is the external change waiting for the user's confirmation
+	// (State == SyncStatePending), nil when none. Until it is confirmed,
+	// or the file is overwritten with this machine's configuration
+	// (SyncConfigNow push), this machine neither loads nor writes the file.
+	Pending *SyncPending
 
 	// Conflicts are copies the sync service left beside the file
 	// ("lanflow 2.yaml"); the user picks which one to keep
@@ -100,6 +146,9 @@ type ConfigSyncStatus struct {
 	Locked            bool
 	PassphraseChanged bool
 	LockedSecrets     int
+
+	// Data is the state of the data bundle (data/ beside lanflow.yaml).
+	Data DataSyncStatus
 }
 
 // Answers to the choice when sync is turned on beside an existing file

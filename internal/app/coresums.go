@@ -17,7 +17,7 @@ import (
 // run (`mihomo -v`, `-t`) or installed:
 //
 //   - pinnedCoreVersion: the sums below, taken from the asset digests of the
-//     official release (github.com/MetaCubeX/mihomo, release v1.19.34).
+//     official release (github.com/MetaCubeX/mihomo, release v1.19.36).
 //     scripts/fetch-core.sh carries the same table; a test keeps the two
 //     in sync.
 //   - any other version (stable or Alpha): the `digest` field GitHub's
@@ -30,12 +30,12 @@ import (
 // pinnedCoreSHA256 maps the official assets of pinnedCoreVersion to the
 // SHA-256 of the archive (.gz / .zip) as published.
 var pinnedCoreSHA256 = map[string]string{
-	"mihomo-darwin-amd64-v1.19.34.gz":   "089b033be801ff365b6558851115238b443b237433aa0841bc3fa41ad75a3927",
-	"mihomo-darwin-arm64-v1.19.34.gz":   "1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c",
-	"mihomo-linux-amd64-v1.19.34.gz":    "223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc",
-	"mihomo-linux-arm64-v1.19.34.gz":    "daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f",
-	"mihomo-windows-amd64-v1.19.34.zip": "f6b855de8722781caea62686f0301f89625fc558d48c1103ffdd98dad7f7f488",
-	"mihomo-windows-arm64-v1.19.34.zip": "076cb04a21377675bcf009b8d1dd83006ce2464aa537e37bce1faf6d3504f554",
+	"mihomo-darwin-amd64-v1.19.36.gz":   "d6a4947b68651be583b503eac1e7bd1f5e3e735e338c373738c6673a423cac95",
+	"mihomo-darwin-arm64-v1.19.36.gz":   "49ef7ee8877093f645c1c3b233af7846411591fca2c02c95e9626ae558536acb",
+	"mihomo-linux-amd64-v1.19.36.gz":    "05b3d60ccfd828ce62f5b70e1e24f15b8e4cda312e4795d82775ed3ce0c0ffcf",
+	"mihomo-linux-arm64-v1.19.36.gz":    "8ded8c0519e8c10cecdc0e41f1317e798c47947f7337c91a562600ab3ce60925",
+	"mihomo-windows-amd64-v1.19.36.zip": "be7d4d65be38412824e1e2b0a416ca05ddacaaf74153756b4f0b7285c678cde7",
+	"mihomo-windows-arm64-v1.19.36.zip": "814bfafc43d5d5ddc51b7cf9d8c97f8a083a84b8ba9aab1a002d6ca4a69a96ed",
 }
 
 var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)

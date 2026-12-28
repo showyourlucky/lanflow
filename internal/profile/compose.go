@@ -1,6 +1,8 @@
 package profile
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
@@ -8,6 +10,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"lanflow/internal/i18n"
 	"lanflow/internal/model"
 )
 
@@ -17,7 +20,7 @@ const (
 	layerSubOverride = "订阅覆写"
 	layerGlobal      = "全局覆写"
 	layerCustom      = "自定义规则"
-	layerLanflow     = "澜流设置"
+	layerLanflow     = "Lanflow 设置"
 )
 
 // Probe listener / group names (docs/exit-map.md §3.2).
@@ -60,8 +63,24 @@ type composer struct {
 	root      *yaml.Node
 	layer     string
 	skipLines bool
-	keySrc    map[string]string     // top-level key -> layer that last set it
-	nodeSrc   map[*yaml.Node]string // rule item nodes -> layer
+	// profileName is the subscription's name, handed to scripts (script.go).
+	profileName string
+	// logScript receives what a script prints (Input.ScriptLog), nil when
+	// nobody wants it.
+	logScript func(layer, line string)
+	keySrc    map[string]string // top-level key -> layer that last set it
+	// nodeSrc is the layer of the nodes the overrides and Lanflow brought in,
+	// for display; the subscription's own are not in it.
+	nodeSrc map[*yaml.Node]string
+	// own is the layer of the items Lanflow added itself (mark). The layers
+	// find their own items by it (scrubCaptureRefs, hoistCaptureRules,
+	// excludeChainClones), never by nodeSrc: an override entry is named by
+	// the user and may be called like one of the layers. It is needed for
+	// the config itself, so with SkipLines too.
+	own map[*yaml.Node]string
+	// customNodes are the nodes addCustomRules made, one per custom rule
+	// in order.
+	customNodes []*yaml.Node
 }
 
 func (c *composer) touched(key string, replaced bool) {
@@ -103,30 +122,358 @@ func (c *composer) seq(key string) *yaml.Node {
 	return v
 }
 
-// mark attributes n and its descendants to the current layer.
+// mark attributes n, which the current layer adds, and its descendants to it.
 func (c *composer) mark(n *yaml.Node) *yaml.Node {
-	if !c.skipLines {
-		walk(n, func(x *yaml.Node) { c.nodeSrc[x] = c.layer })
-	}
+	c.own[n] = c.layer
+	walk(n, func(x *yaml.Node) { c.nodeSrc[x] = c.layer })
 	return n
 }
 
-func (c *composer) applyOverrideLayer(text, layer string) error {
-	over, err := parseOverride(text)
+// layerError says which override err comes from. The two layers of the
+// overrides made before overrides had names go by the names the layers have
+// in the runtime config's preview; the others go by the user's own names.
+func layerError(name string, err error) error {
+	if name == layerSubOverride || name == layerGlobal {
+		name = i18n.T(i18n.KeyOf(name+"|layer", []string{"订阅覆写|layer", "全局覆写|layer"}))
+	}
+	return errors.New(i18n.Tf("%s%s|覆写报错", name, err.Error()))
+}
+
+// applyOverrideLayer applies one override: a YAML text merged into the
+// document, or a script run on it (script.go).
+func (c *composer) applyOverrideLayer(l Layer) error {
+	if l.Type == model.OverrideJS {
+		return c.applyScriptLayer(l)
+	}
+	over, err := parseOverride(l.Text)
 	if err != nil {
-		return fmt.Errorf("%s%s", layer, err.Error())
+		return layerError(l.Name, err)
 	}
 	if over == nil {
 		return nil
 	}
-	c.layer = layer
-	if !c.skipLines {
-		walk(over, func(n *yaml.Node) { c.nodeSrc[n] = layer })
-	}
+	c.layer = l.Name
+	walk(over, func(n *yaml.Node) { c.nodeSrc[n] = l.Name })
 	if err := mergeOverride(c.root, over, c); err != nil {
-		return fmt.Errorf("%s%s", layer, err.Error())
+		return layerError(l.Name, err)
 	}
 	return nil
+}
+
+// applyScriptLayer runs a JavaScript override on the document built so far
+// and replaces the document with what it returned. Lines the script left
+// alone keep their layer; everything else is attributed to the entry.
+func (c *composer) applyScriptLayer(l Layer) error {
+	// 与空 YAML 覆写保持一致：纯空白脚本直接跳过，不触发“缺少 main 函数”报错。
+	if strings.TrimSpace(l.Text) == "" {
+		return nil
+	}
+	before := c.root
+	a := c.attribution()
+	out, err := applyScript(l.Text, c.profileName, before, c.scriptLog(l.Name))
+	if err != nil {
+		return layerError(l.Name, err)
+	}
+	c.root, c.layer = out, l.Name
+	// 脚本把配置原样交回来（比如没改模板）时保留原文档：注释、锚点、flow
+	// 写法都不动，预览差异也就不会显示成“整份都改了”。内容相同才这么做，
+	// 比较用 JSON 指纹（"?" 开头表示解码失败，不参与比较）。
+	if fb, fo := fingerprint(before), fingerprint(out); fo == fb && strings.HasPrefix(fo, "{") {
+		c.root = before
+	} else {
+		// 保序与 skipLines 无关：预览差异（skipLines）恰恰最需要它。
+		restoreOrder(c.root, before)
+	}
+	c.restoreAttribution(a, l.Name)
+	return nil
+}
+
+// scriptLog returns the sink for what a script prints, nil when there is none.
+func (c *composer) scriptLog(layer string) func(string) {
+	if c.logScript == nil {
+		return nil
+	}
+	return func(line string) { c.logScript(layer, line) }
+}
+
+// attribution is the layer labels of the top-level keys and of the items of
+// their sequences, snapshotted before a script rewrites the whole document.
+// Values are compared by fingerprint (the JSON of their content), so the
+// quoting an override uses does not matter.
+type attribution struct {
+	value map[string]string            // key -> fingerprint of its value
+	src   map[string]string            // key -> layer
+	items map[string]map[string]string // key -> item fingerprint -> layer
+}
+
+func (c *composer) attribution() *attribution {
+	if c.skipLines {
+		return nil
+	}
+	a := &attribution{value: map[string]string{}, src: map[string]string{}, items: map[string]map[string]string{}}
+	for i := 0; i+1 < len(c.root.Content); i += 2 {
+		k, v := c.root.Content[i], c.root.Content[i+1]
+		a.value[k.Value] = fingerprint(v)
+		a.src[k.Value] = c.keySrc[k.Value]
+		if deref(v).Kind != yaml.SequenceNode {
+			continue
+		}
+		m := map[string]string{}
+		for _, item := range deref(v).Content {
+			m[fingerprint(item)] = c.nodeSrc[item]
+		}
+		a.items[k.Value] = m
+	}
+	return a
+}
+
+// restoreAttribution relabels the document a script produced: a top-level
+// key whose value is unchanged keeps its layer (and so do the items of its
+// sequence), everything else belongs to layer. Key order is restoreOrder's
+// business.
+func (c *composer) restoreAttribution(a *attribution, layer string) {
+	if a == nil || c.skipLines {
+		return
+	}
+	for i := 0; i+1 < len(c.root.Content); i += 2 {
+		k, v := c.root.Content[i], c.root.Content[i+1]
+		key := k.Value
+		if fp, known := a.value[key]; known && fp == fingerprint(v) {
+			c.keySrc[key] = a.src[key]
+		} else {
+			c.keySrc[key] = layer
+		}
+		if deref(v).Kind != yaml.SequenceNode {
+			continue
+		}
+		known := a.items[key]
+		for _, item := range deref(v).Content {
+			itemSrc := layer
+			if s, ok := known[fingerprint(item)]; ok {
+				itemSrc = s
+			}
+			c.nodeSrc[item] = itemSrc
+		}
+	}
+}
+
+// restoreOrder makes the document a script returned look like before
+// wherever the script left it alone. A script receives the config as a plain
+// object and hands it back as JSON, which loses what JSON cannot say: the
+// key order (a Go map sorts its keys), comments and quoting, and the spelling
+// of scalars — 0123, 1e5, 0x10, .inf, a date or an integer past 2^53 would
+// come back as some other number or string, and a password or short-id
+// written that way would silently change. So:
+//
+//   - a value whose content (fingerprint) did not change is replaced by the
+//     original node, as written;
+//   - mappings get back their key order, keys the script added follow in its
+//     own order;
+//   - sequence items pair by name, then by content, then by position, so an
+//     item that is still there keeps its form wherever the script moved it.
+func restoreOrder(after, before *yaml.Node) {
+	b := deref(before)
+	if after == nil || b == nil || after.Kind == yaml.AliasNode {
+		return
+	}
+	if after.Kind == yaml.ScalarNode {
+		if b.Kind == yaml.ScalarNode && fingerprint(after) == fingerprint(b) {
+			after.Tag, after.Value, after.Style = b.Tag, b.Value, b.Style
+		}
+		return
+	}
+	if after.Kind != b.Kind {
+		return
+	}
+	// Reusing a whole subtree keeps its comments and flow style, but an alias
+	// in it may point at an anchor outside it, which the new document does
+	// not have: such a subtree is walked instead.
+	if !hasAlias(b) && fingerprint(after) == fingerprint(b) {
+		anchor := after.Anchor
+		*after = *b
+		if anchor == "" {
+			after.Anchor = b.Anchor
+		}
+		return
+	}
+	switch after.Kind {
+	case yaml.MappingNode:
+		sortKeys(after, b)
+		for i := 0; i+1 < len(after.Content); i += 2 {
+			restoreOrder(after.Content[i+1], mapGet(b, after.Content[i].Value))
+		}
+	case yaml.SequenceNode:
+		// Pair the items by name first (a proxy or a group carries a unique
+		// one): a script that reorders them keeps each item's own spelling.
+		afterRest, beforeRest := pairByName(after, b)
+		// Then pair what is left by content: a script that unshifts a new item
+		// into a list without names (rules, a scalar list) moves every index,
+		// and pairing by position would rewrite the items it never touched
+		// (012345 would come back as 5349).
+		afterRest, beforeRest = pairByFingerprint(afterRest, beforeRest)
+		// What still is left is paired in order, so an item the script renamed
+		// still comes back from its original when another one was added.
+		for i := 0; i < len(afterRest) && i < len(beforeRest); i++ {
+			restoreOrder(afterRest[i], beforeRest[i])
+		}
+	}
+}
+
+// pairByName 只恢复前后两侧都唯一的名称。同名项保留原序，交给内容指纹优先配对，
+// 避免脚本删除或移动其中一项后，另一项提前占用它的原始拼写。
+func pairByName(after, before *yaml.Node) ([]*yaml.Node, []*yaml.Node) {
+	byName := map[string][]*yaml.Node{}
+	for _, item := range before.Content {
+		if name := itemName(item); name != "" {
+			byName[name] = append(byName[name], item)
+		}
+	}
+	afterCount := map[string]int{}
+	for _, item := range after.Content {
+		if name := itemName(item); name != "" {
+			afterCount[name]++
+		}
+	}
+	used := map[*yaml.Node]bool{}
+	var afterRest []*yaml.Node
+	for _, item := range after.Content {
+		name := itemName(item)
+		list := byName[name]
+		if len(list) != 1 || afterCount[name] != 1 {
+			afterRest = append(afterRest, item)
+			continue
+		}
+		used[list[0]] = true
+		restoreOrder(item, list[0])
+	}
+	var beforeRest []*yaml.Node
+	for _, item := range before.Content {
+		if !used[item] {
+			beforeRest = append(beforeRest, item)
+		}
+	}
+	return afterRest, beforeRest
+}
+
+// pairByFingerprint restores in place the items of after whose content matches
+// an item of before, and returns the items neither side paired, in their own
+// order. Two items that read back the same are interchangeable, so a match
+// keeps its own spelling wherever the script moved it.
+func pairByFingerprint(after, before []*yaml.Node) ([]*yaml.Node, []*yaml.Node) {
+	if len(after) == 0 || len(before) == 0 {
+		return after, before
+	}
+	byPrint := map[string][]*yaml.Node{}
+	for _, item := range before {
+		key := fingerprint(item)
+		byPrint[key] = append(byPrint[key], item)
+	}
+	used := map[*yaml.Node]bool{}
+	var afterRest []*yaml.Node
+	for _, item := range after {
+		key := fingerprint(item)
+		list := byPrint[key]
+		if len(list) == 0 {
+			afterRest = append(afterRest, item)
+			continue
+		}
+		byPrint[key] = list[1:]
+		used[list[0]] = true
+		restoreOrder(item, list[0])
+	}
+	var beforeRest []*yaml.Node
+	for _, item := range before {
+		if !used[item] {
+			beforeRest = append(beforeRest, item)
+		}
+	}
+	return afterRest, beforeRest
+}
+
+// itemName returns the value of a mapping item's "name" key, and "" for any
+// other node: only mappings are paired by name, lists of scalars keep their
+// order.
+func itemName(n *yaml.Node) string {
+	n = deref(n)
+	if n == nil || n.Kind != yaml.MappingNode {
+		return ""
+	}
+	if v := mapGet(n, "name"); v != nil && v.Kind == yaml.ScalarNode {
+		return v.Value
+	}
+	return ""
+}
+
+// hasAlias reports whether an alias node (or a merge key) occurs under n.
+func hasAlias(n *yaml.Node) bool {
+	found := false
+	var visit func(*yaml.Node)
+	visit = func(n *yaml.Node) {
+		if n == nil || found {
+			return
+		}
+		if n.Kind == yaml.AliasNode {
+			found = true
+			return
+		}
+		for _, c := range n.Content {
+			visit(c)
+		}
+	}
+	visit(n)
+	return found
+}
+
+// sortKeys puts the pairs of m in the key order of before; keys m does not
+// share with it stay behind, in their own order.
+func sortKeys(m, before *yaml.Node) {
+	if len(m.Content) < 4 || len(before.Content) < 2 {
+		return
+	}
+	pos := make(map[string]int, len(before.Content)/2)
+	for i := 0; i+1 < len(before.Content); i += 2 {
+		if _, known := pos[before.Content[i].Value]; !known {
+			pos[before.Content[i].Value] = i
+		}
+	}
+	type pair struct{ k, v *yaml.Node }
+	pairs := make([]pair, 0, len(m.Content)/2)
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		pairs = append(pairs, pair{m.Content[i], m.Content[i+1]})
+	}
+	slices.SortStableFunc(pairs, func(x, y pair) int {
+		xi, xok := pos[x.k.Value]
+		yi, yok := pos[y.k.Value]
+		switch {
+		case xok && yok:
+			return xi - yi
+		case xok:
+			return -1
+		case yok:
+			return 1
+		}
+		return 0
+	})
+	out := make([]*yaml.Node, 0, len(m.Content))
+	for _, p := range pairs {
+		out = append(out, p.k, p.v)
+	}
+	m.Content = out
+}
+
+// fingerprint identifies a node by content, ignoring quoting and key order.
+func fingerprint(n *yaml.Node) string {
+	var v any
+	if err := n.Decode(&v); err != nil {
+		return "?" + n.Value
+	}
+	// 与 documentJSON 保持一致：把非字符串键（map[any]any）规整为字符串键，
+	// 避免含数字键的配置在原样返回零差异比对和来源归属中失配。
+	data, err := json.Marshal(jsonSafe(v))
+	if err != nil {
+		return "?" + n.Value
+	}
+	return string(data)
 }
 
 func compose(in Input) (Output, error) {
@@ -137,13 +484,12 @@ func compose(in Input) (Output, error) {
 	} else {
 		root, err = parseDoc(in.Subscription)
 		if err != nil {
-			return Output{}, fmt.Errorf("订阅内容%s", err.Error())
+			return Output{}, fmt.Errorf(i18n.T("订阅内容%s"), err.Error())
 		}
 	}
-	c := &composer{root: root, layer: layerSub, skipLines: in.SkipLines, keySrc: map[string]string{}}
-	if !in.SkipLines {
-		c.nodeSrc = map[*yaml.Node]string{}
-	}
+	c := &composer{root: root, layer: layerSub, skipLines: in.SkipLines, profileName: in.SubName,
+		logScript: in.ScriptLog, keySrc: map[string]string{},
+		nodeSrc: map[*yaml.Node]string{}, own: map[*yaml.Node]string{}}
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		c.keySrc[root.Content[i].Value] = layerSub
 	}
@@ -155,17 +501,20 @@ func compose(in Input) (Output, error) {
 		lanWarns = confineSubscription(root, in.DNS.TakeOver)
 	}
 
-	if err := c.applyOverrideLayer(in.SubOverride, layerSubOverride); err != nil {
+	if err := c.applyOverrideLayer(Layer{Name: layerSubOverride, Text: in.SubOverride}); err != nil {
 		return Output{}, err
 	}
-	if err := c.applyOverrideLayer(in.GlobalOverride, layerGlobal); err != nil {
+	if err := c.applyOverrideLayer(Layer{Name: layerGlobal, Text: in.GlobalOverride}); err != nil {
 		return Output{}, err
 	}
 	for _, l := range in.Overrides {
-		if err := c.applyOverrideLayer(l.Text, l.Name); err != nil {
+		if err := c.applyOverrideLayer(l); err != nil {
 			return Output{}, err
 		}
 	}
+	// A script layer replaces the whole document (applyScriptLayer), so the
+	// local root must follow c.root: everything below reads it.
+	root = c.root
 
 	// ---- Lanflow settings ----
 	c.layer = layerLanflow
@@ -200,7 +549,7 @@ func compose(in Input) (Output, error) {
 	}
 
 	c.layer = layerManualNodes
-	if err := c.addManualNodes(in.ManualNodes); err != nil {
+	if err := c.addManualNodes(in.ManualNodes, in.LockedNodes); err != nil {
 		return Output{}, err
 	}
 
@@ -275,10 +624,13 @@ func compose(in Input) (Output, error) {
 			"proxy", strNode(probeGroupName),
 		)))
 		gs := c.seq("proxy-groups")
+		// The core falls back to the first member when the selected node is
+		// gone (an updated proxy provider): with DIRECT there, the rest of a
+		// probe would leave from this machine under the node's name.
 		gs.Content = append(gs.Content, c.mark(mapNode(
 			"name", strNode(probeGroupName),
 			"type", strNode("select"),
-			"proxies", strSeq([]string{"DIRECT"}),
+			"proxies", strSeq([]string{"REJECT"}),
 			"include-all", boolNode(true),
 			"hidden", boolNode(true),
 		)))
@@ -308,7 +660,7 @@ func compose(in Input) (Output, error) {
 		return Output{}, err
 	}
 
-	out := Output{Groups: groupNames(root, true), Warnings: warns, ChainNotes: chainNotes}
+	out := Output{Groups: groupNames(root, true), Warnings: warns, ChainNotes: chainNotes, CustomIndex: c.customIndex()}
 	if ownGlobal {
 		// GLOBAL written out only to leave the chain clones out of it
 		// (chains.go): not a group of the configuration's own
@@ -527,23 +879,74 @@ func (c *composer) addCustomRules(rules []model.CustomRule) error {
 		payload := strings.TrimSpace(r.Payload)
 		target := strings.TrimSpace(r.Target)
 		if typ == "" || payload == "" {
-			return fmt.Errorf("自定义规则第 %d 条缺少类型或内容，请补全后再试", i+1)
+			return fmt.Errorf(i18n.T("自定义规则第 %d 条缺少类型或内容，请补全后再试"), i+1)
 		}
 		if target == "" {
-			return fmt.Errorf("自定义规则第 %d 条「%s,%s」没有目标，请选择一个代理组、DIRECT 或 REJECT", i+1, typ, payload)
+			return fmt.Errorf(i18n.T("自定义规则第 %d 条「%s,%s」没有目标，请选择一个代理组、DIRECT 或 REJECT"), i+1, typ, payload)
 		}
 		if !targets[target] {
-			hint := "请选择一个代理组、DIRECT 或 REJECT"
+			hint := i18n.T("请选择一个代理组、DIRECT 或 REJECT")
 			if len(groups) > 0 {
-				hint += "（当前订阅的代理组：" + strings.Join(groups, "、") + "）"
+				hint += i18n.Tf("（当前订阅的代理组：%s）", strings.Join(groups, i18n.T("、")))
 			}
-			return fmt.Errorf("自定义规则第 %d 条「%s,%s」的目标「%s」不存在：%s", i+1, typ, payload, target, hint)
+			return fmt.Errorf(i18n.T("自定义规则第 %d 条「%s,%s」的目标「%s」不存在：%s"), i+1, typ, payload, target, hint)
 		}
 		items = append(items, c.mark(strNode(typ+","+payload+","+target)))
 	}
+	c.customNodes = items
 	rs := c.seq("rules")
-	rs.Content = append(items, rs.Content...)
+	rs.Content = append(slices.Clone(items), rs.Content...)
 	return nil
+}
+
+// customIndex returns where each custom rule ended up in the final rules,
+// -1 for one that is not there. Call it once nothing changes the rules any
+// more: the layers after the custom rules put theirs in front, move and
+// drop lines. A custom rule dropped because another layer has the very same
+// line stands for the line that stayed; a line belongs to one custom rule
+// only, the first (the core never gets to an identical one behind it).
+func (c *composer) customIndex() []int {
+	if len(c.customNodes) == 0 {
+		return nil
+	}
+	out := make([]int, len(c.customNodes))
+	at := make(map[*yaml.Node]int, len(c.customNodes)) // node -> custom rule
+	for i, n := range c.customNodes {
+		out[i] = -1
+		at[n] = i
+	}
+	rs := deref(mapGet(c.root, "rules"))
+	if rs == nil || rs.Kind != yaml.SequenceNode {
+		return out
+	}
+	missing := len(out)
+	taken := make(map[int]bool, len(out))
+	for idx, n := range rs.Content {
+		if i, ok := at[n]; ok {
+			out[i], taken[idx] = idx, true
+			missing--
+		}
+	}
+	if missing == 0 {
+		return out
+	}
+	lost := map[string][]int{} // text -> custom rules without a line, in order
+	for i, n := range c.customNodes {
+		if out[i] < 0 {
+			lost[n.Value] = append(lost[n.Value], i)
+		}
+	}
+	for idx, n := range rs.Content {
+		n = deref(n)
+		if taken[idx] || n == nil || n.Kind != yaml.ScalarNode {
+			continue
+		}
+		if l := lost[n.Value]; len(l) > 0 {
+			out[l[0]] = idx
+			lost[n.Value] = l[1:]
+		}
+	}
+	return out
 }
 
 // removeNamed deletes mapping items whose `name` equals name from seq.

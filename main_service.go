@@ -7,12 +7,12 @@ import (
 
 // newService wires the real service (internal/app). When it cannot be
 // created main tells the user and exits (backend in main.go). lang is the
-// language of a first run ("zh" or "en").
+// language of a first run (one of i18n.Languages).
 func newService(o app.Options, lang string) (app.API, error) {
 	o.Language = lang
 	o.Version = settings.AppVersion()
 	o.CaptureCrashes = true
-	svc, err := app.NewService(o)
+	svc, err := app.NewService(o.KeepMessages())
 	if err != nil {
 		return nil, err
 	}

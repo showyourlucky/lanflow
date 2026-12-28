@@ -11,6 +11,7 @@ import (
 	"lanflow/internal/app"
 	"lanflow/internal/i18n"
 	"lanflow/internal/view"
+	"lanflow/internal/view/env"
 	"lanflow/internal/view/settings"
 )
 
@@ -20,32 +21,50 @@ import (
 // core runs in the system VPN (internal/platform/tunnel).
 const onPhone = runtime.GOOS == "ios" || runtime.GOOS == "android"
 
+// phoneBackground is the window's own color, which shows until the first
+// frame is drawn: the token Bg, light and dark. The launch screens have the
+// same two (TestLaunchBackground).
+const phoneBackground = "light-dark(#F2F2F4, #111113)"
+
 // runPhone is main on a phone.
 func runPhone() {
 	mygo.App.SetName("Lanflow")
-	mygo.App.SetLanguages("zh-Hans", "en")
+	mygo.App.SetLanguages(languageTags()...)
 	api := backend(app.DefaultOptions("Lanflow"), i18n.FromSystem(mygo.App.PreferredLanguages()))
 	if c, ok := api.(interface{ CatchPanic(where string) }); ok {
 		defer c.CatchPanic("main")
 	}
 	setupLogging(api)
+	env.CleanTemp()
 	i18n.SetLang(api.Settings().Language)
 	view.ApplyLanguage(api.Settings().Language)
 	view.ApplyAppearance(api.Settings().Appearance)
-	shell := view.New(api, view.Options{Phone: true})
+	view.ApplyTheme(api.UIState().Theme)
+	shell := view.New(api, view.Options{Mobile: true, Headless: runtime.GOOS == "android"})
 
 	// Deep links (lanflow://, clash://install-config) open the import
 	// dialog, as on the desktop; registered before Run for the launch URL.
 	mygo.App.OnOpenURL(shell.OpenImportLink)
+	view.OnNotificationClick(shell.Open)
 	// The system may end a phone app in the background at any time and
 	// never asks it to quit: frames stop on suspend, so slow the service's
 	// streams down and trim caches via shell.SetBackground. The VPN keeps
 	// running apart from the app.
 	mygo.Power.OnSuspend(func() { shell.SetBackground(true) })
 	mygo.Power.OnResume(func() { shell.SetBackground(false) })
+	// iOS forgets the appearance chosen in the app once it has dropped the
+	// window in the background; the system's increased contrast is read again
+	// with it.
+	mygo.Power.OnResume(func() { view.ApplyAppearance(api.Settings().Appearance) })
 	if runtime.GOOS == "android" {
+		// Also as the app first opens in a process that a tile or a widget
+		// started, which is no resume.
+		mygo.App.OnDidBecomeActive(shell.Shown)
 		if w, ok := api.(interface{ AndroidResumed() }); ok {
 			mygo.Power.OnResume(w.AndroidResumed)
+		}
+		if w, ok := api.(interface{ OnOpenPlace(func(app.NoticePlace)) }); ok {
+			w.OnOpenPlace(shell.OpenPlace) // a widget or a tile that could not connect
 		}
 		if w, ok := api.(interface{ NetworkChanged() }); ok {
 			var netMu sync.Mutex
@@ -72,8 +91,9 @@ func runPhone() {
 	mygo.App.WhenReady(func() {
 		armCrashOutput(api)
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:   i18n.T("澜流 Lanflow"),
-			Content: ui.View(shell.View),
+			Title:           "Lanflow",
+			Content:         ui.View(shell.View),
+			BackgroundColor: phoneBackground,
 		})
 		shell.Attach(win)
 		if runtime.GOOS == "android" {

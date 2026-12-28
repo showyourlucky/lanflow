@@ -11,15 +11,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 
 	"lanflow/internal/i18n"
 	"lanflow/internal/model"
+	"lanflow/internal/profile"
 )
 
 const (
@@ -74,6 +77,9 @@ type Override struct {
 	// Text is then the last downloaded text.
 	URL  string `sync:"url,omitempty"`
 	Text string `sync:"text"`
+	// Type is model.OverrideYAML (or empty, its default) for YAML text and
+	// model.OverrideJS for a script (docs/design.md §6.9).
+	Type string `sync:"type,omitempty"`
 }
 
 // Rule is a custom rule (model.CustomRule); IDs are local.
@@ -248,7 +254,9 @@ var Excluded = []ExcludedItem{
 	{"settings.advanced.tunExcludeInterface", "an interface name of this machine"},
 	{"settings.advanced.interfaceName", "an interface name of this machine"},
 	{"settings.tailscaleBuiltin", "this machine's own tailnet device"},
+	{"settings.notify", "which notifications this machine's system shows"},
 	{"settings.android", "Android device-specific VPN, notification and battery settings"},
+	{"settings.probe", "which third parties the exit checks may ask and what they keep, chosen on this machine"},
 }
 
 func isExcluded(path string) bool {
@@ -312,6 +320,37 @@ func Encode(doc Doc) []byte {
 	return buf.Bytes()
 }
 
+// EncodingID tells how this build encodes a Doc: with other keys, or keys of
+// another type, it is another one, and the same configuration is another text.
+var EncodingID = sync.OnceValue(func() string { return encodingID(reflect.TypeOf(Doc{})) })
+
+func encodingID(t reflect.Type) string {
+	h := sha256.New()
+	h.Write([]byte(header))
+	var list func(t reflect.Type, path string)
+	list = func(t reflect.Type, path string) {
+		fmt.Fprintf(h, "%s %s\n", path, t.Kind())
+		switch t.Kind() {
+		case reflect.Pointer:
+			list(t.Elem(), path)
+		case reflect.Slice, reflect.Array:
+			list(t.Elem(), path+"[]")
+		case reflect.Map:
+			list(t.Elem(), path+"{}")
+		case reflect.Struct:
+			if t == timeType {
+				return
+			}
+			for _, f := range fieldsOf(t, path) {
+				fmt.Fprintf(h, "%s %v\n", f.path, f.omitEmpty)
+				list(t.Field(f.index).Type, f.path)
+			}
+		}
+	}
+	list(t, "")
+	return hex.EncodeToString(h.Sum(nil)[:6])
+}
+
 // Decode reads lanflow.yaml. Settings missing from the file keep the
 // values of defaults; machine-local items (see Excluded) are
 // ignored and left at their defaults, for KeepLocal to fill. Errors are *Error with
@@ -350,7 +389,7 @@ func decode(data []byte, defaults model.Settings) (Doc, *decoder, error) {
 		return Doc{}, d, errAt(f, "format", i18n.T("format 应为正整数"))
 	}
 	if ver > Format {
-		return Doc{}, d, errAt(f, "format", i18n.Tf("文件由更新版本的澜流写入（格式 %d），当前版本只能读取格式 %d", ver, Format))
+		return Doc{}, d, errAt(f, "format", i18n.Tf("文件由更新版本的 Lanflow 写入（格式 %d），当前版本只能读取格式 %d", ver, Format))
 	}
 	doc := Doc{Settings: defaults}
 	if err := d.decodeValue(top, reflect.ValueOf(&doc).Elem(), ""); err != nil {
@@ -507,10 +546,21 @@ func validate(doc Doc, top *yaml.Node) error {
 		if o.URL != "" && !strings.HasPrefix(o.URL, "http://") && !strings.HasPrefix(o.URL, "https://") {
 			return errAt(NodeAt(top, p+".url"), p+".url", i18n.T("覆写链接应以 http:// 或 https:// 开头"))
 		}
-		var probe yaml.Node
-		if err := yaml.Unmarshal([]byte(o.Text), &probe); err != nil {
-			e := errAt(NodeAt(top, p+".text"), p+".text", i18n.T("覆写内容不是有效的 YAML：")+strings.TrimPrefix(err.Error(), "yaml: "))
-			return e
+		switch o.Type {
+		case "", model.OverrideYAML:
+			var probe yaml.Node
+			if err := yaml.Unmarshal([]byte(o.Text), &probe); err != nil {
+				e := errAt(NodeAt(top, p+".text"), p+".text", i18n.T("覆写内容不是有效的 YAML：")+strings.TrimPrefix(err.Error(), "yaml: "))
+				return e
+			}
+		case model.OverrideJS:
+			// A script is checked by compiling it: it is not run here, since
+			// it needs the config the machine composes at runtime.
+			if err := profile.CheckOverrideScript(o.Text); err != nil {
+				return errAt(NodeAt(top, p+".text"), p+".text", i18n.T("覆写脚本不是有效的 JavaScript：")+err.Error())
+			}
+		default:
+			return errAt(NodeAt(top, p+".type"), p+".type", i18n.Tf("覆写类型只能是 yaml 或 js，实际为 %s", o.Type))
 		}
 	}
 	for i, s := range doc.Subscriptions {
@@ -566,7 +616,7 @@ func validate(doc Doc, top *yaml.Node) error {
 			}
 			fp := p + "." + f
 			if strings.HasPrefix(v, sealedScheme) && !IsSealed(v) {
-				return errAt(NodeAt(top, fp), fp, i18n.T("不支持的加密值版本，请更新澜流"))
+				return errAt(NodeAt(top, fp), fp, i18n.T("不支持的加密值版本，请更新 Lanflow"))
 			}
 			if err := validateSealed(doc, top, fp, v); err != nil {
 				return err

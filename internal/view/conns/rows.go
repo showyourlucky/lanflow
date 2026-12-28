@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/csv"
+	"fmt"
 	"net/netip"
 	"os"
 	"slices"
@@ -11,12 +12,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"lanflow/internal/i18n"
 	"lanflow/internal/model"
 	"lanflow/internal/profile"
+	"lanflow/internal/view/env"
 )
 
 // rows returns src filtered by the search and in the table's order. The
@@ -82,43 +83,46 @@ func (p *Page) filter(src []model.Connection) []model.Connection {
 
 // exportCSV asks for a destination path and writes the given connections as a
 // UTF-8 CSV file off the UI thread.
-func (p *Page) exportCSV(rows []model.Connection) {
-	e := p.e
-	go func() {
-		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
-			Title:       i18n.T("导出连接列表"),
-			DefaultPath: "lanflow-connections.csv",
+func (p *Page) exportCSV(rows []model.Connection) { go p.saveCSV(rows) }
+
+func (p *Page) saveCSV(rows []model.Connection) {
+	p.e.Export(env.Export{
+		Title: i18n.T("导出连接列表"),
+		Name:  "lanflow-connections.csv",
+		Write: func(path string) error {
+			if err := os.WriteFile(path, connsCSV(rows), 0o600); err != nil {
+				return fmt.Errorf(i18n.T("导出失败：%w"), err)
+			}
+			return nil
+		},
+		Note: func(string) string { return i18n.Tn(len(rows), "已导出 %d 条连接", len(rows)) },
+	})
+}
+
+// connsCSV is rows as a CSV file, one line per connection.
+func connsCSV(rows []model.Connection) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("\xef\xbb\xbf") // UTF-8 BOM for Excel compatibility
+	w := csv.NewWriter(&buf)
+	_ = w.Write([]string{"ID", "Host", "DstIP", "Network", "Inbound", "Process", "Rule", "RulePayload", "Chain", "Upload", "Download", "Start"})
+	for _, cn := range rows {
+		_ = w.Write([]string{
+			cn.ID,
+			csvCell(cn.Host),
+			cn.DstIP,
+			cn.Network,
+			cn.Type,
+			csvCell(cn.Process),
+			csvCell(cn.Rule),
+			csvCell(cn.RulePayload),
+			csvCell(chain(cn)),
+			strconv.FormatInt(cn.Upload, 10),
+			strconv.FormatInt(cn.Download, 10),
+			cn.Start.Format(time.RFC3339),
 		})
-		if err != nil || path == "" {
-			return
-		}
-		var buf bytes.Buffer
-		buf.WriteString("\xef\xbb\xbf") // UTF-8 BOM for Excel compatibility
-		w := csv.NewWriter(&buf)
-		_ = w.Write([]string{"ID", "Host", "DstIP", "Network", "Inbound", "Process", "Rule", "RulePayload", "Chain", "Upload", "Download", "Start"})
-		for _, cn := range rows {
-			_ = w.Write([]string{
-				cn.ID,
-				csvCell(cn.Host),
-				cn.DstIP,
-				cn.Network,
-				cn.Type,
-				csvCell(cn.Process),
-				csvCell(cn.Rule),
-				csvCell(cn.RulePayload),
-				csvCell(chain(cn)),
-				strconv.FormatInt(cn.Upload, 10),
-				strconv.FormatInt(cn.Download, 10),
-				cn.Start.Format(time.RFC3339),
-			})
-		}
-		w.Flush()
-		if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
-			e.Toast(err.Error(), true)
-			return
-		}
-		e.Toast(i18n.Tn(len(rows), "已导出 %d 条连接", len(rows)), false)
-	}()
+	}
+	w.Flush()
+	return buf.Bytes()
 }
 
 // csvCell keeps a spreadsheet from reading a value as a formula: a cell
@@ -173,14 +177,15 @@ func processDisplayName(cn model.Connection) string {
 }
 
 // haystack is the text the search matches: host, process (and its path /
-// owning .app bundle), rule with its payload, chain, destination IP and
-// source, so a topology node's label (topology_graph.go) finds its connections.
+// owning .app bundle), rule (as the core and as the config spell it) with
+// its payload, chain, destination IP and source, so a topology node's label
+// (topology_graph.go) finds its connections.
 func haystack(cn model.Connection) string {
 	src := cn.SourceIP
 	if cn.SourcePort != "" {
 		src += ":" + cn.SourcePort
 	}
-	return cn.Host + " " + cn.Process + " " + cn.ProcessPath + " " + ruleName(cn) + " " + cn.RulePayload + " " + chain(cn) + " " + cn.DstIP + " " + src
+	return cn.Host + " " + cn.Process + " " + cn.ProcessPath + " " + cn.Rule + " " + ruleName(cn) + " " + cn.RulePayload + " " + chain(cn) + " " + cn.DstIP + " " + src
 }
 
 // sortRows returns rows in the order s asks for, newest first among
@@ -206,7 +211,9 @@ func sortRows(rows []model.Connection, s ui.SortOrder) []model.Connection {
 		case "rule":
 			k.text = ruleName(*cn)
 		case "chain":
-			k.text = chain(*cn)
+			// As the cell reads: the node, then the groups.
+			node, via := exitParts(*cn)
+			k.text = nodeName(node, *cn) + "\x00" + via
 		case "up":
 			k.num = cn.UpSpeed
 		case "total":
@@ -259,51 +266,10 @@ func durationAt(cn model.Connection, now time.Time) time.Duration {
 
 // ruleName shows the rule as Mihomo's config spells it (DomainSuffix → DOMAIN-SUFFIX).
 func ruleName(cn model.Connection) string {
-	switch cn.Rule {
-	case "":
+	if cn.Rule == "" {
 		return "—"
-	case "Match":
-		return "MATCH"
-	case "Domain":
-		return "DOMAIN"
-	case "DomainSuffix":
-		return "DOMAIN-SUFFIX"
-	case "DomainKeyword":
-		return "DOMAIN-KEYWORD"
-	case "DomainRegex":
-		return "DOMAIN-REGEX"
-	case "GeoSite":
-		return "GEO-SITE"
-	case "GeoIP":
-		return "GEO-IP"
-	case "IPCIDR":
-		return "IPCIDR"
-	case "IPCIDR6":
-		return "IPCIDR6"
-	case "RuleSet":
-		return "RULE-SET"
-	case "ProcessName":
-		return "PROCESS-NAME"
-	case "ProcessPath":
-		return "PROCESS-PATH"
-	case "DstPort":
-		return "DST-PORT"
-	case "SrcPort":
-		return "SRC-PORT"
-	case "SrcIPCIDR":
-		return "SRC-IPCIDR"
 	}
-	var b strings.Builder
-	for i, r := range cn.Rule {
-		if i > 0 && r >= 'A' && r <= 'Z' {
-			prev := rune(cn.Rule[i-1])
-			if prev < 'A' || prev > 'Z' {
-				b.WriteByte('-')
-			}
-		}
-		b.WriteRune(r)
-	}
-	return strings.ToUpper(b.String())
+	return env.RuleTypeLabel(cn.Rule)
 }
 
 // foldCaptureConns drops the return legs of HTTPS decryption
@@ -401,7 +367,7 @@ func isIP(h string) bool {
 // processTip is the 进程 cell's tooltip: the name with the full path.
 func processTip(cn model.Connection) string {
 	if cn.IsInner() {
-		return i18n.T("链式代理的前置跳：澜流与内核为下一跳建立的连接，流量已计入它所服务的连接")
+		return i18n.T("为链式代理的下一跳建立的连接，流量已计入它所服务的连接")
 	}
 	if cn.ProcessPath == "" {
 		return cn.Process

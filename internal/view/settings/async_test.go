@@ -9,6 +9,7 @@ import (
 
 	"lanflow/internal/app/fake"
 	"lanflow/internal/model"
+	"lanflow/internal/view/env"
 	"lanflow/internal/view/env/envtest"
 )
 
@@ -105,9 +106,9 @@ func (g *gated) UpdateSettings(base, next model.Settings) error {
 	return err
 }
 
-func (g *gated) PreviewOverride(key, text string) ([]model.DiffLine, error) {
+func (g *gated) PreviewOverride(key, typ, text string) ([]model.DiffLine, error) {
 	g.enter("preview")
-	return g.Fake.PreviewOverride(key, text)
+	return g.Fake.PreviewOverride(key, typ, text)
 }
 
 func (g *gated) RuntimeConfig() ([]model.RuntimeLine, error) {
@@ -152,6 +153,7 @@ func waitForFrame(t *testing.T, tt *ui.Tester, what string, done func() bool) {
 func TestSavesRunOneAtATimeAndKeepLaterChanges(t *testing.T) {
 	g := newGated()
 	p, a, tt, r := asyncPage(t, g)
+	p.e.Shows = func(env.Page) bool { return false } // the user has left by the end
 
 	// A: saving starts and waits.
 	s := p.current()
@@ -320,7 +322,7 @@ func TestJobsWriteStateOnTheUIThread(t *testing.T) {
 		t.Fatal("cache sizes not read")
 	}
 	p.f2.davListOpen = true
-	p.davListJob("list", nil, "")
+	p.davListJob("list", "", nil, "")
 	frames()
 	if p.f2.davBusy != "" {
 		t.Fatalf("dav still busy: %q", p.f2.davBusy)

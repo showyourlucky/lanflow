@@ -52,6 +52,13 @@
             "null"
           ]
         },
+        "mac": {
+          "pattern": "^[0-9A-Fa-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "memoryKiB": {
           "type": "integer"
         },
@@ -61,6 +68,9 @@
             "string",
             "null"
           ]
+        },
+        "seq": {
+          "type": "integer"
         },
         "threads": {
           "type": "integer"
@@ -370,6 +380,12 @@
             ]
           },
           "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
             "type": [
               "string",
               "null"
@@ -819,6 +835,16 @@
         "closeToTray": {
           "type": "boolean"
         },
+        "closeWindow": {
+          "enum": [
+            "tray",
+            "quit"
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "coreAutoCheck": {
           "type": "boolean"
         },
@@ -1047,7 +1073,9 @@
         "language": {
           "enum": [
             "zh",
-            "en"
+            "en",
+            "ja",
+            "ko"
           ],
           "type": [
             "string",

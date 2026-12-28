@@ -12,9 +12,13 @@ type Options struct {
 	LogDir      string // core log
 	CacheDir    string // exit probe cache
 	ResourceDir string // bundled geodata (geo/) and helper binary
-	Mac         bool   // running on macOS (labels and helper binary name)
-	// Language is the language of a first run, "zh" or "en" (docs/design.md
-	// §5.8), when no settings file exists yet; "" keeps the default (zh).
+	// NoBackupDir is, on a phone, the directory for what the system's backup
+	// must leave out (probe_history.go); "" elsewhere: DataDir will do.
+	NoBackupDir string
+	Mac         bool // running on macOS (labels and helper binary name)
+	// Language is the language of a first run, one of i18n.Languages
+	// (docs/design.md §5.8), when no settings file exists yet; "" keeps the
+	// default (zh).
 	// main derives it from the system's preferred languages.
 	Language string
 	// Version is the app's version, stamped on error records and feedback
@@ -29,6 +33,12 @@ type Options struct {
 	// beside the executable (<exe dir>\data): main moves it into DataDir once
 	// (MoveDataDir). "" everywhere else.
 	MigratedFrom string
+	// Notices are those the previous run kept that were not resolved: they
+	// stand again (Service.resumeNotices).
+	Notices []Notice
+	// Messages are where what is told is kept (KeepMessages); nil keeps it
+	// in memory alone.
+	Messages *MessageStore
 }
 
 // DefaultOptions returns the platform's conventional directories for appName:
@@ -50,11 +60,14 @@ func DefaultOptions(appName string) Options {
 		o.DataDir = filepath.Join(home, "Library", "Application Support", appName)
 		o.LogDir = filepath.Join(home, "Library", "Logs", appName)
 		o.CacheDir = filepath.Join(home, "Library", "Caches", appName)
+		o.NoBackupDir = filepath.Join(o.DataDir, "no-backup") // marked by excludeFromBackup
 	case "android":
 		// HOME is the app's private files directory (MyGo's host sets it).
 		o.DataDir = filepath.Join(home, appName)
 		o.LogDir = filepath.Join(home, appName, "logs")
 		o.CacheDir = filepath.Join(home, appName, "cache")
+		// Context.getNoBackupFilesDir, beside the files directory.
+		o.NoBackupDir = filepath.Join(filepath.Dir(home), "no_backup", appName)
 	case "windows":
 		roaming := os.Getenv("APPDATA")
 		if roaming == "" {
@@ -96,9 +109,14 @@ func DefaultOptions(appName string) Options {
 
 // resourceDir finds the directory holding bundled resources: the app
 // bundle's Resources folder on macOS, a resources/ folder or the executable's
-// own folder otherwise, and ./bin during development.
+// own folder otherwise (on iOS the app bundle), and ./bin during
+// development. On Android they are in the APK: MyGo's host copies them out
+// and says where (mygo.PathResources).
 func resourceDir() string {
 	var candidates []string
+	if dir := os.Getenv("MYGO_RESOURCES"); dir != "" && runtime.GOOS == "android" {
+		candidates = append(candidates, dir)
+	}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
 		candidates = append(candidates,

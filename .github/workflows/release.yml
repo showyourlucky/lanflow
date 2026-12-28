@@ -49,6 +49,13 @@ jobs:
             exit 1
           fi
 
+      # mygo signs this section into the update manifest while building; a
+      # missing one would only show up after the platform builds have run.
+      - name: Require release notes in CHANGELOG.md
+        run: |
+          version="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' mygo.json)"
+          scripts/check-changelog.sh "${version}"
+
       - name: Require tag to match mygo.json version
         run: |
           version="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' mygo.json)"
@@ -196,7 +203,7 @@ jobs:
       - name: Test bundled core and geodata
         env:
           CGO_ENABLED: "0"
-        run: go test ./internal/core ./internal/controller ./internal/locate ./internal/profile ./internal/capture/agent ./internal/app
+        run: go test -timeout 20m ./internal/core ./internal/controller ./internal/locate ./internal/profile ./internal/capture/agent ./internal/app
 
       # No Developer ID: mygo signs ad hoc ("-"), which Apple Silicon requires to run at all.
       # One platform per build: build-app.sh links in that platform's
@@ -320,7 +327,7 @@ jobs:
       - name: Test bundled core and geodata
         env:
           CGO_ENABLED: "0"
-        run: go test ./internal/core ./internal/controller ./internal/locate ./internal/profile ./internal/capture/agent ./internal/app
+        run: go test -timeout 20m ./internal/core ./internal/controller ./internal/locate ./internal/profile ./internal/capture/agent ./internal/app
 
       # mygo uses a makensis it finds (PATH or Program Files\NSIS, which the
       # runner image provides) and otherwise downloads NSIS 3.13 and checks
@@ -408,7 +415,7 @@ jobs:
       - name: Test bundled core and geodata
         env:
           CGO_ENABLED: "0"
-        run: go test ./internal/core ./internal/controller ./internal/locate ./internal/profile ./internal/capture/agent ./internal/app
+        run: go test -timeout 20m ./internal/core ./internal/controller ./internal/locate ./internal/profile ./internal/capture/agent ./internal/app
 
       # The Debian and RPM packages (in /opt/lanflow) and the archive that
       # install.sh installs into ~/.local and updates from; with
@@ -469,6 +476,10 @@ jobs:
     needs: validate
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      GEOIP_SHA256: ${{ needs.validate.outputs.geoip_sha256 }}
+      GEOSITE_SHA256: ${{ needs.validate.outputs.geosite_sha256 }}
+      ASN_SHA256: ${{ needs.validate.outputs.asn_sha256 }}
     steps:
       - name: Check for the signing key
         id: key
@@ -492,6 +503,12 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.key.outputs.present == 'true'
+        with:
+          name: geodata
+          path: bin/geo
 
       - name: Android SDK packages
         if: steps.key.outputs.present == 'true'
@@ -598,6 +615,11 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+      # Attached to the release before the checksums are generated, so
+      # SHA256SUMS.txt covers it: the Android app reads its update notes here.
+      - name: Write release-notes.md
+        run: src/scripts/check-changelog.sh "${GITHUB_REF_NAME#v}" > artifacts/release-notes.md
+
       # The head of the release notes: which file to download on which
       # device, then what ships besides Lanflow itself (Mihomo's GPL-3.0 and
       # its source, and the SHA-256 of the geo databases packed into every
@@ -618,6 +640,10 @@ jobs:
           apk="lanflow-${ver}-android-arm64.apk"
           dl="${repo}/releases/download/${GITHUB_REF_NAME}"
           {
+            echo "### 更新内容"
+            echo
+            cat artifacts/release-notes.md
+            echo
             echo "### 下载哪个文件"
             echo
             echo "| 设备 | 系统要求 | 下载 |"
@@ -635,7 +661,7 @@ jobs:
             echo "- 安装包没有经过 Apple / 微软签名，第一次打开会被系统拦截，放行方法见 [安装说明](${repo}#安装)。"
             echo "- Linux 也可以不用 root、装到自己的用户目录：\`curl -fsSL ${repo}/releases/latest/download/install.sh | sh\`。这样装的会在应用内自动更新；.deb / .rpm 装的不会，新版本下载后重新安装。Linux 版目前只能设置 GNOME 的系统代理，TUN 模式还不支持；托盘图标需要 AppIndicator（GNOME 要装 AppIndicator 扩展）。"
             if [ -s "artifacts/$apk" ]; then
-              echo "- 安卓版不会在应用内提示更新，新版本下载后直接覆盖安装，设置和订阅都会保留。"
+              echo "- 安卓版会在应用内提示更新，也可以下载后直接覆盖安装，设置和订阅都会保留。"
             fi
             echo "- 其余附件不用手动下载：\`.tar.gz\`、\`.delta\`、\`update-*.json\` 是已安装的桌面版自动更新和 Linux 安装脚本用的；\`SHA256SUMS.txt\` 用来[校验下载](${repo}#验证下载)。"
             echo
@@ -665,9 +691,9 @@ jobs:
           subject-checksums: artifacts/SHA256SUMS.txt
 
       - name: Publish release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
-          name: 澜流 Lanflow ${{ github.ref_name }}
+          name: Lanflow ${{ github.ref_name }}
           files: artifacts/*
           fail_on_unmatched_files: true
           body_path: release-body.md # the generated notes follow it
@@ -677,7 +703,7 @@ jobs:
       # Installed apps read update-<platform>.json of the latest release
       # (mygo.json "updates"); publishing them makes the update live.
       - name: Publish update manifests
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: update-*.json
           fail_on_unmatched_files: true

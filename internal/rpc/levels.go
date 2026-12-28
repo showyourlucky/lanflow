@@ -33,11 +33,13 @@ var methodLevels = map[string]Level{
 	"ConfigDir":              LevelRead,
 	"LogDir":                 LevelRead,
 	"OnChange":               LevelRead, // served as subscribe
+	"RetryNotice":            LevelUI,   // a button of the window's notifications
 
 	// ---- core & switches ----
 	"StartCore":          LevelWrite,
 	"StopCore":           LevelWrite,
 	"RestartCore":        LevelWrite,
+	"CancelStart":        LevelWrite,
 	"SetSystemProxy":     LevelWrite,
 	"SetTUN":             LevelWrite,
 	"TUNHelperInstalled": LevelRead,
@@ -47,16 +49,19 @@ var methodLevels = map[string]Level{
 	"ResolveRecovery":    LevelUI,
 
 	// ---- proxies ----
-	"SelectProxy":         LevelWrite,
-	"TestGroupDelay":      LevelRead,
-	"TestProxyDelay":      LevelRead,
-	"TestAllDelays":       LevelRead,
-	"SetMainGroup":        LevelWrite,
-	"ProxyProviders":      LevelRead,
+	"SelectProxy":             LevelWrite,
+	"UnfixProxy":              LevelWrite,
+	"TestGroupDelay":          LevelRead,
+	"TestProxyDelay":          LevelRead,
+	"TestAllDelays":           LevelRead,
+	"CancelDelayTests":        LevelRead,
+	"SuggestPort":             LevelRead,
+	"SetMainGroup":            LevelWrite,
+	"ProxyProviders":          LevelRead,
 	"UpdateProxyProvider":     LevelWrite,
 	"UpdateAllProxyProviders": LevelWrite,
-	"HealthCheckProvider": LevelRead,
-	"IconData":            LevelRead,
+	"HealthCheckProvider":     LevelRead,
+	"IconData":                LevelRead,
 
 	// ---- UI state ----
 	"UIState":       LevelUI,
@@ -100,17 +105,19 @@ var methodLevels = map[string]Level{
 	"ResetTrafficStats":  LevelDanger,
 
 	// ---- rules ----
-	"SaveCustomRule":     LevelWrite,
-	"DeleteCustomRule":   LevelWrite,
-	"MoveCustomRule":     LevelWrite,
-	"SetRuleDisabled":    LevelWrite,
-	"TestRule":           LevelRead,
+	"RefreshRules":           LevelRead,
+	"SaveCustomRule":         LevelWrite,
+	"DeleteCustomRule":       LevelWrite,
+	"MoveCustomRule":         LevelWrite,
+	"SetRuleDisabled":        LevelWrite,
+	"TestRule":               LevelRead,
 	"UpdateRuleProvider":     LevelWrite,
 	"UpdateAllRuleProviders": LevelWrite,
 
 	// ---- exits & network ----
 	"ProbeExits":       LevelRead,
 	"RefreshNetwork":   LevelRead,
+	"CurrentWiFi":      LevelUI, // where the user is; a click in the window
 	"TestSites":        LevelRead,
 	"DNSQuery":         LevelRead,
 	"FlushDNSCache":    LevelWrite,
@@ -122,11 +129,17 @@ var methodLevels = map[string]Level{
 	"RunLeakCheckWith": LevelRead,
 
 	// ---- 检测 page ----
-	"Probe":        LevelRead,
-	"ProbeRegions": LevelRead,
-	"ProbeIP":      LevelRead,
-	"ProbeUnlock":  LevelRead,
-	"ProbeRegion":  LevelRead,
+	"Probe":             LevelRead,
+	"ProbeIP":           LevelRead,
+	"ProbeUnlock":       LevelRead,
+	"ProbeAll":          LevelUI,
+	"StopProbe":         LevelUI,
+	"ProbeStability":    LevelUI,
+	"ProbeReach":        LevelUI,
+	"ProbeLists":        LevelUI,
+	"UpdateProbeLists":  LevelUI,
+	"ProbeHistory":      LevelUI,
+	"ClearProbeHistory": LevelUI,
 
 	// ---- settings ----
 	"EffectiveDNS":     LevelRead,
@@ -164,15 +177,24 @@ var methodLevels = map[string]Level{
 
 	// ---- configuration sync ----
 	"ConfigSyncStatus":      LevelRead,
+	"LookForICloud":         LevelUI,
 	"SetConfigSync":         LevelDanger, // writes outside the data directory
 	"SetConfigSyncAuto":     LevelDanger, // changes sync mode
 	"SyncConfigNow":         LevelDanger, // reads or writes outside the data directory
 	"ImportConfigFile":      LevelUI,     // reads a user-chosen file and may take a passphrase
 	"ResolveConfigConflict": LevelDanger,
 	"ApplyConfigFile":       LevelWrite, // like the settings writes; undo restores settings, rules and overrides
+	"ConfirmSyncFile":       LevelUI,    // the user's confirmation of an unverified change: never an agent's
 	"SetSyncPassphrase":     LevelUI,    // the passphrase is typed in the window only, never by an agent
 	"UnlockSync":            LevelUI,
 	"ForgetSyncPassphrase":  LevelUI,
+
+	// ---- data bundle ----
+	"DataBundlePlan":         LevelRead,   // reads only
+	"DataBundleApply":        LevelDanger, // writes the sync folder and this machine's data
+	"ExportLanflowPack":      LevelUI,     // takes the export passphrase
+	"ImportLanflowPackPlan":  LevelUI,     // takes the export passphrase
+	"ImportLanflowPackApply": LevelDanger, // writes this machine's data
 
 	// ---- aTrust ----
 	"ATrustReference":    LevelRead,
@@ -190,13 +212,16 @@ var methodLevels = map[string]Level{
 	"TestMirrors": LevelRead,
 
 	// ---- WebDAV backup ----
-	"WebDAVInfo":                  LevelRead,
-	"SetWebDAVPassword":           LevelDanger,
-	"SetWebDAVBackupPassphrase":   LevelUI,
-	"HasWebDAVBackupPassphrase":   LevelRead,
-	"TestWebDAV":                  LevelRead,
+	"WebDAVInfo":                LevelRead,
+	"SetWebDAVPassword":         LevelDanger,
+	"SetWebDAVBackupPassphrase": LevelUI,
+	"HasWebDAVBackupPassphrase": LevelRead,
+	// Testing and listing sign in with the stored password and confirm
+	// the server for automatic backups (webdavClient): to a server that
+	// arrived through sync or an import they would send the password.
+	"TestWebDAV":                  LevelDanger,
 	"BackupNow":                   LevelDanger,
-	"ListBackups":                 LevelRead,
+	"ListBackups":                 LevelDanger,
 	"RestoreBackup":               LevelDanger,
 	"RestoreBackupWithPassphrase": LevelUI,
 	"DeleteBackup":                LevelDanger,
@@ -249,6 +274,28 @@ var methodLevels = map[string]Level{
 	"AppIcon":                    LevelRead,
 	"AndroidBatteryStatus":       LevelRead,
 	"RequestBatteryUnrestricted": LevelUI,
+
+	// ---- 消息: about the user, in the user's words ----
+	"Messages":        LevelUI,
+	"ReadMessages":    LevelUI,
+	"IgnoreMessage":   LevelUI,
+	"ClearMessages":   LevelUI,
+	"RestoreMessages": LevelUI,
+	"KeepMessage":     LevelUI,
+
+	// ---- the system's permissions ----
+	// Only a click in the window makes the system prompt.
+	"Permissions":            LevelRead,
+	"NotificationPermission": LevelRead,
+	"AndroidChannelsOff":     LevelRead,
+	"RecheckPermissions":     LevelUI,
+	"RequestPermissions":     LevelUI,
+	"RunPermissionOp":        LevelUI,
+	"SwitchCore":             LevelUI,
+	"CancelPermission":       LevelUI,
+	"OpenPermissionSettings": LevelUI,
+	"Unreadable":             LevelRead, // names, no secrets
+	"NewLocalKey":            LevelUI,
 
 	"Shutdown": LevelDanger,
 }

@@ -56,7 +56,10 @@ func (s *Service) takeOver() bool {
 	}
 	spec := core.Spec{Bin: bin, WorkDir: s.workDir, Config: s.runtime, Controller: s.ctrlAddr, LogFile: logFile}
 	ctx, cancel := s.svcCtx(10 * time.Second)
-	err := s.d.mgr.Adopt(ctx, spec, s.runnerFor(stray.tun))
+	err := errOpenProxy
+	if !s.lacksLockedAuth(s.runtime) {
+		err = s.d.mgr.Adopt(ctx, spec, s.runnerFor(stray.tun))
+	}
 	cancel()
 	if err == nil {
 		s.alog.Infof("took over the running core (tun=%v)", stray.tun)
@@ -71,12 +74,12 @@ func (s *Service) takeOver() bool {
 		s.noteRootStopped()
 	}
 	scancel()
-	_, proxyOurs := s.leftoverProxy()
+	_, proxyOurs, _ := s.leftoverProxy()
 	if err := s.startLocked(); err != nil {
 		// As after an ordinary crash: offer to put the proxy back.
 		s.detectRecovery()
 		s.releaseDNS()
-		s.em.emit(TopicNotice, TopicStatus)
+		s.em.emit(TopicStatus)
 		return true
 	}
 	if proxyOurs {
@@ -93,9 +96,14 @@ func (s *Service) adoptedLocked(set model.Settings, privileged bool) {
 	tun := privileged && set.TUN
 	if cfg, err := s.d.ctrl.Configs(vctx); err == nil {
 		tun = cfg.Tun.Enable
+		if onPhone() { // it may not run what the settings say (adoptVPN)
+			set = runningAs(set, cfg)
+		}
 	}
 	vcancel()
+	ids := s.runtimeRuleIDsLocked()
 	s.mu.Lock()
+	s.setRunningRulesLocked(ids)
 	st := &s.state.st
 	st.Core = model.CoreRunning
 	st.CoreError = ""
@@ -109,10 +117,11 @@ func (s *Service) adoptedLocked(set model.Settings, privileged bool) {
 	s.setConnsLocked(nil)
 	s.state.tracker = connTracker{}
 	s.mu.Unlock()
-	if _, ours := s.leftoverProxy(); ours {
+	if _, ours, _ := s.leftoverProxy(); ours {
 		s.reclaimProxyLocked()
 	}
 	s.em.emit(TopicStatus, TopicTraffic, TopicConns)
+	s.settleRunning()
 	s.syncDNS()
 	s.startStreams()
 	s.afterConfigChange()

@@ -94,7 +94,7 @@ func findings(st model.Status, rep DiagReport) []string {
 		out = append(out, fmt.Sprintf("内核状态为 %s：%s", st.Core, st.CoreError))
 	}
 	if st.Core == model.CoreRunning && !st.SystemProxy && !st.TUN {
-		out = append(out, "系统代理和 TUN 都没有开启：只有手动设置了代理的应用会经过澜流")
+		out = append(out, "系统代理和 TUN 都没有开启：只有手动设置了代理的应用会经过 Lanflow")
 	}
 	if !st.HasSubscriptions {
 		out = append(out, "还没有任何订阅")
@@ -120,7 +120,7 @@ func findings(st model.Status, rep DiagReport) []string {
 		out = append(out, "所有测试网站直连都无法访问：本机网络可能断开")
 	}
 	for _, it := range rep.Leak.Items {
-		if it.Status == model.LeakFail || it.Status == model.LeakWarn {
+		if it.Status == model.LeakFail || it.Status == model.LeakWarn || it.Status == model.LeakUnknown {
 			out = append(out, fmt.Sprintf("泄漏检查 %s：%s", it.Name, it.Summary))
 		}
 	}
@@ -187,7 +187,7 @@ func DiagnoseSite(c *remote.Client, host string) (SiteReport, error) {
 		rep.Findings = append(rep.Findings, fmt.Sprintf("%s 按规则直连：如果它需要代理，可以添加规则让它走代理组", host))
 	}
 	if len(rep.Findings) == 0 {
-		rep.Findings = []string{"规则、DNS 和出口节点都正常；问题可能在网站本身或应用没有经过澜流（检查系统代理或 TUN）"}
+		rep.Findings = []string{"规则、DNS 和出口节点都正常；问题可能在网站本身或应用没有经过 Lanflow（检查系统代理或 TUN）"}
 	}
 	return rep, nil
 }

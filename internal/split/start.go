@@ -35,14 +35,13 @@ func start(exe string, detach func(*exec.Cmd), args ...string) (int, error) {
 	return pid, nil
 }
 
-// StartService starts the service process of exe.
-func StartService(exe string, login bool) error {
+// StartService starts the service process of exe and returns its pid.
+func StartService(exe string, login bool) (int, error) {
 	args := []string{ServiceFlag}
 	if login {
 		args = append(args, LoginFlag)
 	}
-	_, err := start(exe, detachService, args...)
-	return err
+	return start(exe, detachService, args...)
 }
 
 // StartWindow starts a window process of exe that opens open ("" =
@@ -83,16 +82,23 @@ type ConnectOptions struct {
 	OnUI    func(rpc.UICommand)
 	OnState func(up bool, err error)
 	Hold    func() bool
+	// OnRefused, unless nil, is told of each attempt to reconnect that the
+	// service pid refused, for its protocol version or as another copy of
+	// Lanflow. version is its own, "" for one too old to say.
+	OnRefused func(pid int, version string)
 	// NeedsReplace, when set, checks whether a running service PID should
 	// be replaced (e.g. a non-elevated service when the window is elevated).
 	NeedsReplace func(pid int) bool
+	// KeepOthers: never end a service another executable runs; Connect
+	// returns an *OtherCopyError instead (development builds).
+	KeepOthers bool
 
 	replaced bool // an older service was replaced already (Connect)
 }
 
 // ErrNotSplit: the serving process is a single-process Lanflow (an older
 // version, or LANFLOW_SINGLE) and showed its own window.
-var ErrNotSplit = i18n.Error("澜流以单进程方式运行，已显示它自己的窗口")
+var ErrNotSplit = i18n.Error("Lanflow 以单进程方式运行，已显示它自己的窗口")
 
 // dial is remote.Dial; tests replace it.
 var dial = remote.Dial
@@ -116,7 +122,12 @@ func Connect(ctx context.Context, o ConnectOptions) (*remote.Client, rpc.AttachR
 		Reconnect: &remote.Reconnect{
 			Start:   o.Start,
 			OnState: o.OnState,
-			Hold:    func() bool { return replacing.Load() || hold != nil && hold() },
+			OnFail: func(err error) {
+				if e, ok := refused(err); ok && o.OnRefused != nil {
+					o.OnRefused(e.PID, e.Version)
+				}
+			},
+			Hold: func() bool { return replacing.Load() || hold != nil && hold() },
 			// After a reconnect the window attaches again; a window that
 			// another process took over meanwhile is not expected (the
 			// service only forwards while this one is attached).
@@ -128,7 +139,7 @@ func Connect(ctx context.Context, o ConnectOptions) (*remote.Client, rpc.AttachR
 	c, err := dial(ctx, ro)
 	if errors.Is(err, rpc.ErrNotRunning) && o.Start != nil {
 		if err := o.Start(); err != nil {
-			return nil, rpc.AttachResult{}, fmt.Errorf(i18n.T("无法启动澜流后台服务: %w"), err)
+			return nil, rpc.AttachResult{}, fmt.Errorf(i18n.T("无法启动 Lanflow 后台服务: %w"), err)
 		}
 		deadline := time.Now().Add(o.Wait)
 		for {
@@ -162,7 +173,7 @@ func Connect(ctx context.Context, o ConnectOptions) (*remote.Client, rpc.AttachR
 		// The app was updated while the service ran: the window is the
 		// new version, the service still the old one. End it and start
 		// the new one, once.
-		// It is asked to quit as 退出澜流 does first: it then restores the
+		// It is asked to quit as 退出 Lanflow does first: it then restores the
 		// system proxy and stops the core (on Windows, Terminate could not
 		// let it).
 		quit := func() error { return c.QuitService() }
@@ -208,11 +219,11 @@ func Connect(ctx context.Context, o ConnectOptions) (*remote.Client, rpc.AttachR
 
 // ErrOldService: a Lanflow from before the split serves the local
 // interface (it has the window ops missing); it must be quit first.
-var ErrOldService = i18n.Error("另一个旧版本的澜流正在运行：请先退出它，再打开澜流")
+var ErrOldService = i18n.Error("另一个旧版本的 Lanflow 正在运行：请先退出它，再打开 Lanflow")
 
 // OldServiceText is ErrOldService for the user, translated.
 func OldServiceText() string {
-	return i18n.T("另一个旧版本的澜流正在运行：请先退出它，再打开澜流")
+	return i18n.T("另一个旧版本的 Lanflow 正在运行：请先退出它，再打开 Lanflow")
 }
 
 // olderService reports the pid of a service older than this window (an
@@ -239,20 +250,63 @@ func olderService(c *remote.Client, o ConnectOptions) (int, bool) {
 // protocolMismatch reports a handshake refused for the protocol version,
 // with the serving process.
 func protocolMismatch(err error) (int, bool) {
+	e, ok := refused(err)
+	return e.PID, ok
+}
+
+func refused(err error) (rpc.ErrorData, bool) {
 	var re *rpc.Error
 	if errors.As(err, &re) && re.Code == rpc.CodeHandshake && re.Data != nil && re.Data.Kind == "protocol" && re.Data.PID > 0 {
-		return re.Data.PID, true
+		return *re.Data, true
 	}
-	return 0, false
+	return rpc.ErrorData{}, false
+}
+
+// Program is an executable file as it was when a process started, which an
+// update may replace later.
+type Program struct{ file os.FileInfo }
+
+// ThisProgram is the one at exe, called as this process starts.
+func ThisProgram(exe string) Program {
+	fi, err := os.Stat(exe)
+	if err != nil {
+		return Program{}
+	}
+	os.SameFile(fi, fi) // on Windows this looks up now which file it is
+	return Program{fi}
+}
+
+// OfService is the executable the service pid runs, to open a window of its
+// version with; "" when that is unknown or gone. same: it is p's file still, as
+// an older version was put in the place of the service's.
+func (p Program) OfService(pid int) (exe string, same bool) {
+	if pid <= 0 {
+		return "", false
+	}
+	exe, _ = rpc.SameProgram(pid)
+	fi, err := os.Stat(exe)
+	if err != nil {
+		return "", false
+	}
+	return exe, p.is(fi)
+}
+
+func (p Program) is(fi os.FileInfo) bool {
+	return p.file != nil && os.SameFile(p.file, fi) && p.file.Size() == fi.Size() && p.file.ModTime().Equal(fi.ModTime())
 }
 
 // replace ends the older service pid (StopService, asking it with quit
 // first when there is a way to) and cleans up after it.
 func (o ConnectOptions) replace(pid int, quit func() error) error {
+	if o.KeepOthers {
+		if err := otherCopy(pid, nil); err != nil {
+			return err
+		}
+	}
 	so := o.Stop
 	so.Quit = quit
 	if err := StopService(pid, so); err != nil {
-		return fmt.Errorf(i18n.T("无法结束旧的澜流后台服务: %w"), err)
+		return fmt.Errorf(i18n.T("无法结束旧的 Lanflow 后台服务: %w"), err)
 	}
 	if o.Cleanup != nil {
 		o.Cleanup()
@@ -263,5 +317,5 @@ func (o ConnectOptions) replace(pid int, quit func() error) error {
 // NoServiceText says, translated, that the window cannot reach a service
 // that runs.
 func NoServiceText(err error) string {
-	return i18n.Tf("澜流后台服务正在运行，但无法连接（%s）。请在活动监视器或任务管理器中结束 Lanflow 后再打开。", err.Error())
+	return i18n.Tf("Lanflow 后台服务正在运行，但无法连接（%s）。请在活动监视器或任务管理器中结束 Lanflow 后再打开。", err.Error())
 }

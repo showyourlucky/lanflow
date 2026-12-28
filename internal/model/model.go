@@ -30,31 +30,54 @@ const (
 
 // Status is the top-level runtime state shown in the sidebar, overview and tray.
 type Status struct {
-	Core        CoreState
-	CoreError   string // human-readable summary when Core == CoreError / CoreMissing
-	CoreVersion string // e.g. "v1.19.33"
-	StartedAt   time.Time
+	Core      CoreState
+	CoreError string // human-readable summary when Core == CoreError / CoreMissing
+	// CoreErrorKind says what kind of failure CoreError is while Core ==
+	// CoreError: CoreErrorPort, or "" for any other. A missing binary is
+	// Core == CoreMissing.
+	CoreErrorKind string
+	CoreVersion   string // e.g. "v1.19.33"
+	StartedAt     time.Time
 
-	SystemProxy  bool // the system proxy currently points at Lanflow and Lanflow set it
-	TUN          bool // TUN is enabled in the running config
+	SystemProxy bool // the system proxy currently points at Lanflow and Lanflow set it
+	TUN         bool // TUN is enabled in the running config
+	// TUNChanging is where API.SetTUN is taking TUN, from the call until it
+	// returns: "on" or "off", "" when none is under way. The other ways TUN
+	// comes or goes (a start of the core, saved settings) do not set it.
+	TUNChanging  string
 	TUNAvailable bool // the privileged helper is installed and reachable
 	// HelperReinstall: a helper is installed but of another version or
-	// protocol than this app ships, so TUN needs a reinstall.
+	// protocol than this app ships, or with another core than the one in
+	// use, so TUN needs a reinstall.
 	HelperReinstall bool
 	Mode            Mode
 	MixedPort       int
 	AllowLAN        bool
 	LANAddress      string // e.g. "192.168.1.23", empty if unknown
+	// AuthLocked: proxy authentication is stored but cannot be decrypted
+	// (the keychain did not give the key). With none of it readable the core
+	// refuses every client that needs one, rather than letting all in.
+	AuthLocked bool
+	// NeedsKeychain: the core is stopped because it needs a password that the
+	// keychain does not give before the user allows it. StartCore is an
+	// AuthError then.
+	NeedsKeychain bool
 
-	Up, Down           int64 // current speed, bytes per second
-	ProxyUp, ProxyDown int64 // current proxied traffic speed, bytes per second
+	Up, Down             int64 // current speed, bytes per second
+	ProxyUp, ProxyDown   int64 // current proxied traffic speed, bytes per second
 	DirectUp, DirectDown int64 // current DIRECT traffic speed, bytes per second
-	TotalUp, TotalDown int64 // since core start, bytes
-	Memory             int64 // core memory, bytes
-	Connections        int   // active connections
-	GroupCount         int   // visible proxy groups (excluding hidden and GLOBAL)
-	RuleCount          int   // active runtime rules
-	OverrideCount      int   // configured overrides
+	TotalUp, TotalDown   int64 // since core start, bytes
+	Memory               int64 // core memory, bytes
+	AppMemory            int64 // memory of the process AppPID, bytes; 0 if unknown
+	AppPID               int   // Lanflow's process the service runs in: the window's own, or the one behind it
+	Connections          int   // active connections
+	GroupCount           int   // visible proxy groups (excluding hidden and GLOBAL)
+	RuleCount            int   // active runtime rules
+	OverrideCount        int   // configured overrides
+
+	// ChainsBroken is why the running configuration leaves out some of the
+	// chains (SetProxyChains), a line for each, "" while all work.
+	ChainsBroken string
 
 	CurrentSubscription string // subscription ID in use, "" if none
 	HasSubscriptions    bool
@@ -79,6 +102,10 @@ type Status struct {
 	SubsUpdatingDone  int
 	SubsUpdatingTotal int
 }
+
+// CoreErrorPort is the Status.CoreErrorKind of a start that failed because
+// another program holds the mixed port (API.SuggestPort finds a free one).
+const CoreErrorPort = "port"
 
 // Import phases reported in Status.ImportPhase.
 const (
@@ -116,6 +143,7 @@ type ProxyGroup struct {
 	Name   string
 	Type   GroupType
 	Now    string   // currently selected member ("" for load-balance)
+	Fixed  string   // 非 selector 分组手动固定的节点名，"" 表示未固定（自动选择）
 	All    []string // members in order (nodes or other groups)
 	Hidden bool
 	// Icon is the group's `icon` field from the config: an http(s) URL, a
@@ -124,11 +152,24 @@ type ProxyGroup struct {
 	Icon string
 }
 
+// CanFix 返回该代理组是否支持手动固定节点（Mihomo 原生支持 url-test 与 fallback）。
+func (g ProxyGroup) CanFix() bool {
+	return g.Type == GroupURLTest || g.Type == GroupFallback
+}
+
 // ProxySnapshot is the whole proxy view.
 type ProxySnapshot struct {
 	Groups    []ProxyGroup     // config order; GLOBAL last (UI shows it only in global mode)
 	Proxies   map[string]Proxy // by name, includes groups, DIRECT, REJECT
 	MainGroup string           // the user's "main" group (first select group by default)
+	// TestDone and TestTotal count the nodes of the delay tests in progress
+	// (TestGroupDelay, TestProxyDelay, TestAllDelays), added up while several
+	// run: both are 0 when none does.
+	TestDone, TestTotal int
+	// ProvidersRead reports that API.ProxyProviders is what the core has: its
+	// last read succeeded. Without it a node missing from both lists may exist
+	// all the same; no provider at all does not tell.
+	ProvidersRead bool
 }
 
 // Subscription is one imported profile.
@@ -161,6 +202,14 @@ type Subscription struct {
 	// lanflow.yaml as a keychain reference this machine's keychain does
 	// not have; the user enters the link again (EditSubscription).
 	NeedsURL bool
+	// LinkLocked: NeedsURL because the link, which is on this machine,
+	// cannot be decrypted now (Status.AuthLocked says why); it comes back
+	// when Lanflow starts with the key.
+	LinkLocked bool
+	// SourceProblems: LastError is about sources of an aggregate subscription
+	// that failed, while the update itself succeeded. Like LastError it is
+	// of this machine (profiles.json only).
+	SourceProblems bool `json:",omitempty"`
 	// ETag, LastModified and ContentHash (hex SHA-256) are local conditional-GET
 	// and skip-reload metadata persisted in profiles.json only (never written
 	// to portable lanflow.yaml).
@@ -227,7 +276,8 @@ type Rule struct {
 	Disabled bool
 	HitCount int64
 	HitAt    time.Time
-	Custom   bool // came from Lanflow's custom rules
+	Custom   bool   // came from Lanflow's custom rules (CustomID != "")
+	CustomID string // the CustomRule it came from, "" for any other rule
 }
 
 // CustomRule is a user rule kept by Lanflow and placed before subscription rules.
@@ -264,6 +314,10 @@ type ProxyProvider struct {
 	Checking                bool // health check in progress
 }
 
+// DisclaimerVersion is the version of the disclaimer (internal/view/disclaimer).
+// Raising it asks every user to agree again.
+const DisclaimerVersion = 1
+
 // UIState is small presentation state the UI asks the service to remember
 // across restarts (persisted with the settings; never affects the core).
 type UIState struct {
@@ -275,11 +329,9 @@ type UIState struct {
 	ProxyHideTimeout   bool     // the 代理 page hides timed-out nodes
 	ProxyProvidersOpen bool     // the 代理 page's 代理集合 section is expanded
 	PinnedProxies      []string `json:"pinnedProxies,omitempty"` // favorite/pinned proxy names
-	// NetTab is the 网络 page's tab: "overview", "connectivity" or "dns";
-	// ProbeTab the 检测 page's: "leak", "ip", "unlock" or "region".
+	// NetTab is the 网络 page's tab: "overview", "connectivity" or "dns".
 	// "" or an unknown key = the first tab.
 	NetTab    string
-	ProbeTab  string
 	LogLevel  string // the 日志 page's lowest level shown ("debug"…"error"); "" = default
 	LogSource string // the 日志 page's source: "core" or "app"; "" = default
 	LogWrap   bool   // the 日志 page breaks long lines instead of cutting them
@@ -287,6 +339,44 @@ type UIState struct {
 	// internal/view/env/pane.go): detail panel widths, split positions.
 	// Absent = the pane's default.
 	Sizes map[string]float32
+	// HapticsOff turns the haptic feedback of phones and tablets off.
+	HapticsOff bool
+	// GuideDone: the user went through the guide for new users, or skipped it.
+	GuideDone bool
+	// GuideStarted: the first import has led into the guide. It goes on after a
+	// restart until GuideDone.
+	GuideStarted bool
+	// ProxyGroupSel is the group whose nodes the 代理 page shows, by name;
+	// "" or an unknown name = the first one.
+	ProxyGroupSel string
+	// DisclaimerAccepted is the DisclaimerVersion the user agreed to on this
+	// device; 0 = none yet.
+	DisclaimerAccepted int
+	// NotificationOfferClosed: the user closed the line of 概览 that offers
+	// notifications of the system. It is offered nowhere else.
+	NotificationOfferClosed bool
+	// ShortcutsConfirmed are, by action, the shortcuts a Wayland desktop
+	// confirmed: it asks about one as it is bound, so only these are bound
+	// without a click of the user's. The service alone writes it.
+	ShortcutsConfirmed map[string]string
+	// Theme is how the app looks on this device (设置 › 主题配置).
+	Theme Theme
+}
+
+// Replace is what a window's save of u does to cur: the window's copy may be
+// older than what the service alone writes, which stays.
+func (cur *UIState) Replace(u UIState) {
+	u.ShortcutsConfirmed = cur.ShortcutsConfirmed
+	*cur = u
+}
+
+// Theme is what the user chose of the app's look on this device, but for
+// light and dark (Settings.Appearance). A zero field is the default.
+type Theme struct {
+	Accent    string  `json:",omitempty"` // an accent's ID (internal/view/env)
+	TextScale float32 `json:",omitempty"` // 0 = as the system asks
+	Font      string  `json:",omitempty"` // a font family; "" = the system's
+	Logo      string  `json:",omitempty"` // a look of the app's icon (internal/view/applogo)
 }
 
 // RuleMatch is the result of testing an address against the rules.
@@ -294,7 +384,8 @@ type RuleMatch struct {
 	Host      string
 	RuleIndex int    // index in runtime rules, -1 if MATCH fallback not reported
 	Rule      string // e.g. "DOMAIN-SUFFIX,openai.com"
-	Custom    bool
+	Custom    bool   // the rule is a custom one (CustomID != "")
+	CustomID  string // the CustomRule that matched, "" for any other rule
 	Policy    string // first hop policy (group or DIRECT/REJECT)
 	Chain     []string
 }
@@ -335,10 +426,16 @@ type EndpointInfo struct {
 	ASN   string // e.g. "AS4812"
 	// BoundIface is the physical interface (e.g. "en0") the user's own
 	// endpoint was measured over, the socket bound to it so a TUN could not
-	// capture the request. Empty for anything not measured that way: only
-	// then is the endpoint "your location".
+	// capture the request. Empty for anything not measured that way (Own).
 	BoundIface string `json:",omitempty"`
+	// PastVPN says the same of a phone, where nothing can be bound: the
+	// system's VPN did not take the request.
+	PastVPN bool `json:",omitempty"`
 }
+
+// Own reports whether e was measured as the user's own endpoint, which no
+// VPN's exit can be taken for.
+func (e *EndpointInfo) Own() bool { return e != nil && (e.BoundIface != "" || e.PastVPN) }
 
 // ExitInfo is where a node really exits.
 type ExitInfo struct {
@@ -364,18 +461,29 @@ type ExitRoute struct {
 	Main        bool // the main group
 }
 
+// PublicIPUnderVPN is NetInfo.PublicIPStatus while the VPN of a phone takes
+// Lanflow's own requests, or may: only without it can they tell the address.
+const PublicIPUnderVPN = "vpn"
+
 // NetInfo is local network information.
 type NetInfo struct {
 	Interface string // "Wi-Fi (en0)"
-	SSID      string
+	SSID      string // read only while rules switch by Wi-Fi (Settings.SSIDRules)
 	LANIP     string
 	Gateway   string
 	DNS       []string
 	IPv6      string // public IPv6 or "" if none
 	// PublicIPStatus is the state of the direct public endpoint lookup that
-	// fills You(): "fetching", "ok" or "failed" ("" before the first try).
+	// fills You(): "fetching", "ok", "failed" or PublicIPUnderVPN ("" before
+	// the first try).
 	PublicIPStatus string
 	PublicIPError  string // why the last lookup failed, for PublicIPStatus == "failed"
+	// WiFiNeedsVPN: iOS does not tell the name of the Wi-Fi network before the
+	// first connection, which makes the VPN configuration.
+	WiFiNeedsVPN bool `json:",omitempty"`
+	// WiFiNeedsPermission: the name takes a permission of this system (the
+	// location) that is not given. Unset where it takes none.
+	WiFiNeedsPermission bool `json:",omitempty"`
 }
 
 // SiteCheck is a connectivity test result.
@@ -456,7 +564,7 @@ type GeoDataInfo struct {
 
 // Effective-settings sources (EffectiveDNS.Source, EffectiveSniffer.Source).
 const (
-	EffectiveLanflow      = "lanflow"      // Lanflow's own settings (由澜流接管)
+	EffectiveLanflow      = "lanflow"      // Lanflow's own settings (由 Lanflow 接管)
 	EffectiveSubscription = "subscription" // the current subscription's section, after overrides
 	EffectiveDefault      = "default"      // no section in the subscription: Mihomo's defaults
 )
@@ -485,15 +593,16 @@ type EffectiveSniffer struct {
 // Leak-check item states (LeakItem.Status).
 const (
 	LeakOK      = "ok"      // nothing bypasses the proxy
-	LeakWarn    = "warn"    // partly covered, or could not be confirmed
+	LeakWarn    = "warn"    // partly covered
 	LeakFail    = "fail"    // traffic bypasses the proxy
 	LeakSkipped = "skipped" // not applicable (e.g. direct mode)
+	LeakUnknown = "unknown" // 未确认: this run could not tell either way
 )
 
 // LeakItem is one line of the 泄漏检查 result.
 type LeakItem struct {
 	Name    string // "DNS" or "IPv6"
-	Status  string // LeakOK, LeakWarn, LeakFail or LeakSkipped
+	Status  string // LeakOK, LeakWarn, LeakFail, LeakSkipped or LeakUnknown
 	Summary string // one sentence: what was found
 	Detail  string // what it means and what to do, "" when nothing to add
 	// Title is the displayed name when it differs from Name (translated);
@@ -510,6 +619,13 @@ type LeakResult struct {
 	Items     []LeakItem
 	CheckedAt time.Time // zero before the first run
 	Error     string    // why the last run could not finish, "" when it did
+	// Notice concerns all items and is shown above them: another program's
+	// TUN takes this machine's traffic. "" = nothing to say.
+	Notice string
+	// Stale says why Items are out of date: the network, the mode, the
+	// system proxy or TUN changed since, or the core was restarted. They are
+	// then only to look at, no longer to conclude from. "" = up to date.
+	Stale string
 }
 
 // Site is a connectivity-check target.
@@ -522,16 +638,40 @@ const (
 	TraySpeedOff  = "off"
 )
 
+// What closing the window does (Settings.CloseWindow).
+const (
+	CloseHides = "tray"
+	CloseQuits = "quit"
+)
+
+// SetCloseWindow is the user's choice of 关闭窗口时.
+func (s *Settings) SetCloseWindow(v string) { s.CloseWindow, s.CloseToTray = v, v != CloseQuits }
+
+// NotifySettings are the switches of 常规 › 系统通知, by app.NoticeCategory.
+// They are about the notifications of the system alone, and every one is on
+// unless turned off. How things stand on this machine: never synced.
+type NotifySettings struct {
+	ConnOff  bool `json:",omitempty"` // 连接中断
+	SubsOff  bool `json:",omitempty"` // 订阅与同步
+	AgentOff bool `json:",omitempty"` // Agent 请求授权
+}
+
 // Settings is everything the user can set. Persisted as JSON by the service.
 type Settings struct {
 	// general
 	OpenAtLogin     bool
-	RunAsAdmin      bool // Windows: launch elevated by default and register elevated logon task
+	RunAsAdmin      bool // no longer used (Windows: start as administrator); kept so that settings and exports of before read the same
 	AutoSystemProxy bool // turn on the system proxy after launch
 	SilentStart     bool
-	CloseToTray     bool   // false = quit on close
-	Appearance      string // "system", "light", "dark"
-	Language        string // "zh", "en"
+	// CloseWindow is what closing the window does: CloseHides, CloseQuits, or
+	// "" while the user has not chosen, who is asked as the window closes then.
+	// CloseToTray only follows it (false = quit), for older versions. Who
+	// knows CloseToTray alone, an agent's patch or a file, has it turned into
+	// this where it comes in (rpc.applyPatch, app.FileSettings).
+	CloseWindow string `json:",omitempty" sync:",omitempty"`
+	CloseToTray bool
+	Appearance  string // "system", "light", "dark"
+	Language    string // "zh", "en", "ja", "ko" (i18n.Languages)
 
 	// proxy
 	MixedPort int
@@ -630,7 +770,7 @@ type Settings struct {
 
 	// AgentGrants are the user's answers to agents (MCP clients) asking to
 	// change the configuration through the local interface
-	// (docs/service-split.md §4); revoked in 设置 › 高级.
+	// (docs/service-split.md §4); revoked in 设置 › Agent.
 	AgentGrants []AgentGrant `json:",omitempty"`
 
 	// Sync is where this machine syncs lanflow.yaml (model/sync.go);
@@ -638,8 +778,35 @@ type Settings struct {
 	Sync ConfigSyncSettings `json:",omitempty"`
 	// Feedback is where 反馈问题 sends reports (model/feedback.go).
 	Feedback FeedbackSettings `json:",omitempty"`
+	// Notify is which notifications of the system the user wants; machine-local.
+	Notify NotifySettings `json:",omitempty"`
 	// Android holds device-local Android VPN, notification and battery settings.
 	Android AndroidSettings `json:",omitempty"`
+	// Probe is what the 检测 page may ask and keep; machine-local.
+	Probe ProbeSettings
+}
+
+// ProbeSettings are the choices of 检测设置. They hold on this machine only:
+// they are never in the synced file, backups or exports (syncfile.Excluded),
+// and agents may not change them. No field is omitempty: a source turned
+// off must be stored as false, or the default (true) would come back.
+type ProbeSettings struct {
+	// Every choice is on by default.
+
+	// Online sources. One that is off is not asked in the next run
+	// (SourceOff).
+	IPQuery   bool // risk facts from IPQuery
+	IPPure    bool // the score of IPPure
+	Registry  bool // RDAP and RIPEstat: registration and routing
+	DualStack bool // Cloudflare's literal IPv4 and IPv6 addresses
+
+	// Downloaded lists. None is downloaded before the first check.
+	NetworkLists bool // published ranges of clouds and CDNs, Tor exits
+	AppleRelay   bool // iCloud Private Relay ranges (a large file)
+	SpamhausDROP bool
+
+	MoreServices bool // also check the services judged by reachability only
+	History      bool // keep results on this machine
 }
 
 // AgentGrant is the standing answer for one agent: Allow lets its writes
@@ -669,7 +836,7 @@ type DiffLine struct {
 // RuntimeLine is one line of the runtime config with its source layer.
 type RuntimeLine struct {
 	Text   string
-	Source string // "订阅", "订阅覆写", "全局覆写", "自定义规则", "澜流设置", "" = same as previous
+	Source string // "订阅", "订阅覆写", "全局覆写", "自定义规则", "Lanflow 设置", "" = same as previous
 }
 
 // CoreDownload is the progress of a core download or update

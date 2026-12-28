@@ -44,13 +44,10 @@ func TestLiveAggregate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Shutdown()
-	port := freePort(t)
 	set := s.Settings()
-	set.CorePath, set.MixedPort, set.ProbeExits, set.DisableUpdateCheck = filepath.Join(res, "mihomo"), port, false, true
+	set.CorePath, set.ProbeExits, set.DisableUpdateCheck = filepath.Join(res, "mihomo"), false, true
 	set.TUN, set.Mode, set.AutoSystemProxy = false, model.ModeRule, false
-	if err := s.SaveSettings(set); err != nil {
-		t.Fatal(err)
-	}
+	port := saveWithFreePort(t, s, &set)
 	localSub, err := s.ImportSubscriptionFile(local, true)
 	if err != nil {
 		t.Fatal(err)
@@ -103,7 +100,7 @@ func TestLiveAggregate(t *testing.T) {
 	if agg.Total != 100<<30 || agg.Upload != 1<<30 || agg.Download != 2<<30 || agg.Expire.Unix() != 1798761600 || agg.LastError != "" {
 		t.Fatalf("record = %+v", agg)
 	}
-	mod := func(id string) string { return profile.AggModule(id).Name() }
+	mod := func(id string) string { return profile.AggModule(id).Name("") }
 	sel := mod(profile.AggModSelect)
 	e2eWait(t, 30*time.Second, "aggregate groups loaded", func() bool { return groupNow(s, sel) != "" && groupNow(s, mod("github")) != "" })
 	for _, g := range []string{mod("auto"), mod("google"), mod("youtube"), mod("final"), mod("telegram"), mod("cn")} {
@@ -159,7 +156,7 @@ func TestLiveAggregate(t *testing.T) {
 		t.Fatalf("save with a failing source: %v", err)
 	}
 	t.Logf("after a failing source: LastError %q", agg.LastError)
-	if !strings.Contains(agg.LastError, "1 个来源失败") {
+	if !strings.Contains(agg.LastError, "1 个来源没有并入") {
 		t.Errorf("LastError = %q", agg.LastError)
 	}
 	if err := s.UpdateSubscription(agg.ID); err != nil {

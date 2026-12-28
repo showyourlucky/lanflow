@@ -27,6 +27,7 @@ import (
 
 	"lanflow/internal/i18n"
 	"lanflow/internal/model"
+	"lanflow/internal/platform/perm"
 	"lanflow/internal/syncfile"
 )
 
@@ -39,9 +40,9 @@ import (
 // .json and still restore). Restore downloads, decrypts in memory when
 // encrypted (never writing plaintext secrets to disk), and imports through
 // importSettingsBytes so every part is validated like a manual import.
-// Both the WebDAV password and the derived backup master key live in the
-// system keychain through Secrets (wired by main) and, where the system
-// has none, obfuscated in a 0600 file of the data directory.
+// Both the WebDAV password and the derived backup master key are in the
+// SecretStore of the service (secretStore) and, where the system has no
+// keychain, obfuscated in a 0600 file of the data directory.
 
 const (
 	backupPrefix          = "lanflow-backup-"
@@ -61,6 +62,12 @@ const (
 // without it) means the file fallback. Get returns ErrSecretNotFound for
 // a key never set, and an error for which errors.Is(err,
 // errors.ErrUnsupported) holds where the system has no store.
+//
+// None of the three makes the system ask the user. What it would ask about is
+// ErrSecretLocked, and Set leaves an entry alone that Get cannot read
+// (keychain.go; SecretAsker for a click of the user). Where the system does ask,
+// the service has the local vault key alone in it, and the rest in a file
+// (localsecrets.go).
 type SecretStore interface {
 	Get(key string) ([]byte, error)
 	Set(key string, value []byte) error
@@ -105,11 +112,14 @@ func (s *Service) webdavBackupKeySlot() *secretSlot {
 // (or 0600 file fallback). ok is false when no backup passphrase is set.
 func (s *Service) loadBackupKey(user bool) (masterKey, masterSalt []byte, ok bool, err error) {
 	raw, err := s.readSecret(s.webdavBackupKeySlot(), user)
+	if err != nil && user {
+		err = s.authNeeded(err)
+	}
 	if err != nil {
 		return nil, nil, false, err
 	}
 	if raw == "" {
-		return nil, nil, false, nil
+		return nil, nil, false, s.secretLost(s.webdavBackupKeySlot())
 	}
 	var sk storedKey
 	if err := json.Unmarshal([]byte(raw), &sk); err != nil || sk.Salt == "" || sk.Key == "" {
@@ -137,10 +147,13 @@ func (s *Service) SetWebDAVBackupPassphrase(passphrase string) (err error) {
 	defer func() { s.logOp(op, err) }()
 	if passphrase == "" {
 		if err := s.writeSecret(s.webdavBackupKeySlot(), ""); err != nil {
-			return err
+			return s.authNeeded(err)
 		}
 		s.em.emit(TopicSettings)
 		return nil
+	}
+	if err := s.needKeyFor(webdavBackupKeySecret, passphrase); err != nil {
+		return err
 	}
 	masterKey, masterSalt, err := syncfile.NewBackupMasterKey(passphrase)
 	if err != nil {
@@ -155,8 +168,9 @@ func (s *Service) SetWebDAVBackupPassphrase(passphrase string) (err error) {
 		return err
 	}
 	if err := s.writeSecret(s.webdavBackupKeySlot(), string(data)); err != nil {
-		return err
+		return s.authNeeded(err)
 	}
+	s.keyEntered()
 	s.em.emit(TopicSettings)
 	return nil
 }
@@ -176,26 +190,62 @@ func (s *Service) loadPassword() (string, error) {
 	return s.readSecret(s.webdavSlot(), false)
 }
 
-// SetWebDAVPassword implements API.SetWebDAVPassword: "" removes it.
-func (s *Service) SetWebDAVPassword(pw string) (err error) {
-	defer func() { s.logOp("set webdav password", err) }()
+// enterPassword stores the password the user entered; one from the sync file
+// that is due no longer is.
+func (s *Service) enterPassword(pw string) error {
+	s.cs.davMu.Lock()
+	defer s.cs.davMu.Unlock()
 	if err := s.writeSecret(s.webdavSlot(), pw); err != nil {
 		return err
 	}
+	s.cs.davSaves.Add(1)
+	if s.sealOn() || !s.sealPrimed() {
+		s.forgetAgreed() // the sync file has it, or may: this side changed
+	} else {
+		s.noteGoneChanged() // one that is gone may come back with a passphrase, and another
+	}
+	s.setWebDAVDue("", "")
+	return nil
+}
+
+// SetWebDAVPassword implements API.SetWebDAVPassword: "" removes it.
+func (s *Service) SetWebDAVPassword(pw string) (err error) {
+	defer func() { s.logOp("set webdav password", err) }()
+	if err := s.needKeyFor(webdavSecretKey, pw); err != nil {
+		return err
+	}
+	if err := s.enterPassword(pw); err != nil {
+		return s.authNeeded(err)
+	}
+	s.keyEntered()
 	s.confirmWebDAVOrigin() // entered on this machine, for the server set here
 	s.em.emit(TopicSettings)
 	return nil
 }
 
+// ---- file fallback for secrets (no system keychain) ----
+//
+// A secret kept in a file of the data directory is sealed with AES-256-GCM
+// as prefix ‖ base64(salt16 ‖ nonce12 ‖ ciphertext). v3 (the only format
+// written) derives the key from this installation's random key
+// (<data directory>/secret.key) together with machine entropy, so the file
+// alone cannot be opened from public facts about the machine. v2 (machine
+// entropy only) and v1 (XOR) files are still read and are rewritten as v3
+// (configsecrets.go fetchSecret).
+
 const (
 	fallbackSecretV2Prefix = "lfsec:v2:"
 	fallbackSecretV2Info   = "lanflow-fallback-secret/v2"
-	fallbackSecretV2Salt   = 16
+	fallbackSecretV3Prefix = "lfsec:v3:"
+	fallbackSecretV3Info   = "lanflow-fallback-secret/v3"
+	fallbackSecretV2Salt   = 16 // the v3 layout is the same
 	fallbackSecretV2Nonce  = 12
+
+	installKeyFile = "secret.key" // this installation's random key, data directory
+	installKeySize = 32
 )
 
-// obfuscate encrypts pw for the file fallback using AES-256-GCM keyed via
-// HKDF-SHA256 over machine/user-scoped entropy and a per-file random salt.
+// obfuscate encrypts pw in the v2 format with no data directory (tests).
 func obfuscate(pw string) string {
 	return obfuscateWithDir("", pw)
 }
@@ -206,68 +256,32 @@ func deobfuscate(s string) string {
 	return deobfuscateWithDir("", s)
 }
 
-// obfuscateWithDir encrypts pw with AES-256-GCM under a 32-byte key derived
-// via HKDF-SHA256 over machine/user/dataDir-scoped entropy and a random 16B salt.
+// obfuscateWithDir encrypts pw in the v2 format: AES-256-GCM under a key
+// derived via HKDF-SHA256 over machine/user/dataDir-scoped entropy and a
+// random 16B salt. Nothing writes v2 any more; it stays for reading old
+// files and for tests that make them.
 func obfuscateWithDir(dataDir, pw string) string {
-	salt := make([]byte, fallbackSecretV2Salt)
-	if _, err := rand.Read(salt); err != nil {
-		return ""
-	}
-	nonce := make([]byte, fallbackSecretV2Nonce)
-	if _, err := rand.Read(nonce); err != nil {
-		return ""
-	}
-	key, err := deriveFallbackSecretKey(dataDir, salt)
+	out, err := sealFallbackSecret(fallbackSecretV2Prefix, dataDir, pw, func(salt []byte) ([]byte, error) {
+		return deriveFallbackSecretKey(dataDir, salt)
+	})
 	if err != nil {
 		return ""
 	}
-	defer clear(key)
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return ""
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return ""
-	}
-	ct := aead.Seal(nil, nonce, []byte(pw), fallbackSecretAAD(dataDir))
-	raw := make([]byte, 0, len(salt)+len(nonce)+len(ct))
-	raw = append(raw, salt...)
-	raw = append(raw, nonce...)
-	raw = append(raw, ct...)
-	return fallbackSecretV2Prefix + base64.StdEncoding.EncodeToString(raw)
+	return out
 }
 
-// deobfuscateWithDir decrypts a v2 fallback secret file bound to dataDir,
-// transparently falling back to legacy v1 XOR files. Returns "" if unreadable
-// or if GCM authentication fails.
+// deobfuscateWithDir decrypts a v2 fallback secret bound to dataDir, or a
+// legacy v1 XOR one. Returns "" if unreadable, if GCM authentication
+// fails, or for a v3 secret (openFallbackSecret reads those).
 func deobfuscateWithDir(dataDir, s string) string {
+	if strings.HasPrefix(s, fallbackSecretV3Prefix) {
+		return ""
+	}
 	if b64, ok := strings.CutPrefix(s, fallbackSecretV2Prefix); ok {
-		raw, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil || len(raw) < fallbackSecretV2Salt+fallbackSecretV2Nonce+16 {
-			return ""
-		}
-		salt := raw[:fallbackSecretV2Salt]
-		nonce := raw[fallbackSecretV2Salt : fallbackSecretV2Salt+fallbackSecretV2Nonce]
-		ct := raw[fallbackSecretV2Salt+fallbackSecretV2Nonce:]
-		key, err := deriveFallbackSecretKey(dataDir, salt)
-		if err != nil {
-			return ""
-		}
-		defer clear(key)
-		block, err := aes.NewCipher(key)
-		if err != nil {
-			return ""
-		}
-		aead, err := cipher.NewGCM(block)
-		if err != nil {
-			return ""
-		}
-		plain, err := aead.Open(nil, nonce, ct, fallbackSecretAAD(dataDir))
-		if err != nil {
-			return ""
-		}
-		return string(plain)
+		plain, _ := openFallbackSealed(b64, dataDir, func(salt []byte) ([]byte, error) {
+			return deriveFallbackSecretKey(dataDir, salt)
+		})
+		return plain
 	}
 	// Legacy v1 format: base64(nonce[16] || xorStream(nonce, pw)).
 	raw, err := base64.StdEncoding.DecodeString(s)
@@ -284,6 +298,87 @@ func obfuscateV1(pw string) string {
 	return base64.StdEncoding.EncodeToString(append(nonce, xorStream(nonce, []byte(pw))...))
 }
 
+// encryptFallbackSecretV3 seals pw in the v3 format with installKey.
+func encryptFallbackSecretV3(dataDir string, installKey []byte, pw string) (string, error) {
+	return sealFallbackSecret(fallbackSecretV3Prefix, dataDir, pw, func(salt []byte) ([]byte, error) {
+		return deriveFallbackSecretKeyV3(dataDir, installKey, salt)
+	})
+}
+
+// decryptFallbackSecretV3 opens a v3 secret (prefix included) with
+// installKey; ok is false when it is malformed or fails authentication.
+func decryptFallbackSecretV3(dataDir string, installKey []byte, s string) (string, bool) {
+	b64, ok := strings.CutPrefix(s, fallbackSecretV3Prefix)
+	if !ok {
+		return "", false
+	}
+	return openFallbackSealed(b64, dataDir, func(salt []byte) ([]byte, error) {
+		return deriveFallbackSecretKeyV3(dataDir, installKey, salt)
+	})
+}
+
+// sealFallbackSecret is the v2/v3 layout: prefix ‖ base64(salt ‖ nonce ‖
+// GCM(key(salt), pw, AAD)).
+func sealFallbackSecret(prefix, dataDir, pw string, derive func(salt []byte) ([]byte, error)) (string, error) {
+	salt := make([]byte, fallbackSecretV2Salt)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	nonce := make([]byte, fallbackSecretV2Nonce)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	key, err := derive(salt)
+	if err != nil {
+		return "", err
+	}
+	defer clear(key)
+	aead, err := fallbackAEAD(key)
+	if err != nil {
+		return "", err
+	}
+	ct := aead.Seal(nil, nonce, []byte(pw), fallbackSecretAAD(dataDir))
+	raw := make([]byte, 0, len(salt)+len(nonce)+len(ct))
+	raw = append(raw, salt...)
+	raw = append(raw, nonce...)
+	raw = append(raw, ct...)
+	return prefix + base64.StdEncoding.EncodeToString(raw), nil
+}
+
+// openFallbackSealed reverses sealFallbackSecret for the part after the prefix.
+func openFallbackSealed(b64, dataDir string, derive func(salt []byte) ([]byte, error)) (string, bool) {
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil || len(raw) < fallbackSecretV2Salt+fallbackSecretV2Nonce+16 {
+		return "", false
+	}
+	salt := raw[:fallbackSecretV2Salt]
+	nonce := raw[fallbackSecretV2Salt : fallbackSecretV2Salt+fallbackSecretV2Nonce]
+	ct := raw[fallbackSecretV2Salt+fallbackSecretV2Nonce:]
+	key, err := derive(salt)
+	if err != nil {
+		return "", false
+	}
+	defer clear(key)
+	aead, err := fallbackAEAD(key)
+	if err != nil {
+		return "", false
+	}
+	plain, err := aead.Open(nil, nonce, ct, fallbackSecretAAD(dataDir))
+	if err != nil {
+		return "", false
+	}
+	return string(plain), true
+}
+
+func fallbackAEAD(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+// fallbackSecretAAD is the associated data of both v2 and v3.
 func fallbackSecretAAD(dataDir string) []byte {
 	if dataDir == "" {
 		return []byte(fallbackSecretV2Info)
@@ -295,6 +390,76 @@ func deriveFallbackSecretKey(dataDir string, salt []byte) ([]byte, error) {
 	ikm := fallbackMachineEntropy(dataDir)
 	defer clear(ikm)
 	return hkdf.Key(sha256.New, ikm, salt, fallbackSecretV2Info, 32)
+}
+
+// deriveFallbackSecretKeyV3 is HKDF-SHA256(installKey ‖ machine entropy,
+// salt, "lanflow-fallback-secret/v3").
+func deriveFallbackSecretKeyV3(dataDir string, installKey, salt []byte) ([]byte, error) {
+	if len(installKey) != installKeySize {
+		return nil, errors.New("install key has invalid length")
+	}
+	ent := fallbackMachineEntropy(dataDir)
+	defer clear(ent)
+	ikm := make([]byte, 0, len(installKey)+len(ent))
+	ikm = append(ikm, installKey...)
+	ikm = append(ikm, ent...)
+	defer clear(ikm)
+	return hkdf.Key(sha256.New, ikm, salt, fallbackSecretV3Info, 32)
+}
+
+// installKeyMu serializes creating secret.key: two slots writing their
+// first v3 file at once must not each create a different key.
+var installKeyMu sync.Mutex
+
+// readInstallKey reads dataDir's secret.key; an error satisfying
+// os.IsNotExist when there is none. A group- or world-accessible file is
+// narrowed to 0600 first (POSIX).
+func readInstallKey(dataDir string) ([]byte, error) {
+	path := filepath.Join(dataDir, installKeyFile)
+	_ = restrictSecretFile(path) // best effort; the read below still works
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) != installKeySize {
+		clear(data)
+		return nil, fmt.Errorf("%s: %d bytes, want %d", installKeyFile, len(data), installKeySize)
+	}
+	return data, nil
+}
+
+// loadOrCreateInstallKey returns dataDir's secret.key, creating it (32
+// random bytes, 0600, written atomically) when there is none.
+func loadOrCreateInstallKey(dataDir string) ([]byte, error) {
+	installKeyMu.Lock()
+	defer installKeyMu.Unlock()
+	key, err := readInstallKey(dataDir)
+	if err == nil || !os.IsNotExist(err) {
+		return key, err
+	}
+	key = make([]byte, installKeySize)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(filepath.Join(dataDir, installKeyFile), key, 0o600); err != nil {
+		clear(key)
+		return nil, err
+	}
+	return key, nil
+}
+
+// restrictSecretFile narrows a secret file that the group or other users
+// can access to 0600 (POSIX only; Windows has no such modes). It returns
+// the error of a chmod that failed; a missing file is not an error.
+func restrictSecretFile(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.Mode().Perm()&0o077 == 0 {
+		return nil
+	}
+	return os.Chmod(path, 0o600)
 }
 
 func fallbackMachineEntropy(dataDir string) []byte {
@@ -402,6 +567,13 @@ func (s *Service) webdavClient(user bool) (*webdavClient, model.WebDAVSettings, 
 		return nil, set, err // before the keychain is asked for anything
 	}
 	pw, err := s.readSecret(s.webdavSlot(), user)
+	if err == nil {
+		err = s.secretLost(s.webdavSlot())
+	}
+	if err != nil && user {
+		_, _ = s.readSecret(s.webdavBackupKeySlot(), true) // for the user to be asked about both at once
+		err = s.authNeeded(err)
+	}
 	if err != nil {
 		return nil, set, err
 	}
@@ -416,6 +588,7 @@ func (s *Service) webdavClient(user bool) (*webdavClient, model.WebDAVSettings, 
 	if err != nil {
 		return nil, set, err
 	}
+	c.failed = func(err error) error { return s.localNetwork(err, set.URL, running) }
 	if user {
 		s.confirmWebDAVOrigin()
 	}
@@ -478,6 +651,7 @@ func (s *Service) setWebDAVOrigin(origin string) {
 	same := o.known && o.origin == origin
 	o.known, o.origin, o.notified = true, origin, ""
 	o.mu.Unlock()
+	s.Settle(UntilBackupAllowed)
 	if same {
 		return
 	}
@@ -525,7 +699,7 @@ func (s *Service) webdavOriginConfirmed(set model.WebDAVSettings) bool {
 	return o.origin == webdavOrigin(set.URL)
 }
 
-var errWebDAVUnconfirmed = i18n.Error("WebDAV 服务器地址是通过配置同步或导入更改的，自动备份已暂停。请在「设置 › 备份」中确认地址无误后，点一次「测试连接」或「立即备份」，自动备份即恢复。")
+var errWebDAVUnconfirmed = i18n.Error("WebDAV 服务器地址是通过配置同步或导入更改的，自动备份已暂停。请在「设置 › 同步 › 备份与同步」中确认地址无误后，点一次「测试连接」或「立即备份」，自动备份即恢复。")
 
 // begin marks the backup state busy; it returns false when another
 // operation runs.
@@ -580,8 +754,12 @@ func (s *Service) webdavCtx() (context.Context, context.CancelFunc) {
 	return s.svcCtx(5 * time.Minute)
 }
 
-// backupDocument is a backup: the export with the subscription links.
+// backupDocument is a backup: the export with the subscription links. One
+// without the secrets that cannot be read would push a complete one out.
 func (s *Service) backupDocument() ([]byte, error) {
+	if err := s.configLocked(); err != nil {
+		return nil, err
+	}
 	return s.encodeExport(true), nil
 }
 
@@ -644,6 +822,9 @@ func (s *Service) backup(auto bool) (err error) {
 	}
 	defer func() {
 		s.logOp(what, err)
+		if err == nil {
+			s.Settle(UntilBackedUp)
+		}
 		if auto {
 			st := feat2(s)
 			st.mu.Lock()
@@ -689,7 +870,9 @@ func (s *Service) backup(auto bool) (err error) {
 		return err
 	}
 	name := backupFileName(s.d.now(), encrypted)
-	if err := c.put(ctx, dir+"/"+name, data, contentType); err != nil {
+	if err := c.put(ctx, dir+"/"+name, data, contentType); errors.Is(err, ErrLocalNetwork) {
+		return err // says it all, as mkcol's does
+	} else if err != nil {
 		return fmt.Errorf(i18n.T("上传备份失败：%v"), err)
 	}
 	s.alog.Infof("webdav: uploaded %s (%d bytes)", name, len(data))
@@ -790,7 +973,7 @@ func (s *Service) RestoreBackupWithPassphrase(name, passphrase string) (summary 
 func (s *Service) restoreBackup(name, passphrase string) (summary string, err error) {
 	defer func() { s.logOp("restore backup "+name, err) }()
 	if !isBackupName(name) {
-		return "", errors.New(i18n.T("不是澜流的备份文件名。"))
+		return "", errors.New(i18n.T("不是 Lanflow 的备份文件名。"))
 	}
 	c, set, err := s.webdavClient(true)
 	if err != nil {
@@ -845,7 +1028,7 @@ func (s *Service) restoreBackup(name, passphrase string) (summary string, err er
 func (s *Service) DeleteBackup(name string) (err error) {
 	defer func() { s.logOp("delete backup "+name, err) }()
 	if !isBackupName(name) {
-		return errors.New(i18n.T("不是澜流的备份文件名。"))
+		return errors.New(i18n.T("不是 Lanflow 的备份文件名。"))
 	}
 	c, set, err := s.webdavClient(true)
 	if err != nil {
@@ -893,6 +1076,9 @@ func (s *Service) webdavTick() {
 		return
 	}
 	confirmed := s.webdavOriginConfirmed(set)
+	if confirmed {
+		s.Settle(UntilBackupAllowed)
+	}
 	st := feat2(s)
 	st.mu.Lock()
 	due := !st.busy && autoBackupDue(set, st.lastAttempt, s.d.now())
@@ -909,21 +1095,47 @@ func (s *Service) webdavTick() {
 	if !confirmed {
 		origin := webdavOrigin(set.URL)
 		o := &s.cs.origin
+		_, stands := s.standing(EvBackupPaused)
 		o.mu.Lock()
-		first := o.notified != origin
+		first := !stands || o.notified != origin // backups were off meanwhile
 		o.notified = origin
 		o.mu.Unlock()
 		if first {
 			s.alog.Warnf("webdav: the server changed to %s through sync or an import; automatic backups wait for a confirmation on this machine", origin)
-			s.notify(Notice{Kind: "error", Title: i18n.T("自动备份已暂停"), Detail: errWebDAVUnconfirmed.Error()})
+			s.Raise(NewNotice(EvBackupPaused, i18n.T("自动备份已暂停"), i18n.T("WebDAV 地址变了，需要你确认。")).Because(errWebDAVUnconfirmed).ForCase(origin))
 			s.em.emit(TopicSettings)
 		}
 		return
 	}
+	if s.pausedForKey() != nil {
+		return // that is said once, not as a backup that failed
+	}
 	s.alog.Infof("webdav: automatic %s backup due", set.AutoBackup)
 	s.goBackground(func() {
-		if err := s.backup(true); err != nil {
-			s.notify(Notice{Kind: "error", Title: i18n.T("自动备份到 WebDAV 失败"), Detail: err.Error()})
+		switch err := s.backup(true); {
+		case errors.Is(err, ErrSecretLocked): // likewise
+			if err := s.keyWanted(); err != nil {
+				s.skipped(string(perm.Keychain))
+			}
+		case err != nil:
+			s.tellBackupFailed(err)
 		}
 	})
+}
+
+// staleAfter is how long updates or backups may keep failing before the user
+// has to be told: most failures are gone by the next try, and what there is
+// goes on working.
+const staleAfter = 24 * time.Hour
+
+// tellBackupFailed says that an automatic backup failed: with a system
+// notification, once, when none has worked for staleAfter.
+func (s *Service) tellBackupFailed(err error) {
+	ev := EvBackupFailed
+	if n, ok := s.standing(EvBackupFailed); ok && s.d.now().Sub(n.Since) >= staleAfter {
+		if _, told := s.standing(EvBackupStale); !told {
+			ev = EvBackupStale
+		}
+	}
+	s.Raise(NewNotice(ev, i18n.T("WebDAV 备份失败"), "").Because(err))
 }

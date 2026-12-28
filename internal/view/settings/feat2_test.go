@@ -6,20 +6,21 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/mobile"
 
-	"lanflow/internal/app"
 	"lanflow/internal/app/fake"
 	"lanflow/internal/model"
+	"lanflow/internal/view/env"
+	"lanflow/internal/view/env/envtest"
 	"lanflow/internal/view/hotkey"
 )
 
 // chooseOption opens the select named label and picks option.
 func chooseOption(t *testing.T, tt *ui.Tester, label, option string) {
 	t.Helper()
-	clickRole(t, tt, ui.RolePopUpButton, label)
-	tt.Frame()
-	if err := tt.Click(option); err != nil {
-		t.Fatalf("option %q: %v (%q)", option, err, tt.Texts())
+	clickRole(t, tt, ui.RoleMenuButton, label)
+	if err := tt.ChooseMenuItem(option); err != nil {
+		t.Fatalf("option %q: %v (%q)", option, err, tt.Menu())
 	}
 	tt.Frame()
 }
@@ -66,7 +67,7 @@ func TestShortcutActionsListAndConflict(t *testing.T) {
 	if !tt.HasText("⇧⌘S 已用于「开关系统代理」，请换一个组合键。") || f.Settings().ShortcutOf(model.ShortcutTUN) != "" {
 		t.Fatalf("conflict not refused: %q %q", f.Settings().ShortcutOf(model.ShortcutTUN), tt.Texts())
 	}
-	// ⌥⌘T is free: registered, saved, toasted; the proxy keeps its keys.
+	// ⌥⌘T is free: registered, saved, shown; the proxy keeps its keys.
 	tt.Key(ui.Super|ui.Alt, ui.KeyT)
 	tt.Frame()
 	set := f.Settings()
@@ -76,7 +77,7 @@ func TestShortcutActionsListAndConflict(t *testing.T) {
 	if len(registered) != 1 || registered[0] != "tun=CmdOrCtrl+Alt+T" {
 		t.Fatalf("registered = %q", registered)
 	}
-	if len(r.toasts) == 0 || !strings.Contains(r.toasts[len(r.toasts)-1], "⌥⌘T") || !strings.Contains(r.toasts[len(r.toasts)-1], "开关 TUN 模式") {
+	if len(r.toasts) != 0 { // the row shows it
 		t.Fatalf("toasts = %q", r.toasts)
 	}
 	if tt.HasText("⇧⌘S 已用于") {
@@ -128,81 +129,6 @@ func TestShortcutConflictAndWithShortcut(t *testing.T) {
 	}
 }
 
-// Wi-Fi rules: 使用当前 Wi-Fi fills the SSID, 添加 saves the rule with the
-// chosen subscription, duplicates are refused, 删除 removes the rule and
-// 其他网络 sets the default.
-func TestWiFiRulesSection(t *testing.T) {
-	f := fake.NewInstant()
-	e, r := testEnv(f)
-	p := New(e)
-	tt := ui.NewTester(p.View, 1000, 900)
-	if err := tt.Click("代理"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if !tt.HasText("按 Wi-Fi 切换订阅") || !tt.HasText("当前 Wi-Fi：Home-5G") {
-		t.Fatalf("section missing: %q", tt.Texts())
-	}
-	if err := tt.Click("使用当前 Wi-Fi"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if p.f2.wifiSSID != "Home-5G" {
-		t.Fatalf("SSID not filled: %q", p.f2.wifiSSID)
-	}
-	chooseOption(t, tt, "订阅", "备用机场")
-	if err := tt.Click("添加"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	set := f.Settings()
-	if len(set.SSIDRules) != 1 || set.SSIDRules[0].SSID != "Home-5G" || set.SSIDRules[0].SubscriptionID != "s2" {
-		t.Fatalf("rule = %+v", set.SSIDRules)
-	}
-	if len(r.toasts) == 0 || !strings.Contains(r.toasts[len(r.toasts)-1], "备用机场") {
-		t.Fatalf("toasts = %q", r.toasts)
-	}
-	// The same network again is refused.
-	typeInto(t, tt, "Wi-Fi 名称（SSID）", "home-5g")
-	if !tt.HasText("Wi-Fi「Home-5G」已有规则。") || len(f.Settings().SSIDRules) != 1 {
-		t.Fatalf("duplicate accepted: %q", tt.Texts())
-	}
-	// Default for other networks.
-	chooseOption(t, tt, "其他网络", "我的机场")
-	if f.Settings().SSIDDefaultSub != "s1" {
-		t.Fatalf("default = %q", f.Settings().SSIDDefaultSub)
-	}
-	if err := tt.Click("删除"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if len(f.Settings().SSIDRules) != 0 {
-		t.Fatalf("rule not deleted: %+v", f.Settings().SSIDRules)
-	}
-}
-
-// Without an SSID the section explains why and hides 使用当前 Wi-Fi.
-func TestWiFiSectionWithoutSSID(t *testing.T) {
-	f := fake.NewInstant()
-	e, _ := testEnv(f)
-	e.API = noSSID{f}
-	p := New(e)
-	tt := ui.NewTester(p.View, 1000, 900)
-	if err := tt.Click("代理"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if tt.HasText("使用当前 Wi-Fi") || !tt.HasText("当前 Wi-Fi 名称不可用：macOS 需要定位权限才能读取 Wi-Fi 名称（系统设置 › 隐私与安全性 › 定位服务）") {
-		t.Fatalf("empty SSID: %q", tt.Texts())
-	}
-}
-
-type noSSID struct{ app.API }
-
-func (noSSID) NetInfo() model.NetInfo {
-	return model.NetInfo{Interface: "Ethernet (en5)", LANIP: "10.0.0.2"}
-}
-
 // Download mirror: a preset saves at once, 测速 lists every preset with
 // its round trip, 使用 picks one, 直连 clears it.
 func TestMirrorSection(t *testing.T) {
@@ -221,7 +147,7 @@ func TestMirrorSection(t *testing.T) {
 	if f.Settings().DownloadMirror != "https://ghfast.top/" {
 		t.Fatalf("mirror = %q", f.Settings().DownloadMirror)
 	}
-	if len(r.toasts) == 0 || r.toasts[len(r.toasts)-1] != "下载镜像已改为 ghfast.top" {
+	if len(r.toasts) != 0 { // the row shows the new mirror
 		t.Fatalf("toasts = %q", r.toasts)
 	}
 	if err := tt.Click("测速"); err != nil {
@@ -266,19 +192,18 @@ func TestBackupSection(t *testing.T) {
 	if !tt.HasText("备份与同步") || !tt.HasText("未配置") || !tt.HasText("还没有备份过") {
 		t.Fatalf("section missing: %q", tt.Texts())
 	}
-	// Backing up without a server fails with the service's message.
-	if err := tt.Click("立即备份"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if len(r.toasts) == 0 || r.toasts[len(r.toasts)-1] != "请先填写 WebDAV 服务器地址。" {
-		t.Fatalf("toasts = %q", r.toasts)
+	// Without a server there is nothing to back up to or to list: both
+	// buttons are off.
+	for _, name := range []string{"立即备份", "管理备份…"} {
+		if b, ok := tt.AccessByRole(ui.RoleButton, name); !ok || !b.Disabled {
+			t.Fatalf("%s without a server: %+v (%v)", name, b, ok)
+		}
 	}
 	if err := tt.Click("配置…"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !tt.HasText("未设置；保存在系统钥匙串中") {
+	if !tt.HasText("保存在本机的安全存储中") {
 		t.Fatalf("dialog: %q", tt.Texts())
 	}
 	typeInto(t, tt, "服务器地址", "dav.example.com")
@@ -295,17 +220,17 @@ func TestBackupSection(t *testing.T) {
 	if w.URL != "https://dav.example.com/dav/" || w.User != "alice" || w.Dir != "backups" || w.Keep != 5 || w.AutoBackup != model.WebDAVWeekly {
 		t.Fatalf("saved = %+v", w)
 	}
-	if !f.WebDAVInfo().HasPassword || !tt.HasText("保存在系统钥匙串中") || tt.HasText("未设置；") {
+	if !f.WebDAVInfo().HasPassword || !tt.HasText("保存在本机的安全存储中") {
 		t.Fatalf("password: %+v %q", f.WebDAVInfo(), tt.Texts())
 	}
 	if err := tt.Click("测试连接"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if r.toasts[len(r.toasts)-1] != "连接成功，远程目录可用" {
-		t.Fatalf("toasts = %q", r.toasts)
+	if !tt.HasText("连接成功，远程目录可用") || len(r.toasts) > 0 && strings.Contains(r.toasts[len(r.toasts)-1], "连接成功") {
+		t.Fatalf("the result goes on the row: %q, toasts %q", tt.Texts(), r.toasts)
 	}
-	if err := tt.Click("完成"); err != nil {
+	if err := tt.Click("关闭"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
@@ -316,23 +241,35 @@ func TestBackupSection(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if r.toasts[len(r.toasts)-1] != "已备份到 WebDAV" || !tt.HasText("上次备份：") {
+	if len(r.toasts) != 0 || !tt.HasText("上次备份：") {
 		t.Fatalf("backup: %q %q", r.toasts, tt.Texts())
 	}
 	if err := tt.Click("管理备份…"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !tt.HasText("3 份备份") || !tt.HasText("lanflow-backup-20261108-213000.json") {
+	if !tt.HasText("lanflow-backup-20261108-213000.json") {
 		t.Fatalf("list: %q", tt.Texts())
 	}
-	// Restore the newest (the first 恢复), confirmed.
-	info, ok := tt.AccessByRole(ui.RoleButton, "恢复")
-	if !ok {
-		t.Fatalf("no 恢复 button: %q", tt.Texts())
+	backups := func() (n int) {
+		for _, s := range tt.Texts() {
+			if strings.HasPrefix(s, "lanflow-backup-") {
+				n++
+			}
+		}
+		return n
 	}
-	tt.ClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
-	tt.Frame()
+	was := backups()
+	pick := func(item string) { // in the ⋯ of the newest
+		t.Helper()
+		clickRole(t, tt, ui.RoleMenuButton, "更多")
+		if err := tt.ChooseMenuItem(item); err != nil {
+			t.Fatalf("%v: %q", err, tt.Menu())
+		}
+		tt.Frame()
+	}
+	// Restore the newest, confirmed.
+	pick("恢复")
 	if len(r.confirms) == 0 || !strings.HasPrefix(r.confirms[len(r.confirms)-1], "恢复 ") {
 		t.Fatalf("confirms = %q", r.confirms)
 	}
@@ -340,20 +277,182 @@ func TestBackupSection(t *testing.T) {
 		t.Fatalf("restore toast: %q", r.toasts)
 	}
 	// Delete the newest, confirmed: the list shrinks.
-	info, ok = tt.AccessByRole(ui.RoleButton, "删除")
-	if !ok {
-		t.Fatal("no 删除 button")
-	}
-	tt.ClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
-	tt.Frame()
-	if !strings.HasPrefix(r.confirms[len(r.confirms)-1], "删除 ") || !tt.HasText("2 份备份") {
+	pick("删除")
+	if !strings.HasPrefix(r.confirms[len(r.confirms)-1], "删除 ") || was < 2 || backups() != was-1 {
 		t.Fatalf("delete: %q %q", r.confirms, tt.Texts())
 	}
 	// A declined confirmation changes nothing.
 	r.confirmAccept = false
-	tt.ClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
-	tt.Frame()
-	if !tt.HasText("2 份备份") {
+	pick("删除")
+	if backups() != was-1 {
 		t.Fatalf("deleted without confirmation: %q", tt.Texts())
+	}
+}
+
+// A deleted rule is gone from the list at once, and from the settings only
+// when 撤销 can no longer bring it back; a change to the others meanwhile
+// makes it final.
+func TestWiFiRuleDeleteUndo(t *testing.T) {
+	f := fake.NewInstant()
+	set := f.Settings()
+	set.SSIDRules = []model.SSIDRule{{SSID: "Cafe", SubscriptionID: "s1"}, {SSID: "Office", SubscriptionID: "s2"}}
+	if err := f.SaveSettings(set); err != nil {
+		t.Fatal(err)
+	}
+	e, _ := testEnv(f)
+	var notes []env.Note
+	e.Notify = func(n env.Note) { notes = append(notes, n) }
+	p := New(e)
+	tt := ui.NewTester(p.View, 1000, 900)
+	if err := tt.Click("代理"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	del := func() {
+		t.Helper()
+		if err := tt.Click("删除"); err != nil { // the first rule's
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if tt.HasText("Cafe") || !tt.HasText("Office") || len(f.Settings().SSIDRules) != 2 {
+			t.Fatalf("deleted: %+v, %q", f.Settings().SSIDRules, tt.Texts())
+		}
+	}
+	del()
+	if len(notes) != 1 || notes[0].Title != "已删除「Cafe」" || notes[0].OnAction == nil {
+		t.Fatalf("notes = %+v", notes)
+	}
+	notes[0].OnAction()
+	tt.Frame()
+	if !tt.HasText("Cafe") || len(f.Settings().SSIDRules) != 2 {
+		t.Fatalf("撤销 left %+v, %q", f.Settings().SSIDRules, tt.Texts())
+	}
+
+	del()
+	p.setWiFiRule(f.Settings(), "Office", "s1")
+	e.WaitUndo(0)
+	if got := f.Settings().SSIDRules; len(got) != 1 || got[0] != (model.SSIDRule{SSID: "Office", SubscriptionID: "s1"}) {
+		t.Fatalf("another rule changed after a deletion: %+v", got)
+	}
+}
+
+// slowMirrorAPI has every mirror fail for reasons of a line or more.
+type slowMirrorAPI struct{ *fake.Fake }
+
+const mirrorWhy = `Head "https://gh-proxy.com/https://github.com/MetaCubeX/mihomo/releases": dial tcp 104.21.32.1:443: connect: connection refused`
+
+func (a slowMirrorAPI) TestMirrors() []model.MirrorTest {
+	out := a.Fake.TestMirrors()
+	for i := range out {
+		out[i].Ms, out[i].Error = -1, mirrorWhy
+	}
+	return out
+}
+
+// TestMirrorReasonWhole: where nothing hovers, why a mirror failed is there in
+// full, on lines of its own under its name.
+func TestMirrorReasonWhole(t *testing.T) {
+	for _, x := range []struct {
+		form env.Form
+		w    int
+	}{{env.FormTablet, 656}, {env.FormTablet, 966}, {env.FormPhone, 360}} {
+		f := fake.NewInstant()
+		e, _ := testEnv(f)
+		e.API = slowMirrorAPI{f}
+		e.SetForm(x.form)
+		p := New(e)
+		p.tab = tabKernel
+		tt := ui.NewTester(envtest.Themed(x.form, p.View), x.w, 4000)
+		p.testMirrors()
+		tt.Frame()
+		tt.Frame()
+		var one ui.Rect // a line of it
+		ui.NewTester(envtest.Themed(x.form, func(c *ui.Context) {
+			size, _ := env.TextStyle(c, env.TextCaption)
+			one.W, one.H = c.MeasureText(0, ui.Span{Text: mirrorWhy, Size: size})
+		}), 100, 100).Frame()
+		under, ok := tt.Find(mirrorLabel(p.f2.mirrorResults[0].URL))
+		why, ok2 := tt.Find(mirrorWhy)
+		if !ok || !ok2 {
+			t.Fatalf("form %v, %d wide: %q", x.form, x.w, tt.Texts())
+		}
+		if why.W*why.H < one.W*one.H || why.X < 0 || why.X+why.W > float32(x.w) {
+			t.Errorf("form %v, %d wide: %+v holds not the whole reason, %v x %v on a line", x.form, x.w, why, one.W, one.H)
+		}
+		if x.form == env.FormPhone {
+			// What a screen reader says of the row, which cannot be chosen.
+			row, ok := tt.AccessByRole(ui.RoleRadio, mirrorLabel(p.f2.mirrorResults[0].URL))
+			if !ok || row.Description != mirrorWhy || !row.Disabled {
+				t.Errorf("the failed row: %+v, %v", row, ok)
+			}
+			// The reason is in the color of an error, and as strong.
+			var bad, card ui.Color
+			ui.NewTester(envtest.Themed(x.form, func(c *ui.Context) { bad, card = env.Tokens(c).BadText, env.Tokens(c).Card }), 100, 100)
+			if got := darkest(tt, why); !near(got, bad, 24) {
+				t.Errorf("the reason is %v on %v, want %v", got, card, bad)
+			}
+		}
+		if why.Y < under.Y+one.H { // on a phone the name's is the row it labels
+			t.Errorf("form %v, %d wide: the reason %+v is not under the name %+v", x.form, x.w, why, under)
+		}
+	}
+}
+
+// darkest is the darkest pixel in r.
+func darkest(tt *ui.Tester, r ui.Rect) (out ui.Color) {
+	img, least := tt.Image(), 3*256
+	for y := int(r.Y); y < int(r.Y+r.H); y++ {
+		for x := int(r.X); x < int(r.X+r.W); x++ {
+			if p := img.RGBAAt(x, y); int(p.R)+int(p.G)+int(p.B) < least {
+				least, out = int(p.R)+int(p.G)+int(p.B), ui.Color{R: p.R, G: p.G, B: p.B, A: 255}
+			}
+		}
+	}
+	return out
+}
+
+func near(a, b ui.Color, by int) bool {
+	off := func(x, y uint8) bool { return max(int(x)-int(y), int(y)-int(x)) > by }
+	return !off(a.R, b.R) && !off(a.G, b.G) && !off(a.B, b.B)
+}
+
+// TestAppProxyDialogStays: 分应用代理's dialog on a tablet is drawn with the
+// section's others (sectionDialogs), not by the row that opens it, which goes
+// from the page as something is looked for.
+func TestAppProxyDialogStays(t *testing.T) {
+	t.Cleanup(func() { mobile.SetLook(mobile.Automatic) })
+	mobile.SetLook(mobile.Material)
+	f := fake.NewInstant()
+	set := f.Settings()
+	set.Android.AppProxyMode = model.AndroidAppProxyAllowlist // the applications are chosen
+	if err := f.SaveSettings(set); err != nil {
+		t.Fatal(err)
+	}
+	e, _ := testEnv(f)
+	e.SetForm(env.FormTablet)
+	p := New(e)
+	p.tab = tabProxy
+	tt := ui.NewTester(envtest.Themed(env.FormTablet, p.View), 966, 820)
+	p.openAndroidAppProxy()
+	for _, query := range []string{"", "端口"} {
+		p.query = query
+		tt.Frame()
+		tt.Frame()
+		if !tt.HasText("关闭") {
+			t.Errorf("looking for %q: no dialog: %q", query, tt.Texts())
+		}
+	}
+	// Its search field is sunk, as an input in any dialog is.
+	tt.SetSize(966, 2400)
+	tt.Frame()
+	tt.Frame()
+	var ground ui.Color
+	ui.NewTester(envtest.Themed(env.FormTablet, func(c *ui.Context) { ground = env.Tokens(c).Track }), 100, 100)
+	field, ok := tt.Access("搜索应用")
+	if !ok {
+		t.Fatalf("no search field: %q", tt.Texts())
+	}
+	if p := tt.Image().RGBAAt(int(field.Bounds.X+field.Bounds.W/2), int(field.Bounds.Y+4)); !near(ui.Color{R: p.R, G: p.G, B: p.B}, ground, 1) {
+		t.Errorf("the search field is on %v, want %v", p, ground)
 	}
 }

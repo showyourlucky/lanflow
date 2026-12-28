@@ -124,16 +124,6 @@ func (a *Async) View(view func(c *ui.Context)) func(c *ui.Context) {
 	}
 }
 
-// WaitFinished blocks until n jobs have finished since NewAsync. Their
-// results are queued then, not yet applied: build a frame for that.
-func (a *Async) WaitFinished(n int) {
-	a.mu.Lock()
-	for a.finished < n {
-		a.cond.Wait()
-	}
-	a.mu.Unlock()
-}
-
 // Finished returns how many jobs have finished since NewAsync.
 func (a *Async) Finished() int {
 	a.mu.Lock()
@@ -178,7 +168,12 @@ func ClickScrolled(t testing.TB, tt *ui.Tester, text string) {
 	}
 }
 
-// ScrollIntoView scrolls the content until text is inside the window.
+// scrollFoot is what may cover the end of the window: a phone's floating bar
+// of tabs.
+const scrollFoot = 100
+
+// ScrollIntoView scrolls the content until text is inside the window, clear of
+// a phone's bar of tabs.
 func ScrollIntoView(t testing.TB, tt *ui.Tester, text string) {
 	t.Helper()
 	for i := 0; i < 8; i++ {
@@ -186,7 +181,7 @@ func ScrollIntoView(t testing.TB, tt *ui.Tester, text string) {
 		if !ok {
 			t.Fatalf("find %q: %q", text, tt.Texts())
 		}
-		if r.Y+r.H <= float32(tt.Image().Bounds().Dy())-20 && r.Y >= 0 {
+		if r.Y+r.H <= float32(tt.Image().Bounds().Dy())-scrollFoot && r.Y >= 0 {
 			return
 		}
 		tt.Scroll(r.X, 400, 0, 300)

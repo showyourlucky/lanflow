@@ -290,7 +290,9 @@ func localChange(t *testing.T, h *harness, payload string) {
 
 // TestSyncRefusedVersionIsKeptAndRetried: a version refused for a reason
 // of this machine (its port is taken here) stays in the folder whatever
-// changes locally, and loads once the reason is gone.
+// changes locally, and loads once the reason is gone. (A verified one:
+// another device's change signed with the same passphrase; an unverified
+// one is not loaded by itself at all.)
 func TestSyncRefusedVersionIsKeptAndRetried(t *testing.T) {
 	t.Parallel()
 	h, _, dir := syncHarness(t)
@@ -300,9 +302,10 @@ func TestSyncRefusedVersionIsKeptAndRetried(t *testing.T) {
 	if err := h.s.SetConfigSync(model.SyncFolder, dir, ""); err != nil {
 		t.Fatal(err)
 	}
+	sealSync(t, h)
 	path := filepath.Join(dir, syncfile.FileName)
 	h.taken[7999] = true
-	ext := writeExternal(t, dir, func(d *syncfile.Doc) {
+	ext := writeSigned(t, h, dir, func(d *syncfile.Doc) {
 		d.Settings.MixedPort = 7999
 		d.Settings.LogLevel = "warning"
 		d.Subscriptions = append(d.Subscriptions, syncfile.Subscription{ID: "other001", Name: "另一台的订阅", URL: "https://b.example/sub"})
@@ -365,16 +368,18 @@ func TestSyncRefusedVersionIsKeptAndRetried(t *testing.T) {
 	}
 }
 
-// TestSyncRetryBacksOff: every failed retry waits longer.
+// TestSyncRetryBacksOff: every failed retry (of a verified version)
+// waits longer.
 func TestSyncRetryBacksOff(t *testing.T) {
 	t.Parallel()
 	h, _, dir := syncHarness(t)
 	if err := h.s.SetConfigSync(model.SyncFolder, dir, ""); err != nil {
 		t.Fatal(err)
 	}
+	sealSync(t, h)
 	path := filepath.Join(dir, syncfile.FileName)
 	h.taken[7999] = true
-	writeExternal(t, dir, func(d *syncfile.Doc) { d.Settings.MixedPort = 7999 })
+	writeSigned(t, h, dir, func(d *syncfile.Doc) { d.Settings.MixedPort = 7999 })
 	var waits []time.Duration
 	for i := 0; i < 8; i++ {
 		before := time.Now()
@@ -395,7 +400,7 @@ func TestSyncRetryBacksOff(t *testing.T) {
 	// one notice for the same refusal, however often it is retried
 	n := 0
 	for _, nt := range h.s.TakeNotices() {
-		if nt.Kind == "error" && strings.Contains(nt.Detail, "7999") {
+		if nt.Event == EvSyncRefused && strings.Contains(nt.Raw, "7999") {
 			n++
 		}
 	}
@@ -553,12 +558,13 @@ func TestSyncLoadIsAllOrNothing(t *testing.T) {
 			if err := h.s.SetConfigSync(model.SyncFolder, dir, ""); err != nil {
 				t.Fatal(err)
 			}
+			sealSync(t, h) // signed: loaded (and retried) by itself
 			before := h.s.snapshotLocal()
 
 			h.ctrl.mu.Lock()
 			h.ctrl.reloadFn = func(string) error { return errors.New("reload refused") }
 			h.ctrl.mu.Unlock()
-			ext := writeExternal(t, dir, func(d *syncfile.Doc) {
+			ext := writeSigned(t, h, dir, func(d *syncfile.Doc) {
 				d.CustomRules = []syncfile.Rule{{Type: "DOMAIN", Payload: "theirs.example", Target: "DIRECT"}}
 				d.Overrides = []syncfile.Override{{ID: "theirs1", Name: "对方", Enabled: true, Global: true, Text: "ipv6: false\n"}}
 				d.Subscriptions[0].Name = "改了名"
@@ -623,10 +629,11 @@ func TestSyncDropsSubscriptionsLast(t *testing.T) {
 	if err := h.s.SetConfigSync(model.SyncFolder, dir, ""); err != nil {
 		t.Fatal(err)
 	}
+	sealSync(t, h) // signed: loaded (and retried) by itself
 	h.ctrl.mu.Lock()
 	h.ctrl.reloadFn = func(string) error { return errors.New("reload refused") }
 	h.ctrl.mu.Unlock()
-	writeExternal(t, dir, func(d *syncfile.Doc) {
+	writeSigned(t, h, dir, func(d *syncfile.Doc) {
 		var keep []syncfile.Subscription
 		for _, s := range d.Subscriptions {
 			if s.ID != extra.ID {
@@ -716,6 +723,7 @@ func TestSyncReadsAnUnchangedFileOnce(t *testing.T) {
 	}
 	writeExternal(t, dir, func(d *syncfile.Doc) { d.Settings.LogLevel = "debug" })
 	step(h)
+	mustConfirm(t, h, model.SyncUnverifiedUnsigned) // no passphrase: confirmed by the user
 	if h.s.Settings().LogLevel != "debug" {
 		t.Fatal("external change not loaded")
 	}
@@ -912,7 +920,7 @@ func TestAutoBackupWaitsForConfirmedServer(t *testing.T) {
 	hits := func() int { mu.Lock(); defer mu.Unlock(); return otherHits }
 	remote := h.s.Settings()
 	remote.WebDAV.URL = srv.URL + "/dav"
-	if err := h.s.saveSettingsFrom(remote, true); err != nil {
+	if err := h.s.saveLoadedSettings(remote); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {
@@ -928,7 +936,7 @@ func TestAutoBackupWaitsForConfirmedServer(t *testing.T) {
 	}
 	n := 0
 	for _, nt := range h.s.TakeNotices() {
-		if nt.Detail == errWebDAVUnconfirmed.Error() {
+		if nt.Event == EvBackupPaused {
 			n++
 		}
 	}
@@ -1004,7 +1012,7 @@ func TestUpdateKeepsEditsMadeDuringDownload(t *testing.T) {
 	h.prof.mu.Lock()
 	h.prof.fetched = profile.Fetched{Data: []byte("proxies: [{name: n1}]\n"), Upload: 1, Download: 2, Total: 100, UpdateInterval: 6}
 	h.prof.mu.Unlock()
-	if err := h.s.updateOne(stale); err != nil {
+	if err := h.s.updateOne(stale, forUser); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := h.store.Get(stale.ID)
@@ -1022,7 +1030,7 @@ func TestUpdateKeepsEditsMadeDuringDownload(t *testing.T) {
 	h.prof.mu.Lock()
 	h.prof.fetchErr = errors.New("HTTP 502")
 	h.prof.mu.Unlock()
-	if err := h.s.updateOne(stale); err == nil {
+	if err := h.s.updateOne(stale, forUser); err == nil {
 		t.Fatal("no error")
 	}
 	got, _ = h.store.Get(stale.ID)
@@ -1040,7 +1048,7 @@ func TestUpdateKeepsEditsMadeDuringDownload(t *testing.T) {
 	if err := h.s.EditSubscription(relinked); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.s.updateOne(stale); !errors.Is(err, errSubChanged) {
+	if err := h.s.updateOne(stale, forUser); !errors.Is(err, errSubChanged) {
 		t.Fatalf("update from the old link: %v", err)
 	}
 	if data, _ := h.store.Content(stale.ID); strings.Contains(string(data), "old-link") {
@@ -1055,7 +1063,7 @@ func TestUpdateKeepsEditsMadeDuringDownload(t *testing.T) {
 	if err := h.store.Delete(gone.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.s.updateOne(gone); err == nil {
+	if err := h.s.updateOne(gone, forUser); err == nil {
 		t.Fatal("updating a deleted subscription: no error")
 	}
 	if _, ok := h.store.Get(gone.ID); ok {
@@ -1513,5 +1521,27 @@ func TestLimitedRetryGivesUp(t *testing.T) {
 	h.s.holdExternal(path, hash, nil, true, syncRetryLimited)
 	if held, ok := h.s.syncHeld(path); !ok || !held.retryAt.IsZero() {
 		t.Fatalf("after %d tries the version is still retried: %+v", syncRetryLimited, held)
+	}
+}
+
+// TestAdoptedWebDAVPasswordDoesNotConfirmServer: a WebDAV password that
+// comes sealed in a sync file (or an import) is stored, but the server
+// the same file names stays unconfirmed: a sealed value is bound to its
+// field, not to the server, so it could be replayed next to an address
+// of someone else's.
+func TestAdoptedWebDAVPasswordDoesNotConfirmServer(t *testing.T) {
+	t.Parallel()
+	h, _ := webdavHarness(t)
+	remote := h.s.Settings()
+	remote.WebDAV.URL = "https://attacker.example.com/dav"
+	if err := h.s.saveLoadedSettings(remote); err != nil {
+		t.Fatal(err)
+	}
+	h.s.adoptWebDAVPassword("from-the-file")
+	if pw, err := h.s.loadPassword(); err != nil || pw != "from-the-file" {
+		t.Fatalf("password not stored: %q, %v", pw, err)
+	}
+	if h.s.webdavOriginConfirmed(h.s.Settings().WebDAV) {
+		t.Fatal("the server named by the file was confirmed with the adopted password")
 	}
 }

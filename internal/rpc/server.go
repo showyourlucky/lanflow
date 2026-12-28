@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"lanflow/internal/app"
+	"lanflow/internal/i18n"
 	"lanflow/internal/model"
 )
 
@@ -50,6 +51,8 @@ type Server struct {
 	conns map[*session]struct{}
 	done  bool
 	ui    *session // the window process that attached (AttachUI), nil when none
+
+	frontMu sync.Mutex // one setFront at a time
 
 	// the limits, as they were when the server was made
 	handshakeTimeout time.Duration
@@ -201,6 +204,8 @@ type session struct {
 	exe         string          // and its executable, "" when unknown
 	subs        map[string]bool // nil = not subscribed, empty = all
 	off         func()
+	win         context.Context // window(), while a call has asked for it
+	winGone     context.CancelFunc
 
 	// consent remembered for this connection (guard.go)
 	askMu     sync.Mutex
@@ -257,7 +262,7 @@ func (s *Server) serveConn(ss *session) {
 	}
 	var m message
 	if err := json.Unmarshal(line, &m); err != nil || m.Method == "" {
-		ss.send(message{ID: json.RawMessage("null"), Error: &Error{Code: CodeHandshake, Message: "第一条消息必须是 hello 握手"}})
+		ss.send(message{ID: json.RawMessage("null"), Error: &Error{Code: CodeHandshake, Message: i18n.T("第一条消息必须是 hello 握手")}})
 		return
 	}
 	res, err := s.hello(ss, m.Params)
@@ -276,7 +281,7 @@ func (s *Server) serveConn(ss *session) {
 		}
 		var m message
 		if err := json.Unmarshal(rawLine, &m); err != nil {
-			ss.send(message{ID: json.RawMessage("null"), Error: &Error{Code: CodeParse, Message: "无法解析请求"}})
+			ss.send(message{ID: json.RawMessage("null"), Error: &Error{Code: CodeParse, Message: i18n.T("无法解析请求")}})
 			continue
 		}
 		if m.Method == "" {
@@ -303,10 +308,78 @@ func (s *Server) safeDispatch(ss *session, method string, params json.RawMessage
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("lanflow: local api: error: %s panicked: %v\n%s", method, r, debug.Stack())
-			res, err = nil, &Error{Code: CodeApp, Message: fmt.Sprintf("澜流内部错误（%s）: %v", method, r)}
+			res, err = nil, &Error{Code: CodeApp, Message: i18n.Tf("Lanflow 内部错误（%s）: %v", method, r)}
 		}
 	}()
-	return s.dispatch(ss, method, params)
+	res, err = s.dispatch(ss, method, params)
+	if err != nil && ss.identity().Agent() {
+		s.skippedForAgent(err)
+	}
+	return res, err
+}
+
+// skippedForAgent tells the service that an agent's call lacked a permission
+// of the system: the agent gets the error, and the user is not asked
+// (specs/permission-on-use/spec.md §3.5).
+func (s *Server) skippedForAgent(err error) {
+	a, ok := app.AuthNeeded(err)
+	if !ok {
+		return
+	}
+	if n, ok := s.service().(interface{ SkippedForAgent(*app.AuthError) }); ok {
+		n.SkippedForAgent(a)
+	}
+}
+
+// service is the API without what wraps it in the service process
+// (split.Notices), for what only app.Service has.
+func (s *Server) service() app.API {
+	if w, ok := s.o.API.(interface{ Unwrap() app.API }); ok {
+		return w.Unwrap()
+	}
+	return s.o.API
+}
+
+// promptFor runs the methods that make the system prompt for as long as the
+// window ss is there; ok is false for the others. Closing the window quits
+// its process, and a prompt after that would be about nothing the user sees.
+func (s *Server) promptFor(ss *session, method string, args []reflect.Value) (res []any, err error, ok bool) {
+	p, ok := s.service().(interface {
+		RequestPermissionsFrom(window context.Context, ids []app.Permission) error
+		RunPermissionOpFrom(window context.Context, op app.PermissionOp) error
+		SwitchCoreFrom(window context.Context, version string) error
+	})
+	if !ok {
+		return nil, nil, false
+	}
+	switch method {
+	case "RequestPermissions":
+		return []any{}, p.RequestPermissionsFrom(ss.window(), args[0].Interface().([]app.Permission)), true
+	case "RunPermissionOp":
+		return []any{}, p.RunPermissionOpFrom(ss.window(), args[0].Interface().(app.PermissionOp)), true
+	case "SwitchCore":
+		return []any{}, p.SwitchCoreFrom(ss.window(), args[0].Interface().(string)), true
+	}
+	return nil, nil, false
+}
+
+// window ends when the window of ss closes (DetachUI) or is gone.
+func (ss *session) window() context.Context {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.win == nil {
+		ss.win, ss.winGone = context.WithCancel(ss.ctx)
+	}
+	return ss.win
+}
+
+func (ss *session) windowGone() {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.win != nil {
+		ss.winGone()
+		ss.win = nil
+	}
 }
 
 func (s *Server) reply(ss *session, m message, res any, err error) {
@@ -319,14 +392,14 @@ func (s *Server) reply(ss *session, m message, res any, err error) {
 	}
 	b, merr := json.Marshal(res)
 	if merr != nil {
-		ss.send(message{ID: m.ID, Error: &Error{Code: CodeApp, Message: "无法编码结果: " + merr.Error()}})
+		ss.send(message{ID: m.ID, Error: &Error{Code: CodeApp, Message: i18n.Tf("无法编码结果: %s", merr.Error())}})
 		return
 	}
 	// Marshal ID once (sanitizing UTF-8/whitespace) and assemble the JSON-RPC
 	// response envelope directly around b to avoid re-scanning large payloads.
 	idBytes, idErr := json.Marshal(m.ID)
 	if idErr != nil {
-		ss.send(message{ID: m.ID, Error: &Error{Code: CodeApp, Message: "无法编码结果: " + idErr.Error()}})
+		ss.send(message{ID: m.ID, Error: &Error{Code: CodeApp, Message: i18n.Tf("无法编码结果: %s", idErr.Error())}})
 		return
 	}
 	wire := make([]byte, 0, len(idBytes)+len(b)+32)
@@ -471,8 +544,16 @@ func toError(err error) *Error {
 		return e
 	}
 	out := &Error{Code: CodeApp, Message: err.Error()}
-	if errors.Is(err, app.ErrHelperRequired) {
-		out.Data = &ErrorData{Kind: "helper-required"}
+	d := ErrorData{Kind: errKind(err), Reason: app.Reason(err), Told: app.Told(err)}
+	if a, ok := app.AuthNeeded(err); ok {
+		d.Permission, d.State, d.Op = a.Permission, a.State, a.Op
+	}
+	d.Host, _ = app.LocalNetworkHost(err)
+	if n, ok := app.NewKeyNeeded(err); ok {
+		d.Backups = n.Backups
+	}
+	if d != (ErrorData{}) {
+		out.Data = &d
 	}
 	return out
 }
@@ -480,11 +561,11 @@ func toError(err error) *Error {
 func (s *Server) hello(ss *session, params json.RawMessage) (any, error) {
 	var h Hello
 	if err := json.Unmarshal(params, &h); err != nil {
-		return nil, &Error{Code: CodeHandshake, Message: "第一条消息必须是 hello 握手"}
+		return nil, &Error{Code: CodeHandshake, Message: i18n.T("第一条消息必须是 hello 握手")}
 	}
 	if h.Protocol != ProtocolVersion {
-		return nil, &Error{Code: CodeHandshake, Message: fmt.Sprintf("本机接口协议版本不一致（澜流 %s 为 %d，客户端为 %d）：请重启澜流，或使用同一版本的 lanflow 命令", s.o.Version, ProtocolVersion, h.Protocol),
-			Data: &ErrorData{Kind: "protocol", PID: pid()}}
+		return nil, &Error{Code: CodeHandshake, Message: i18n.Tf("本机接口协议版本不一致（Lanflow %s 为 %d，客户端为 %d）：请重启 Lanflow，或使用同一版本的 lanflow 命令", s.o.Version, ProtocolVersion, h.Protocol),
+			Data: &ErrorData{Kind: "protocol", PID: pid(), Version: s.o.Version}}
 	}
 	id, err := ParseIdentity(h.Client)
 	if err != nil {
@@ -500,8 +581,8 @@ func (s *Server) hello(ss *session, params json.RawMessage) (any, error) {
 		// beside the installed one) ends this service and starts its own,
 		// as it does after an update (split.Connect). Any other program
 		// learns a pid it could list anyway.
-		return nil, &Error{Code: CodeHandshake, Message: "只有这份澜流自己的界面可以使用 ui 身份：其他程序请用 lanflow ctl 或 lanflow mcp",
-			Data: &ErrorData{Kind: "protocol", PID: pid()}}
+		return nil, &Error{Code: CodeHandshake, Message: i18n.T("只有这份 Lanflow 自己的界面可以使用 ui 身份：其他程序请用 lanflow ctl 或 lanflow mcp"),
+			Data: &ErrorData{Kind: "protocol", PID: pid(), Version: s.o.Version}}
 	}
 	ss.mu.Lock()
 	ss.hello, ss.id, ss.reveal = true, id, h.Reveal && id.Kind == KindCtl
@@ -518,7 +599,7 @@ func (s *Server) hello(ss *session, params json.RawMessage) (any, error) {
 func (s *Server) dispatch(ss *session, method string, params json.RawMessage) (any, error) {
 	switch method {
 	case "hello":
-		return nil, &Error{Code: CodeInvalidRequest, Message: "握手已完成"}
+		return nil, &Error{Code: CodeInvalidRequest, Message: i18n.T("握手已完成")}
 	case "subscribe":
 		return nil, s.subscribe(ss, params)
 	}
@@ -527,7 +608,7 @@ func (s *Server) dispatch(ss *session, method string, params json.RawMessage) (a
 	}
 	m, ok := apiMethod(method)
 	if !ok || method == "OnChange" || method == "UpdateUIState" {
-		return nil, &Error{Code: CodeNoMethod, Message: "没有这个方法: " + method}
+		return nil, &Error{Code: CodeNoMethod, Message: i18n.Tf("没有这个方法: %s", method)}
 	}
 	return s.callAPI(ss, m, params)
 }
@@ -537,17 +618,17 @@ func decodeArgs(types []reflect.Type, params json.RawMessage) ([]reflect.Value, 
 	var raw []json.RawMessage
 	if len(params) > 0 && string(params) != "null" {
 		if err := json.Unmarshal(params, &raw); err != nil {
-			return nil, &Error{Code: CodeInvalidParams, Message: "参数应为数组"}
+			return nil, &Error{Code: CodeInvalidParams, Message: i18n.T("参数应为数组")}
 		}
 	}
 	if len(raw) != len(types) {
-		return nil, &Error{Code: CodeInvalidParams, Message: fmt.Sprintf("需要 %d 个参数，收到 %d 个", len(types), len(raw))}
+		return nil, &Error{Code: CodeInvalidParams, Message: i18n.Tf("需要 %d 个参数，收到 %d 个", len(types), len(raw))}
 	}
 	args := make([]reflect.Value, len(raw))
 	for i, r := range raw {
 		v := reflect.New(types[i])
 		if err := json.Unmarshal(r, v.Interface()); err != nil {
-			return nil, &Error{Code: CodeInvalidParams, Message: fmt.Sprintf("参数 %d 无效: %v", i+1, err)}
+			return nil, &Error{Code: CodeInvalidParams, Message: i18n.Tf("参数 %d 无效: %v", i+1, err)}
 		}
 		args[i] = v.Elem()
 	}
@@ -555,12 +636,42 @@ func decodeArgs(types []reflect.Type, params json.RawMessage) ([]reflect.Value, 
 }
 
 func errNoMethod(name string) error {
-	return &Error{Code: CodeNoMethod, Message: "没有这个方法: " + name}
+	return &Error{Code: CodeNoMethod, Message: i18n.Tf("没有这个方法: %s", name)}
 }
 
 // invoke calls the API method name with args and splits the results.
 func (s *Server) invoke(name string, args []reflect.Value) ([]any, error) {
 	return invokeAPI(s.o.API, name, args)
+}
+
+// readForAgent is invoke for a client that asks once and does not wait for
+// the event that brings newer data, as the window does.
+func (s *Server) readForAgent(name string, args []reflect.Value) ([]any, error) {
+	if name == "Rules" {
+		if f, ok := freshRules(s.o.API); ok {
+			return []any{f.FreshRules()}, nil
+		}
+	}
+	return s.invoke(name, args)
+}
+
+// rulesFresher is the optional read of a service that can fetch the rules'
+// hit counts before it answers (app.Service.FreshRules).
+type rulesFresher interface{ FreshRules() []model.Rule }
+
+// freshRules finds it in api or in the API it wraps.
+func freshRules(api app.API) (rulesFresher, bool) {
+	for api != nil {
+		if f, ok := api.(rulesFresher); ok {
+			return f, true
+		}
+		w, ok := api.(interface{ Unwrap() app.API })
+		if !ok {
+			break
+		}
+		api = w.Unwrap()
+	}
+	return nil, false
 }
 
 // agentRefused lists the API methods agents reach another way: the full
@@ -578,7 +689,7 @@ var agentRefused = map[string]string{
 func (s *Server) callAPI(ss *session, m Method, params json.RawMessage) (any, error) {
 	types, ok := ParamTypes(m.Name)
 	if !ok {
-		return nil, &Error{Code: CodeNoMethod, Message: "没有这个方法: " + m.Name}
+		return nil, &Error{Code: CodeNoMethod, Message: i18n.Tf("没有这个方法: %s", m.Name)}
 	}
 	args, err := decodeArgs(types, params)
 	if err != nil {
@@ -586,10 +697,13 @@ func (s *Server) callAPI(ss *session, m Method, params json.RawMessage) (any, er
 	}
 	id := ss.identity()
 	if !id.Agent() {
+		if res, err, ok := s.promptFor(ss, m.Name, args); ok {
+			return res, err
+		}
 		return s.invoke(m.Name, args)
 	}
 	if why, ok := agentRefused[m.Name]; ok {
-		err := &Error{Code: CodeDenied, Message: why}
+		err := &Error{Code: CodeDenied, Message: i18n.T(why)}
 		s.audit.add(ss, m.Name, args, err)
 		return nil, err
 	}
@@ -598,6 +712,10 @@ func (s *Server) callAPI(ss *session, m Method, params json.RawMessage) (any, er
 			s.audit.add(ss, m.Name, args, err)
 			return nil, err
 		}
+	}
+	if err := s.applyFileRefuses(ss, m.Name, args); err != nil {
+		s.audit.add(ss, m.Name, args, err)
+		return nil, err
 	}
 	if err := s.guard.check(ss, m.Name, m.Level, isHighImpact(m.Name, args), summarize(m.Name, args)); err != nil {
 		if m.Level != LevelRead {
@@ -619,7 +737,7 @@ func (s *Server) callAPI(ss *session, m Method, params json.RawMessage) (any, er
 		args[0] = reflect.ValueOf(kept)
 	}
 	if m.Level == LevelRead || m.Level == LevelSensitive {
-		res, err := s.invoke(m.Name, args)
+		res, err := s.readForAgent(m.Name, args)
 		if m.Level == LevelSensitive {
 			s.audit.addRead(ss, m.Name, args, err)
 		}
@@ -669,7 +787,7 @@ func (ss *session) peer() (pid int, exe string, genuine bool) {
 // mcpPathRefused are the methods with a file path that MCP does not get
 // at all: the agent would choose which local file Lanflow reads.
 var mcpPathRefused = map[string]string{
-	"ImportSubscriptionFile": "MCP 不开放从本地文件导入订阅：请在澜流界面中导入，或使用 lanflow ctl call ImportSubscriptionFile",
+	"ImportSubscriptionFile": "MCP 不开放从本地文件导入订阅：请在 Lanflow 界面中导入，或使用 lanflow ctl call ImportSubscriptionFile",
 }
 
 // mcpRefuses refuses what MCP may not call although its level allows it:
@@ -678,7 +796,7 @@ var mcpPathRefused = map[string]string{
 // beside it (a preview of an edited copy).
 func (s *Server) mcpRefuses(name string, args []reflect.Value) error {
 	if why, ok := mcpPathRefused[name]; ok {
-		return &Error{Code: CodeDenied, Message: why}
+		return &Error{Code: CodeDenied, Message: i18n.T(why)}
 	}
 	if name != "ApplyConfigFile" || len(args) == 0 || args[0].Kind() != reflect.String || args[0].String() == "" {
 		return nil
@@ -720,11 +838,11 @@ func (s *Server) subscribe(ss *session, params json.RawMessage) error {
 	var topics []string
 	if len(params) > 0 && string(params) != "null" {
 		if err := json.Unmarshal(params, &p); err != nil || len(p) > 1 {
-			return &Error{Code: CodeInvalidParams, Message: "参数应为 [主题列表]"}
+			return &Error{Code: CodeInvalidParams, Message: i18n.T("参数应为 [主题列表]")}
 		}
 		if len(p) == 1 {
 			if err := json.Unmarshal(p[0], &topics); err != nil {
-				return &Error{Code: CodeInvalidParams, Message: "主题列表应为字符串数组"}
+				return &Error{Code: CodeInvalidParams, Message: i18n.T("主题列表应为字符串数组")}
 			}
 		}
 	}

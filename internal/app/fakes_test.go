@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -26,18 +28,39 @@ import (
 	"lanflow/internal/profile"
 )
 
+// The harness's clients (newHarness) are plain ones: what a test does not
+// expect to be asked for, such as a network list, must not reach the network.
+func init() {
+	tr := http.DefaultTransport.(*http.Transport)
+	dial := tr.DialContext
+	tr.Proxy = nil
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, _, _ := net.SplitHostPort(addr)
+		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return nil, fmt.Errorf("a test dials %s", addr)
+		}
+		return dial(ctx, network, addr)
+	}
+}
+
 // ---- controller ----
 
 type fakeCtrl struct {
-	mu         sync.Mutex
-	proxies    map[string]controller.Proxy
-	conns      controller.Connections
-	rules      []controller.Rule
-	provs      map[string]controller.RuleProvider
-	patches    []controller.ConfigPatch
-	selected   [][2]string
-	reloads    int
-	reloadFn   func(path string) error
+	mu       sync.Mutex
+	proxies  map[string]controller.Proxy
+	conns    controller.Connections
+	rules    []controller.Rule
+	provs    map[string]controller.RuleProvider
+	patches  []controller.ConfigPatch
+	selected [][2]string
+	unfixed  []string
+	unfixErr error
+	reloads  int
+	reloadFn func(path string) error
+	// Set through hook; each runs in the middle of its call.
+	selectFn   func(ctx context.Context, group string) error
+	patchFn    func() error
+	closeAllFn func() error
 	version    string
 	configs    controller.Configs
 	configsErr error
@@ -50,12 +73,18 @@ type fakeCtrl struct {
 	// the most that were ever open at once (one, when replacements wait).
 	connActive, connMaxActive int
 
-	// proxy providers
+	// proxy providers. As with the core, their nodes are not in proxies: a
+	// name in both is a node of the configuration besides (provide).
 	pprovs   map[string]controller.ProxyProvider
+	pprovErr error    // of ProxyProviders
 	pupdated []string // UpdateProxyProvider calls
 	pchecked []string // HealthCheckProvider calls
+	// pupdateFn, when set, runs at the start of every UpdateProxyProvider.
+	pupdateFn func()
 	// delayFn, when set, answers ProxyDelay (default: 100 ms for every node).
 	delayFn func(name string) (int, error)
+	// delayCtxFn, when set, answers ProxyDelay instead, and records nothing.
+	delayCtxFn func(ctx context.Context, name string) (int, error)
 	// dnsAnswers, when set, is what DNSQuery returns (default one fake-ip).
 	dnsAnswers []string
 	// closedIDs are the CloseConnection calls.
@@ -77,6 +106,9 @@ func newFakeCtrl() *fakeCtrl {
 	}
 }
 
+// hook sets the hooks of f while the service runs.
+func (f *fakeCtrl) hook(fn func(f *fakeCtrl)) { f.mu.Lock(); fn(f); f.mu.Unlock() }
+
 func (f *fakeCtrl) Version(context.Context) (string, error) { return f.version, nil }
 func (f *fakeCtrl) Configs(context.Context) (controller.Configs, error) {
 	f.mu.Lock()
@@ -85,8 +117,12 @@ func (f *fakeCtrl) Configs(context.Context) (controller.Configs, error) {
 }
 func (f *fakeCtrl) PatchConfigs(_ context.Context, p controller.ConfigPatch) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.patches = append(f.patches, p)
+	fn := f.patchFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
 	return nil
 }
 func (f *fakeCtrl) ReloadConfig(_ context.Context, path string) error {
@@ -133,21 +169,48 @@ func (f *fakeCtrl) Proxies(context.Context) (map[string]controller.Proxy, error)
 	}
 	return out, nil
 }
-func (f *fakeCtrl) SelectProxy(_ context.Context, group, name string) error {
+func (f *fakeCtrl) SelectProxy(ctx context.Context, group, name string) error {
+	f.mu.Lock()
+	fn := f.selectFn
+	f.mu.Unlock()
+	if fn != nil {
+		if err := fn(ctx, group); err != nil {
+			return err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.selected = append(f.selected, [2]string{group, name})
 	if p, ok := f.proxies[group]; ok {
 		p.Now = name
+		if p.Type == "URLTest" || p.Type == "Fallback" {
+			p.Fixed = name
+		}
 		f.proxies[group] = p
 	}
 	return nil
 }
-func (f *fakeCtrl) ProxyDelay(_ context.Context, name, url string, timeout time.Duration) (int, error) {
+func (f *fakeCtrl) UnfixProxy(_ context.Context, group string) error {
 	f.mu.Lock()
-	fn := f.delayFn
+	defer f.mu.Unlock()
+	f.unfixed = append(f.unfixed, group)
+	if f.unfixErr != nil {
+		return f.unfixErr
+	}
+	if p, ok := f.proxies[group]; ok {
+		p.Fixed = ""
+		f.proxies[group] = p
+	}
+	return nil
+}
+func (f *fakeCtrl) ProxyDelay(ctx context.Context, name, url string, timeout time.Duration) (int, error) {
+	f.mu.Lock()
+	fn, ctxFn := f.delayFn, f.delayCtxFn
 	f.delays = append(f.delays, [2]string{url, timeout.String()})
 	f.mu.Unlock()
+	if ctxFn != nil {
+		return ctxFn(ctx, name)
+	}
 	d, err := 100, error(nil)
 	if fn != nil {
 		d, err = fn(name)
@@ -183,9 +246,31 @@ func (f *fakeCtrl) UpdateRuleProvider(context.Context, string) error { return ni
 func (f *fakeCtrl) ProxyProviders(context.Context) (map[string]controller.ProxyProvider, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.pprovs, nil
+	return maps.Clone(f.pprovs), f.pprovErr
+}
+
+// provide makes nodes those of the provider name alone, as the core lists
+// them: GET /proxies has them only as members of groups.
+func (f *fakeCtrl) provide(name string, nodes ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := controller.ProxyProvider{Name: name, Type: "Proxy", VehicleType: "HTTP"}
+	for _, n := range nodes {
+		delete(f.proxies, n)
+		p.Proxies = append(p.Proxies, controller.Proxy{Name: n, Type: "Shadowsocks", Provider: name})
+	}
+	if f.pprovs == nil {
+		f.pprovs = map[string]controller.ProxyProvider{}
+	}
+	f.pprovs[name] = p
 }
 func (f *fakeCtrl) UpdateProxyProvider(_ context.Context, name string) error {
+	f.mu.Lock()
+	fn := f.pupdateFn
+	f.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pupdated = append(f.pupdated, name)
@@ -212,7 +297,15 @@ func (f *fakeCtrl) CloseConnection(_ context.Context, id string) error {
 	f.closedIDs = append(f.closedIDs, id)
 	return nil
 }
-func (f *fakeCtrl) CloseAllConnections(context.Context) error { return nil }
+func (f *fakeCtrl) CloseAllConnections(context.Context) error {
+	f.mu.Lock()
+	fn := f.closeAllFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return nil
+}
 func (f *fakeCtrl) DNSQuery(context.Context, string, string) (controller.DNSResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -282,10 +375,13 @@ type fakeMgr struct {
 	starts   int
 	stops    int
 	startErr error
-	startFn  func(spec core.Spec) error // when set, decides each Start (cores tests)
+	startFn  func(spec core.Spec) error      // when set, decides each Start (cores tests)
+	readyFn  func(ctx context.Context) error // when set, each Start waits for it without mu
 	adopts   int
 	adoptErr error
-	onStop   func() // when set, called on each Stop of a running core (cores tests)
+	adoptFn  func() error              // when set, instead of adoptErr
+	adoptCtx func(ctx context.Context) // when set, called with that of each Adopt
+	onStop   func()                    // when set, called on each Stop of a running core (cores tests)
 	runner   core.Runner
 	specs    []core.Spec
 	crashCh  chan error
@@ -293,7 +389,15 @@ type fakeMgr struct {
 
 func newFakeMgr() *fakeMgr { return &fakeMgr{crashCh: make(chan error, 4)} }
 
-func (m *fakeMgr) Start(_ context.Context, spec core.Spec) error {
+func (m *fakeMgr) Start(ctx context.Context, spec core.Spec) error {
+	m.mu.Lock()
+	ready := m.readyFn
+	m.mu.Unlock()
+	if ready != nil {
+		if err := ready(ctx); err != nil {
+			return err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.starts++
@@ -322,21 +426,35 @@ func (m *fakeMgr) Stop(context.Context) error {
 	}
 	return nil
 }
-func (m *fakeMgr) Adopt(_ context.Context, spec core.Spec, r core.Runner) error {
+func (m *fakeMgr) Adopt(ctx context.Context, spec core.Spec, r core.Runner) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.adopts++
 	m.runner = r
-	if m.adoptErr != nil {
-		return m.adoptErr
+	if m.adoptCtx != nil {
+		m.adoptCtx(ctx)
+	}
+	err := m.adoptErr
+	if m.adoptFn != nil {
+		err = m.adoptFn()
+	}
+	if err != nil {
+		return err
 	}
 	m.specs = append(m.specs, spec)
 	m.running = true
 	return nil
 }
-func (m *fakeMgr) SetRunner(r core.Runner) { m.mu.Lock(); m.runner = r; m.mu.Unlock() }
-func (m *fakeMgr) Running() bool           { m.mu.Lock(); defer m.mu.Unlock(); return m.running }
-func (m *fakeMgr) Crashes() <-chan error   { return m.crashCh }
+func (m *fakeMgr) SetRunner(r core.Runner) {
+	if p, ok := r.(*privilegedRunner); ok {
+		r = p.Runner // the tests look at which one it is
+	}
+	m.mu.Lock()
+	m.runner = r
+	m.mu.Unlock()
+}
+func (m *fakeMgr) Running() bool         { m.mu.Lock(); defer m.mu.Unlock(); return m.running }
+func (m *fakeMgr) Crashes() <-chan error { return m.crashCh }
 
 // crash simulates an unexpected exit.
 func (m *fakeMgr) crash(err error) {
@@ -363,6 +481,7 @@ type fakeCore struct {
 	validated   []string
 	findFn      func(custom string) (string, error) // when set, replaces bin/findErr (coredl tests)
 	versionFn   func(bin string) (string, error)    // when set, replaces the fixed version
+	validateFn  func(ctx context.Context) error     // when set, answers Validate, without mu
 }
 
 func (c *fakeCore) FindBinary(custom string) (string, error) {
@@ -385,11 +504,15 @@ func (c *fakeCore) Version(_ context.Context, bin string) (string, error) {
 	}
 	return "v1.19.33", nil
 }
-func (c *fakeCore) Validate(_ context.Context, _, _, config string) error {
+func (c *fakeCore) Validate(ctx context.Context, _, _, config string) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.validated = append(c.validated, config)
-	return c.validateErr
+	fn, err := c.validateFn, c.validateErr
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return err
 }
 func (c *fakeCore) ExecRunner() core.Runner   { return namedRunner{"exec"} }
 func (c *fakeCore) HelperRunner() core.Runner { return namedRunner{"helper"} }
@@ -511,9 +634,28 @@ type fakeHelper struct {
 	installed  bool
 	installs   []helper.InstallOptions // every Install call (coredl tests)
 	installErr error
-	checkErr   error  // when set, Check returns it (version mismatch tests)
-	slow       int    // Check times out this many more times
-	bundled    string // last SetBundled path
+	removeErr  error
+	checkErr   error                   // when set, Check returns it (version mismatch tests)
+	slow       int                     // Check times out this many more times
+	bundled    string                  // last SetBundled path
+	core       string                  // when set, the core it was installed with: CheckCore refuses others
+	also       string                  // the core before core, which it still accepts
+	registers  []helper.InstallOptions // every Register call that prompted; installErr ends them too
+}
+
+func (h *fakeHelper) CheckCore(_ context.Context, bin string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.core != "" && h.core != bin && h.also != bin {
+		return helper.ErrCoreMismatch
+	}
+	return nil
+}
+
+func (h *fakeHelper) refuses() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return !h.installed && h.slow == 0 && h.checkErr == nil
 }
 
 func (h *fakeHelper) Check(context.Context) error {
@@ -537,6 +679,22 @@ func (h *fakeHelper) SetBundled(_ context.Context, path string) error {
 	h.mu.Unlock()
 	return nil
 }
+func (h *fakeHelper) Register(_ context.Context, o helper.InstallOptions) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.installed || h.checkErr != nil {
+		return helper.ErrCannotRegister
+	}
+	if h.core == "" || o.CoreBin == h.core || o.CoreBin == h.also {
+		return nil
+	}
+	h.registers = append(h.registers, o)
+	if h.installErr != nil {
+		return h.installErr
+	}
+	h.core, h.also = o.CoreBin, h.core
+	return nil
+}
 func (h *fakeHelper) Install(_ context.Context, o helper.InstallOptions) error {
 	h.mu.Lock()
 	h.installs = append(h.installs, o)
@@ -546,23 +704,34 @@ func (h *fakeHelper) Install(_ context.Context, o helper.InstallOptions) error {
 	}
 	h.installed = true
 	h.checkErr = nil
+	if h.core != "" {
+		h.core, h.also = o.CoreBin, ""
+	}
 	h.mu.Unlock()
 	return nil
 }
 func (h *fakeHelper) Uninstall(context.Context) error {
 	h.mu.Lock()
-	h.installed = false
-	h.mu.Unlock()
+	defer h.mu.Unlock()
+	if h.removeErr != nil {
+		return h.removeErr
+	}
+	h.installed, h.checkErr = false, nil
 	return nil
 }
 
 // ---- locator ----
 
 type fakeLoc struct {
-	mu     sync.Mutex
-	probed []string
+	mu       sync.Mutex
+	probed   []string
+	recorded []string // nodes passed to Record
 	// directErr, when set, decides whether Direct fails (public IP retry tests).
 	directErr func() error
+	// known is what Lookup answers by address; recordErr is Record's.
+	known     map[string]model.EndpointInfo
+	recordErr error
+	note      string // the PathNote of Analyze
 }
 
 func (l *fakeLoc) Guess(node string) model.ExitInfo {
@@ -582,6 +751,12 @@ func (l *fakeLoc) Probe(ctx context.Context, sel locate.SelectFunc, _ int, node 
 	p := model.Place{Country: "HK", City: "香港"}
 	return model.ExitInfo{Node: node, Place: &p, Source: model.LocateProbe, Colo: "HKG"}, nil
 }
+func (l *fakeLoc) Record(node string, tr locate.TraceResult, measuredAt time.Time, _ time.Duration) (model.ExitInfo, error) {
+	l.mu.Lock()
+	l.recorded = append(l.recorded, node)
+	l.mu.Unlock()
+	return model.ExitInfo{Node: node, Source: model.LocateProbe, Exit: model.EndpointInfo{IP: tr.IP}, Colo: tr.Colo, MeasuredAt: measuredAt}, l.recordErr
+}
 func (l *fakeLoc) Direct(context.Context) (model.EndpointInfo, error) {
 	if l.directErr != nil {
 		if err := l.directErr(); err != nil {
@@ -593,9 +768,15 @@ func (l *fakeLoc) Direct(context.Context) (model.EndpointInfo, error) {
 func (l *fakeLoc) Analyze(info *model.ExitInfo, entryIP string, hops int) {
 	info.Entry = &model.EndpointInfo{IP: entryIP}
 	info.ChainHops = hops
-	info.Path = model.PathDirect
+	info.Path, info.PathNote = model.PathDirect, l.note
 }
-func (l *fakeLoc) Lookup(ip string) model.EndpointInfo { return model.EndpointInfo{IP: ip} }
+func (l *fakeLoc) Lookup(ip string) model.EndpointInfo {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	info := l.known[ip]
+	info.IP = ip
+	return info
+}
 
 // ---- profile store ----
 
@@ -754,7 +935,7 @@ func (s *fakeStore) Override(key string) string {
 	}
 	return o.Text
 }
-func (s *fakeStore) SetOverride(key, text string) error {
+func (s *fakeStore) SetOverride(key, typ, text string) error {
 	if text == "" {
 		return s.DeleteOverride(key)
 	}
@@ -763,6 +944,10 @@ func (s *fakeStore) SetOverride(key, text string) error {
 		o = model.Override{ID: key, Name: key, Enabled: true, Global: key == "global", Source: model.OverrideLocal}
 	}
 	o.Text = text
+	o.Type = ""
+	if typ == model.OverrideJS {
+		o.Type = model.OverrideJS
+	}
 	if _, err := s.PutOverride(o); err != nil {
 		return err
 	}
@@ -911,6 +1096,13 @@ func (p *fakeProf) Compose(in profile.Input) (profile.Output, error) {
 		if strings.Contains(l.Text, "BAD") {
 			return profile.Output{}, errors.New(l.Name + "覆写 YAML 有误")
 		}
+		// A script layer fails the compose when it does not compile, as the
+		// real composer does (docs/design.md §6.9).
+		if l.Type == model.OverrideJS {
+			if err := profile.CheckOverrideScript(l.Text); err != nil {
+				return profile.Output{}, errors.New(l.Name + "覆写脚本有误：" + err.Error())
+			}
+		}
 		fmt.Fprintf(&layers, "# %s\n%s", l.Name, l.Text)
 	}
 	y := fmt.Sprintf("# sub\n%s# global\n%s%s# port %d\ntun:\n  enable: %t\n", in.Subscription, in.GlobalOverride, layers.String(), in.Managed.MixedPort, in.Managed.TUN)
@@ -918,7 +1110,11 @@ func (p *fakeProf) Compose(in profile.Input) (profile.Output, error) {
 	for _, l := range strings.Split(strings.TrimSuffix(y, "\n"), "\n") {
 		lines = append(lines, model.RuntimeLine{Text: l, Source: "订阅"})
 	}
-	return profile.Output{YAML: []byte(y), Lines: lines}, nil
+	out := profile.Output{YAML: []byte(y), Lines: lines}
+	for i := range in.CustomRules { // nothing in front of them
+		out.CustomIndex = append(out.CustomIndex, i)
+	}
+	return out, nil
 }
 func (p *fakeProf) Diff(a, b []byte) []model.DiffLine {
 	return []model.DiffLine{{Op: '-', Text: string(a)}, {Op: '+', Text: string(b)}}
@@ -1001,6 +1197,7 @@ type fakeStray struct {
 	stops   int
 	fail    int // this many Stops fail first: the helper is silent
 	stopTUN bool
+	helper  *fakeHelper // one that refuses to be connected to stops nothing, and Stop says nothing of it
 }
 
 func (f *fakeStray) Find(context.Context, string) (bool, bool) {
@@ -1018,8 +1215,21 @@ func (f *fakeStray) Stop(_ context.Context, _ string, tun bool) error {
 		f.fail--
 		return errors.New("无法连接权限组件（context deadline exceeded）")
 	}
+	if tun && f.helper != nil && f.helper.refuses() {
+		return nil // as realStray does
+	}
 	f.found = false
 	return nil
+}
+
+// nextDeps is what the Service that comes after s has of the system: the same,
+// without what s, which may still be at work, keeps there of its own.
+func nextDeps(s *Service) deps {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.d
+	d.coreDL = nil
+	return d
 }
 
 // newHarness builds a service on fakes with one stored subscription.
@@ -1034,6 +1244,7 @@ func newHarness(t testingT, prepare func(h *harness)) *harness {
 	_ = h.store.SetContent(sub.ID, []byte("proxies: []\n"))
 	_ = h.store.SetCurrent(sub.ID)
 	h.ctrl.proxies = sampleProxies()
+	h.stray.helper = h.helper
 	if prepare != nil {
 		prepare(h)
 	}
@@ -1042,12 +1253,18 @@ func newHarness(t testingT, prepare func(h *harness)) *harness {
 		netinfo:    func(context.Context) (model.NetInfo, error) { return model.NetInfo{LANIP: "192.168.1.23"}, nil },
 		httpDirect: func(time.Duration) *http.Client { return &http.Client{} },
 		httpVia:    func(int, time.Duration) *http.Client { return &http.Client{} },
-		freePort:   func() (int, error) { return 40000, nil },
-		portInUse:  func(p int, _ bool) bool { return h.taken[p] },
-		otherTUN:   func(context.Context) (string, bool) { return h.tunOf, h.tunOf != "" },
-		vpnDetect:  h.vpn.detect,
-		tsDetect:   h.ts.detect,
-		stray:      h.stray,
+		// No test dials out; one that is about dialing sets its own.
+		dial: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("no dialing in tests") },
+		// The direct exit is checked with whatever httpDirect the test set.
+		directProbe: func(_ context.Context, timeout time.Duration) (*http.Client, error) {
+			return h.s.d.httpDirect(timeout), nil
+		},
+		freePort:  func() (int, error) { return 40000, nil },
+		portInUse: func(p int, _ bool) bool { return h.taken[p] },
+		otherTUN:  func(context.Context) (string, bool) { return h.tunOf, h.tunOf != "" },
+		vpnDetect: h.vpn.detect,
+		tsDetect:  h.ts.detect,
+		stray:     h.stray,
 		diagCommands: func(context.Context) map[string]string {
 			return map[string]string{"routes.txt": "default 192.168.1.1 en0\nfetched https://sub.example.com/link/abc?token=zzz9"}
 		},
@@ -1089,9 +1306,10 @@ func sampleProxies() map[string]controller.Proxy {
 	return m
 }
 
-// waitFor polls cond for up to 2 s.
+// waitFor polls cond for up to 10 s: what takes half a second here takes over
+// 2 s under the race detector on a CI runner. It returns as soon as cond holds.
 func waitFor(cond func() bool) bool {
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return true

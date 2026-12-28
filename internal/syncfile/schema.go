@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"reflect"
 	"strings"
+
+	"lanflow/internal/i18n"
 )
 
 // SchemaPath is where the generated schema lives in the repository
@@ -15,7 +17,8 @@ const SchemaPath = "docs/schema/lanflow.schema.json"
 // schema says so up front.
 var enums = map[string][]string{
 	"settings.appearance":                 {"system", "light", "dark"},
-	"settings.language":                   {"zh", "en"},
+	"settings.closeWindow":                {"tray", "quit"},
+	"settings.language":                   i18n.Languages,
 	"settings.tunStack":                   {"mixed", "system", "gvisor", "mips"},
 	"settings.mode":                       {"rule", "global", "direct"},
 	"settings.logLevel":                   {"debug", "info", "warning", "error", "silent"},
@@ -42,6 +45,7 @@ var patterns = map[string]string{
 	"encryption.kdf":      `^argon2id$`,
 	"encryption.salt":     `^[A-Za-z0-9+/=]+$`,
 	"encryption.check":    `^enc:v1:[A-Za-z0-9+/=]+$`,
+	"encryption.mac":      `^[0-9A-Fa-f]{64}$`,
 }
 
 // descriptions explain the top-level keys.

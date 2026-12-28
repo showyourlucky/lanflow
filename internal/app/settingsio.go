@@ -5,14 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"lanflow/internal/i18n"
 	"lanflow/internal/model"
 	"lanflow/internal/profile"
-	"lanflow/internal/syncfile"
 )
 
 // Settings export / import (docs/design.md:485, P2). The file is
@@ -36,10 +37,10 @@ func parseExport(data []byte) (model.SettingsExport, error) {
 		return ex, fmt.Errorf(i18n.T("文件不是有效的 JSON：%v"), err)
 	}
 	if ex.App != exportApp {
-		return ex, errors.New(i18n.T("这不是澜流导出的设置文件。"))
+		return ex, errors.New(i18n.T("这不是 Lanflow 导出的设置文件。"))
 	}
 	if ex.Format > exportFormat {
-		return ex, fmt.Errorf(i18n.T("文件由更新版本的澜流导出（格式 %d），当前版本无法读取。"), ex.Format)
+		return ex, fmt.Errorf(i18n.T("文件由更新版本的 Lanflow 导出（格式 %d），当前版本无法读取。"), ex.Format)
 	}
 	if ex.Settings == nil && ex.Overrides == nil && len(ex.CustomRules) == 0 && len(ex.ManualNodes) == 0 && len(ex.ProxyChains) == 0 && len(ex.Subscriptions) == 0 {
 		return ex, errors.New(i18n.T("文件中没有可导入的内容。"))
@@ -68,6 +69,9 @@ func parseExport(data []byte) (model.SettingsExport, error) {
 func (s *Service) ExportSettings(path string, includeSubs bool) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New(i18n.T("没有选择保存位置。"))
+	}
+	if err := s.configLocked(); err != nil {
+		return err
 	}
 	data := s.encodeExport(includeSubs)
 	if err := writeFileAtomic(path, data, 0o600); err != nil {
@@ -102,25 +106,36 @@ func (s *Service) ImportSettings(path string) (summary string, err error) {
 // directly in memory (used by ImportSettings and WebDAV RestoreBackup without
 // writing decrypted secrets to disk).
 func (s *Service) importSettingsBytes(name string, data []byte) (summary string, err error) {
+	return s.mergeSettings(name, data, false)
+}
+
+// mergeSettings is importSettingsBytes; rulesAsIs adds the custom rules with
+// their content as it is written, for a data pack, whose import has no
+// summary to name the rules left out.
+func (s *Service) mergeSettings(name string, data []byte, rulesAsIs bool) (summary string, err error) {
 	defer func() { s.logOp("import settings "+name, err) }()
 	if len(data) > maxImportBytes {
-		return "", errors.New(i18n.T("文件过大，不像是澜流的设置文件。"))
+		return "", errors.New(i18n.T("文件过大，不像是 Lanflow 的设置文件。"))
 	}
 	ex, notes, err := s.parseImport(data)
 	if err != nil {
 		return "", err
 	}
 
+	if importsSecrets(ex) {
+		if err := s.needKey(); err != nil {
+			return "", err
+		}
+	}
+
 	var done, skipped []string
 	skipped = append(skipped, notes...)
 
 	if ex.Settings != nil {
-		cur := s.Settings()
-		// machine-local choices stay as they are
-		in := syncfile.KeepLocal(copySettings(*ex.Settings), cur)
-		// from a file, not made here: a WebDAV server it brings waits for
-		// a confirmation before automatic backups go to it
-		if err := s.saveSettingsFrom(in, true); err != nil {
+		// from a file, not made here: machine-local choices stay as they
+		// are, and a WebDAV server it brings waits for a confirmation
+		// before automatic backups go to it
+		if err := s.saveLoadedSettings(*ex.Settings); err != nil {
 			skipped = append(skipped, i18n.Tf("设置（%s）", err.Error()))
 		} else {
 			done = append(done, i18n.T("设置|项"))
@@ -131,23 +146,32 @@ func (s *Service) importSettingsBytes(name string, data []byte) (summary string,
 		cur := s.Overrides()
 		// The legacy single texts: from older files, or from the list's
 		// "global" and per-subscription entries.
-		global, perSub := ex.Overrides.Global, map[string]string{}
+		global, globalType := ex.Overrides.Global, model.OverrideYAML
+		perSub, types := map[string]string{}, map[string]string{}
 		for id, text := range ex.Overrides.PerSub {
-			perSub[id] = text
+			// 旧格式 PerSub 只有 YAML 文本，显式标记为 YAML，避免落入 overrideType 的「空 = 保留本机类型」。
+			perSub[id], types[id] = text, model.OverrideYAML
+		}
+		curType := map[string]string{}
+		for _, o := range cur.List {
+			curType[o.ID] = importOverrideType(o.Type)
 		}
 		var others []model.Override
 		for _, o := range ex.Overrides.List {
 			switch {
 			case o.ID == "global":
-				global = o.Text
+				// 文件里省略的类型（空串）按 YAML 处理：这里不能沿用
+				// overrideType 的「空 = 保留本机类型」，否则文件里的 YAML
+				// 覆写会被当成脚本校验（本机同一 key 是脚本时必然失败）。
+				global, globalType = o.Text, importOverrideType(o.Type)
 			case s.hasSubscription(o.ID):
-				perSub[o.ID] = o.Text
+				perSub[o.ID], types[o.ID] = o.Text, importOverrideType(o.Type)
 			default:
 				others = append(others, o)
 			}
 		}
-		if global != cur.Global {
-			if err := s.SaveOverride("global", global); err != nil {
+		if global != cur.Global || (global != "" && globalType != curType["global"]) {
+			if err := s.SaveOverride("global", globalType, global); err != nil {
 				skipped = append(skipped, i18n.Tf("全局覆写（%s）", err.Error()))
 			} else {
 				done = append(done, i18n.T("全局覆写|项"))
@@ -159,10 +183,10 @@ func (s *Service) importSettingsBytes(name string, data []byte) (summary string,
 				unknown++
 				continue
 			}
-			if text == cur.PerSub[id] {
+			if text == cur.PerSub[id] && (text == "" || types[id] == curType[id]) {
 				continue
 			}
-			if err := s.SaveOverride(id, text); err != nil {
+			if err := s.SaveOverride(id, types[id], text); err != nil {
 				skipped = append(skipped, i18n.Tf("订阅覆写（%s）", err.Error()))
 				continue
 			}
@@ -204,13 +228,14 @@ func (s *Service) importSettingsBytes(name string, data []byte) (summary string,
 	}
 
 	if len(ex.CustomRules) > 0 {
-		n, err := s.mergeCustomRules(ex.CustomRules)
+		n, bad, err := s.mergeCustomRules(ex.CustomRules, rulesAsIs)
 		switch {
 		case err != nil:
 			skipped = append(skipped, i18n.Tf("自定义规则（%s）", err.Error()))
 		case n > 0:
 			done = append(done, fmt.Sprintf(i18n.T("%d 条自定义规则"), n))
 		}
+		skipped = append(skipped, bad...)
 	}
 
 	if len(ex.Subscriptions) > 0 {
@@ -258,6 +283,16 @@ func (s *Service) hasSubscription(id string) bool {
 	return ok
 }
 
+// importOverrideType resolves the type of an override entry read from a file:
+// an omitted type ("") is OverrideYAML, its default. It must not be left to
+// overrideType, where "" means "keep the type stored on this machine".
+func importOverrideType(typ string) string {
+	if typ == model.OverrideJS {
+		return model.OverrideJS
+	}
+	return model.OverrideYAML
+}
+
 // mergeOverrideList adds the imported override entries as new entries
 // (local IDs are assigned here), skipping those an entry of the same name
 // and text already covers. It returns how many were added and the
@@ -265,12 +300,12 @@ func (s *Service) hasSubscription(id string) bool {
 func (s *Service) mergeOverrideList(in, cur []model.Override) (int, []string) {
 	have := map[string]bool{}
 	for _, o := range cur {
-		have[o.Name+"\x00"+o.Text] = true
+		have[o.Name+"\x00"+importOverrideType(o.Type)+"\x00"+o.Text] = true
 	}
 	n := 0
 	var errs []string
 	for _, o := range in {
-		if have[o.Name+"\x00"+o.Text] {
+		if have[o.Name+"\x00"+importOverrideType(o.Type)+"\x00"+o.Text] {
 			continue
 		}
 		o.ID = ""
@@ -285,39 +320,75 @@ func (s *Service) mergeOverrideList(in, cur []model.Override) (int, []string) {
 	return n, errs
 }
 
-// mergeCustomRules appends the imported rules that do not exist yet and
-// returns how many were added.
-func (s *Service) mergeCustomRules(in []model.CustomRule) (int, error) {
+// mergeCustomRules appends the imported rules that do not exist yet, their
+// content as NormalizeCustomRule writes it unless asIs. It returns how many
+// were added and the rules left out, the rest still applies: a backup may
+// hold rules an earlier version saved that the core never matches. Some
+// cannot be written so that it does. Others would come to life next to a
+// rule with that content which works already, and take its traffic over (or
+// never get any).
+func (s *Service) mergeCustomRules(in []model.CustomRule, asIs bool) (added int, bad []string, err error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	old := s.d.store.CustomRules()
-	seen := map[string]bool{}
+	// A rule stored in another spelling counts only when the core reads it
+	// the same: *.a.com does not stand for a.com, which matches.
+	stored := map[string]bool{} // ruleKey
+	live := map[string]bool{}   // type and content of the rules that work, here or in the file
 	for _, r := range old {
-		seen[r.Type+","+r.Payload+","+r.Target] = true
+		stored[ruleKey(r)] = true
+		r.Payload = CoreRulePayload(r)
+		stored[ruleKey(r)] = true
+		live[r.Type+","+r.Payload] = true
 	}
-	rules := append([]model.CustomRule(nil), old...)
-	added := 0
 	for _, r := range in {
+		if r, err := validateCustomRule(r); err == nil {
+			live[r.Type+","+CoreRulePayload(r)] = true
+		}
+	}
+	seen := maps.Clone(stored)
+	rules := append([]model.CustomRule(nil), old...)
+	for i, r := range in {
 		r, err := validateCustomRule(r)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
-		key := r.Type + "," + r.Payload + "," + r.Target
-		if seen[key] {
+		if seen[ruleKey(r)] {
+			continue // as stored here, e.g. this machine's own backup
+		}
+		if !asIs {
+			was := r
+			if r, err = NormalizeCustomRule(r); err != nil {
+				bad = append(bad, i18n.Tf("第 %d 条自定义规则「%s」（%s）", i+1, r.Payload, err.Error()))
+				continue
+			}
+			if r.Payload != CoreRulePayload(was) && live[r.Type+","+r.Payload] && !stored[ruleKey(r)] {
+				why := i18n.Tf("这种写法原来不会命中，改写成 %s 后与另一条生效的规则内容相同，为保持原来的走向而跳过", r.Payload)
+				bad = append(bad, i18n.Tf("第 %d 条自定义规则「%s」（%s）", i+1, was.Payload, why))
+				continue
+			}
+		}
+		if seen[ruleKey(r)] {
 			continue
 		}
-		seen[key] = true
+		seen[ruleKey(r)] = true
 		r.ID = "" // the store assigns local IDs
 		rules = append(rules, r)
 		added++
 	}
 	if added == 0 {
-		return 0, nil
+		return 0, bad, nil
 	}
 	if _, err := s.applyCustomRules(old, rules); err != nil {
-		return 0, err
+		return 0, bad, err
 	}
-	return added, nil
+	return added, bad, nil
+}
+
+// importsSecrets reports whether ex has anything that is sealed on the disk.
+func importsSecrets(ex model.SettingsExport) bool {
+	return len(ex.Subscriptions) > 0 || ex.Settings != nil && len(ex.Settings.Advanced.Authentication) > 0 ||
+		slices.ContainsFunc(ex.ManualNodes, func(n model.ManualNode) bool { return newNodeSecret(nil, n) })
 }
 
 // mergeProxyChains adds the imported chains whose names this machine does
@@ -356,6 +427,7 @@ func (s *Service) mergeProxyChains(in []model.ProxyChain) (int, error) {
 func (s *Service) mergeManualNodes(in []model.ManualNode) (int, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	defer s.byUser()()
 
 	old := s.d.store.ManualNodes()
 	names, ids := map[string]bool{}, map[string]bool{}
@@ -382,6 +454,7 @@ func (s *Service) mergeManualNodes(in []model.ManualNode) (int, error) {
 	if added == 0 {
 		return 0, nil
 	}
+	profile.AssignNodeIDs(next)
 
 	s.mu.Lock()
 	bin := s.state.coreBin
@@ -398,8 +471,7 @@ func (s *Service) mergeManualNodes(in []model.ManualNode) (int, error) {
 		p.discard()
 		return 0, fmt.Errorf(i18n.T("保存手动节点失败：%v"), err)
 	}
-	s.refreshStore(TopicProxies, TopicStatus)
-	s.markSyncDirty()
+	s.nodesChanged()
 
 	_, hasSub := s.d.store.Current()
 	if s.running() {
@@ -411,13 +483,13 @@ func (s *Service) mergeManualNodes(in []model.ManualNode) (int, error) {
 		}
 		if err != nil {
 			_, _ = s.d.store.SetManualNodes(old)
-			s.refreshStore(TopicProxies, TopicStatus)
+			s.nodesChanged()
 			return 0, err
 		}
 		return added, nil
 	}
 	p.discard()
-	if !hasSub && len(old) == 0 && bin != "" && !onAndroid() {
+	if !hasSub && len(old) == 0 && bin != "" && s.mayStartItself(startFirst) {
 		_ = s.startLocked()
 	}
 	return added, nil

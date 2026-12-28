@@ -67,6 +67,15 @@ const (
 	checkPlain = "lanflow sync passphrase check"
 )
 
+// newCost are the parameters of the keys made from now on.
+var newCost = struct{ time, memoryKiB, threads int }{defaultTime, defaultMemoryKiB, defaultThreads}
+
+// CheapKeys makes keys with the least parameters a file may have. For a
+// TestMain alone, never for a key that is to protect something: a test suite
+// that locks and unlocks hundreds of files does little else otherwise, and
+// under the race detector one key takes seconds.
+func CheapKeys() { newCost.time, newCost.memoryKiB, newCost.threads = 1, minMemoryKiB, 1 }
+
 // Encryption is the file's encryption block: present when the secrets
 // are sealed with the sync passphrase.
 type Encryption struct {
@@ -76,6 +85,14 @@ type Encryption struct {
 	Threads   int    `sync:"threads"`
 	Salt      string `sync:"salt"`  // base64, 16 bytes
 	Check     string `sync:"check"` // enc:v1: of a known text, to recognise the right passphrase
+	// Seq is the write sequence number, one more each time a device with
+	// the key writes the file with new content (filemac.go); it lets a
+	// device refuse an older file replayed over a newer one.
+	Seq int `sync:"seq,omitempty"`
+	// MAC is hex HMAC-SHA256 of the whole file with MAC left out, under a
+	// key derived from the sync key (filemac.go). Absent in files written
+	// by older versions or by a device that cannot unlock the passphrase.
+	MAC string `sync:"mac,omitempty"`
 }
 
 // Errors of sealing and opening.
@@ -108,7 +125,7 @@ func NewEncryption(passphrase string) (Encryption, []byte, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return Encryption{}, nil, err
 	}
-	e := Encryption{KDF: KDFArgon2id, Time: defaultTime, MemoryKiB: defaultMemoryKiB, Threads: defaultThreads,
+	e := Encryption{KDF: KDFArgon2id, Time: newCost.time, MemoryKiB: newCost.memoryKiB, Threads: newCost.threads,
 		Salt: base64.StdEncoding.EncodeToString(salt)}
 	key, err := e.DeriveKey(passphrase)
 	if err != nil {
@@ -135,6 +152,9 @@ func (e Encryption) Validate() error {
 	}
 	if err := checkSealedFormat(e.Check); err != nil {
 		return err
+	}
+	if e.MAC != "" && !isHexSHA256(e.MAC) {
+		return errors.New(i18n.T("校验码 mac 应为 64 位十六进制数"))
 	}
 	return nil
 }

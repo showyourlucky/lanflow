@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,27 +13,33 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"lanflow/internal/app"
+	"lanflow/internal/app/fake"
 	"lanflow/internal/app/remote"
+	"lanflow/internal/model"
 	"lanflow/internal/rpc"
 	"lanflow/internal/rpc/rpctest"
 )
 
 func TestParseArgs(t *testing.T) {
+	if want := fmt.Sprintf("单次调用超时，默认 %d\n", int(Timeout.Seconds())); !strings.Contains(usage, want) {
+		t.Errorf("the usage does not say %q", want)
+	}
 	cases := []struct {
 		name string
 		args []string
 		want opts
 		err  string
 	}{
-		{"defaults", []string{"status"}, opts{format: "json", timeout: 120 * time.Second, args: []string{"status"}}, ""},
+		{"defaults", []string{"status"}, opts{format: "json", timeout: 180 * time.Second, args: []string{"status"}}, ""},
 		{"key=value", []string{"sub", "add", "x", "--name=我的", "--format=table", "--timeout=5"},
 			opts{format: "table", timeout: 5 * time.Second, name: "我的", args: []string{"sub", "add", "x"}}, ""},
 		{"key value", []string{"--format", "table", "--name", "a b", "sub", "list"},
-			opts{format: "table", timeout: 120 * time.Second, name: "a b", args: []string{"sub", "list"}}, ""},
+			opts{format: "table", timeout: 180 * time.Second, name: "a b", args: []string{"sub", "list"}}, ""},
 		{"flags", []string{"--reveal", "--dry-run", "--all", "--use", "--run", "diag"},
-			opts{format: "json", timeout: 120 * time.Second, reveal: true, dryRun: true, all: true, use: true, run: true, args: []string{"diag"}}, ""},
-		{"help", []string{"status", "--help"}, opts{format: "json", timeout: 120 * time.Second, args: []string{"help", "status"}}, ""},
-		{"a lone dash is an argument", []string{"sub", "add", "-"}, opts{format: "json", timeout: 120 * time.Second, args: []string{"sub", "add", "-"}}, ""},
+			opts{format: "json", timeout: 180 * time.Second, reveal: true, dryRun: true, all: true, use: true, run: true, args: []string{"diag"}}, ""},
+		{"help", []string{"status", "--help"}, opts{format: "json", timeout: 180 * time.Second, args: []string{"help", "status"}}, ""},
+		{"a lone dash is an argument", []string{"sub", "add", "-"}, opts{format: "json", timeout: 180 * time.Second, args: []string{"sub", "add", "-"}}, ""},
 		{"missing value", []string{"status", "--format"}, opts{}, "--format 需要一个值"},
 		{"bad format", []string{"--format", "yaml"}, opts{}, "json 或 table"},
 		{"bad timeout", []string{"--timeout", "0"}, opts{}, "正整数"},
@@ -223,7 +230,7 @@ func TestRuleCallAuditMethods(t *testing.T) {
 	if _, errs, code = run(t, s, "call", "SetMode"); code != ExitError || !strings.Contains(errs, "参数") {
 		t.Fatalf("call with too few arguments: %d %s", code, errs)
 	}
-	if _, errs, code = run(t, s, "call", "TakeNotices"); code != ExitError || !strings.Contains(errs, "只供澜流界面调用") {
+	if _, errs, code = run(t, s, "call", "TakeNotices"); code != ExitError || !strings.Contains(errs, "只供 Lanflow 界面调用") {
 		t.Fatalf("call of a window method: %d %s", code, errs)
 	}
 	if _, _, code = run(t, s, "call"); code != ExitUsage {
@@ -282,6 +289,20 @@ func TestConfigApplyFromStdin(t *testing.T) {
 	}
 	if _, errs, code = run(t, s, "config", "get", "Nope"); code != ExitError || !strings.Contains(errs, "没有设置项") {
 		t.Fatalf("config get of an unknown field: %d %s", code, errs)
+	}
+}
+
+// A leak item that could not be confirmed is a finding, a passed or
+// skipped one is not.
+func TestFindingsLeakUnknown(t *testing.T) {
+	rep := DiagReport{Leak: model.LeakResult{Items: []model.LeakItem{
+		{Name: model.LeakItemWebRTC, Status: model.LeakUnknown, Summary: "STUN 请求没有得到响应"},
+		{Name: "DNS", Status: model.LeakOK, Summary: "dns-ok"},
+		{Name: "IPv6", Status: model.LeakSkipped, Summary: "v6-skipped"},
+	}}}
+	got := strings.Join(findings(model.Status{Core: model.CoreRunning, TUN: true, HasSubscriptions: true}, rep), "\n")
+	if got != "泄漏检查 WebRTC：STUN 请求没有得到响应" {
+		t.Fatalf("findings = %q", got)
 	}
 }
 
@@ -423,5 +444,38 @@ func TestChainsListSetUndo(t *testing.T) {
 	}
 	if _, _, code = run(t, s, "chains", "frobnicate"); code != ExitUsage {
 		t.Fatalf("unknown chains command: %d", code)
+	}
+}
+
+// firstSub is the API without a subscription, whose core does not start with
+// the first one.
+type firstSub struct {
+	app.API
+	id string
+}
+
+func (f *firstSub) Status() model.Status {
+	st := f.API.Status()
+	st.CurrentSubscription, st.Core = f.id, model.CoreStopped
+	if f.id != "" {
+		st.Core, st.CoreError = model.CoreError, "permission denied"
+	}
+	return st
+}
+
+func (f *firstSub) ImportSubscriptionURL(url, name, ua string, viaProxy, use bool) (model.Subscription, error) {
+	s, err := f.API.ImportSubscriptionURL(url, name, ua, viaProxy, use)
+	f.id = s.ID
+	return s, err
+}
+
+// The first subscription is added even when the core does not start with it:
+// sub add succeeds, so that a script does not add it again, and says so on
+// standard error.
+func TestSubAddCoreNotStarted(t *testing.T) {
+	s := rpctest.StartAPI(t, nil, func(f *fake.Fake) app.API { return &firstSub{API: f} })
+	out, errs, code := run(t, s, "sub", "add", "https://sub.example.com/link/abcdef", "--name", "新订阅")
+	if code != 0 || !strings.Contains(out, "新订阅") || !strings.Contains(errs, "内核没有启动：permission denied") {
+		t.Fatalf("sub add: %d %s %s", code, out, errs)
 	}
 }

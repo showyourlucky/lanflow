@@ -126,6 +126,11 @@ func (cl *Client) LogDir() (res0 string) {
 	return
 }
 
+func (cl *Client) RetryNotice(ev app.EventID, subject string) (err error) {
+	err = cl.call("RetryNotice", []any{ev, subject})
+	return
+}
+
 func (cl *Client) StartCore() (err error) {
 	err = cl.call("StartCore", nil)
 	return
@@ -138,6 +143,11 @@ func (cl *Client) StopCore() (err error) {
 
 func (cl *Client) RestartCore() (err error) {
 	err = cl.call("RestartCore", nil)
+	return
+}
+
+func (cl *Client) CancelStart() (err error) {
+	err = cl.call("CancelStart", nil)
 	return
 }
 
@@ -181,6 +191,11 @@ func (cl *Client) SelectProxy(group string, name string) (err error) {
 	return
 }
 
+func (cl *Client) UnfixProxy(group string) (err error) {
+	err = cl.call("UnfixProxy", []any{group})
+	return
+}
+
 func (cl *Client) TestGroupDelay(group string) (err error) {
 	err = cl.call("TestGroupDelay", []any{group})
 	return
@@ -193,6 +208,16 @@ func (cl *Client) TestProxyDelay(name string) (err error) {
 
 func (cl *Client) TestAllDelays() (err error) {
 	err = cl.call("TestAllDelays", nil)
+	return
+}
+
+func (cl *Client) CancelDelayTests() (err error) {
+	err = cl.call("CancelDelayTests", nil)
+	return
+}
+
+func (cl *Client) SuggestPort() (res0 int, err error) {
+	err = cl.call("SuggestPort", nil, &res0)
 	return
 }
 
@@ -365,6 +390,10 @@ func (cl *Client) ResetTrafficStats() (err error) {
 	return
 }
 
+func (cl *Client) RefreshRules() {
+	_ = cl.call("RefreshRules", nil)
+}
+
 func (cl *Client) SaveCustomRule(r model.CustomRule) (res0 model.CustomRule, err error) {
 	err = cl.call("SaveCustomRule", []any{r}, &res0)
 	return
@@ -407,6 +436,11 @@ func (cl *Client) ProbeExits() (err error) {
 
 func (cl *Client) RefreshNetwork() (err error) {
 	err = cl.call("RefreshNetwork", nil)
+	return
+}
+
+func (cl *Client) CurrentWiFi() (res0 string, err error) {
+	err = cl.call("CurrentWiFi", nil, &res0)
 	return
 }
 
@@ -460,8 +494,23 @@ func (cl *Client) Probe() (res0 model.ProbeState) {
 	return
 }
 
-func (cl *Client) ProbeRegions() (res0 []model.ProbeRegion) {
-	_ = cl.call("ProbeRegions", nil, &res0)
+func (cl *Client) ProbeAll(target string, leakDomain string) (err error) {
+	err = cl.call("ProbeAll", []any{target, leakDomain})
+	return
+}
+
+func (cl *Client) StopProbe() (err error) {
+	err = cl.call("StopProbe", nil)
+	return
+}
+
+func (cl *Client) ProbeStability(target string) (err error) {
+	err = cl.call("ProbeStability", []any{target})
+	return
+}
+
+func (cl *Client) ProbeReach(target string) (err error) {
+	err = cl.call("ProbeReach", []any{target})
 	return
 }
 
@@ -475,8 +524,23 @@ func (cl *Client) ProbeUnlock(target string) (err error) {
 	return
 }
 
-func (cl *Client) ProbeRegion(country string, withUnlock bool) (err error) {
-	err = cl.call("ProbeRegion", []any{country, withUnlock})
+func (cl *Client) ProbeLists() (res0 []model.ProbeList) {
+	_ = cl.call("ProbeLists", nil, &res0)
+	return
+}
+
+func (cl *Client) UpdateProbeLists(ids []string) (err error) {
+	err = cl.call("UpdateProbeLists", []any{ids})
+	return
+}
+
+func (cl *Client) ProbeHistory(target string) (res0 model.ProbeHistory) {
+	_ = cl.call("ProbeHistory", []any{target}, &res0)
+	return
+}
+
+func (cl *Client) ClearProbeHistory() (err error) {
+	err = cl.call("ClearProbeHistory", nil)
 	return
 }
 
@@ -515,13 +579,13 @@ func (cl *Client) ApplySniffer(s model.SnifferSettings) (err error) {
 	return
 }
 
-func (cl *Client) SaveOverride(key string, text string) (err error) {
-	err = cl.call("SaveOverride", []any{key, text})
+func (cl *Client) SaveOverride(key string, typ string, text string) (err error) {
+	err = cl.call("SaveOverride", []any{key, typ, text})
 	return
 }
 
-func (cl *Client) PreviewOverride(key string, text string) (res0 []model.DiffLine, err error) {
-	err = cl.call("PreviewOverride", []any{key, text}, &res0)
+func (cl *Client) PreviewOverride(key string, typ string, text string) (res0 []model.DiffLine, err error) {
+	err = cl.call("PreviewOverride", []any{key, typ, text}, &res0)
 	return
 }
 
@@ -580,6 +644,11 @@ func (cl *Client) UseCore(version string) (err error) {
 	return
 }
 
+func (cl *Client) SwitchCore(version string) (err error) {
+	err = cl.call("SwitchCore", []any{version})
+	return
+}
+
 func (cl *Client) RemoveCore(version string) (err error) {
 	err = cl.call("RemoveCore", []any{version})
 	return
@@ -615,6 +684,10 @@ func (cl *Client) ConfigSyncStatus() (res0 model.ConfigSyncStatus) {
 	return
 }
 
+func (cl *Client) LookForICloud() {
+	_ = cl.call("LookForICloud", nil)
+}
+
 func (cl *Client) SetConfigSync(mode string, dir string, choice string) (err error) {
 	err = cl.call("SetConfigSync", []any{mode, dir, choice})
 	return
@@ -645,6 +718,11 @@ func (cl *Client) ApplyConfigFile(path string, dryRun bool) (res0 model.ConfigAp
 	return
 }
 
+func (cl *Client) ConfirmSyncFile(hash string) (res0 model.ConfigApplyResult, err error) {
+	err = cl.call("ConfirmSyncFile", []any{hash}, &res0)
+	return
+}
+
 func (cl *Client) SetSyncPassphrase(passphrase string) (err error) {
 	err = cl.call("SetSyncPassphrase", []any{passphrase})
 	return
@@ -657,6 +735,31 @@ func (cl *Client) UnlockSync(passphrase string) (err error) {
 
 func (cl *Client) ForgetSyncPassphrase() (err error) {
 	err = cl.call("ForgetSyncPassphrase", nil)
+	return
+}
+
+func (cl *Client) DataBundlePlan(includeContent bool) (res0 model.DataPlan, err error) {
+	err = cl.call("DataBundlePlan", []any{includeContent}, &res0)
+	return
+}
+
+func (cl *Client) DataBundleApply(planID string, choices map[string]string) (res0 model.DataApplyResult, err error) {
+	err = cl.call("DataBundleApply", []any{planID, choices}, &res0)
+	return
+}
+
+func (cl *Client) ExportLanflowPack(path string, passphrase string, includeSecrets bool) (err error) {
+	err = cl.call("ExportLanflowPack", []any{path, passphrase, includeSecrets})
+	return
+}
+
+func (cl *Client) ImportLanflowPackPlan(path string, passphrase string) (res0 model.DataPlan, err error) {
+	err = cl.call("ImportLanflowPackPlan", []any{path, passphrase}, &res0)
+	return
+}
+
+func (cl *Client) ImportLanflowPackApply(planID string, choices map[string]string) (res0 model.DataApplyResult, err error) {
+	err = cl.call("ImportLanflowPackApply", []any{planID, choices}, &res0)
 	return
 }
 
@@ -838,8 +941,8 @@ func (cl *Client) AddCaptureApp(processPath string, process string, enable bool)
 	return
 }
 
-func (cl *Client) ClearCaptureFlows() (err error) {
-	err = cl.call("ClearCaptureFlows", nil)
+func (cl *Client) ClearCaptureFlows(through int64) (err error) {
+	err = cl.call("ClearCaptureFlows", []any{through})
 	return
 }
 
@@ -915,6 +1018,85 @@ func (cl *Client) AndroidBatteryStatus() (res0 model.AndroidBatteryStatus) {
 
 func (cl *Client) RequestBatteryUnrestricted() (err error) {
 	err = cl.call("RequestBatteryUnrestricted", nil)
+	return
+}
+
+func (cl *Client) Messages() (res0 app.Messages) {
+	_ = cl.call("Messages", nil, &res0)
+	return
+}
+
+func (cl *Client) ReadMessages(through uint64) (err error) {
+	err = cl.call("ReadMessages", []any{through})
+	return
+}
+
+func (cl *Client) IgnoreMessage(id uint64) (err error) {
+	err = cl.call("IgnoreMessage", []any{id})
+	return
+}
+
+func (cl *Client) ClearMessages(through uint64) (err error) {
+	err = cl.call("ClearMessages", []any{through})
+	return
+}
+
+func (cl *Client) RestoreMessages() (err error) {
+	err = cl.call("RestoreMessages", nil)
+	return
+}
+
+func (cl *Client) KeepMessage(n app.Notice) (err error) {
+	err = cl.call("KeepMessage", []any{n})
+	return
+}
+
+func (cl *Client) Permissions() (res0 []app.PermissionStatus) {
+	_ = cl.call("Permissions", nil, &res0)
+	return
+}
+
+func (cl *Client) NotificationPermission() (res0 app.PermissionState) {
+	_ = cl.call("NotificationPermission", nil, &res0)
+	return
+}
+
+func (cl *Client) AndroidChannelsOff() (res0 model.AndroidChannels) {
+	_ = cl.call("AndroidChannelsOff", nil, &res0)
+	return
+}
+
+func (cl *Client) RecheckPermissions() {
+	_ = cl.call("RecheckPermissions", nil)
+}
+
+func (cl *Client) RequestPermissions(ids []app.Permission) (err error) {
+	err = cl.call("RequestPermissions", []any{ids})
+	return
+}
+
+func (cl *Client) RunPermissionOp(op app.PermissionOp) (err error) {
+	err = cl.call("RunPermissionOp", []any{op})
+	return
+}
+
+func (cl *Client) CancelPermission(id app.Permission) (err error) {
+	err = cl.call("CancelPermission", []any{id})
+	return
+}
+
+func (cl *Client) OpenPermissionSettings(id app.Permission) (err error) {
+	err = cl.call("OpenPermissionSettings", []any{id})
+	return
+}
+
+func (cl *Client) Unreadable() (res0 model.Unreadable) {
+	_ = cl.call("Unreadable", nil, &res0)
+	return
+}
+
+func (cl *Client) NewLocalKey() (err error) {
+	err = cl.call("NewLocalKey", nil)
 	return
 }
 

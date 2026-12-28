@@ -6,7 +6,11 @@
 // tests.
 package app
 
-import "lanflow/internal/model"
+import (
+	"time"
+
+	"lanflow/internal/model"
+)
 
 // Topic names what changed, so views can refresh selectively.
 type Topic string
@@ -20,6 +24,7 @@ const (
 	TopicConns    Topic = "conns"    // Connections()/ClosedConnections() changed (≈ every second)
 	TopicLogs     Topic = "logs"     // new log entries
 	TopicRules    Topic = "rules"    // Rules()/CustomRules()/RuleProviders() changed
+	TopicRuleHits Topic = "rulehits" // only the hit counts and times in Rules() changed
 	TopicExits    Topic = "exits"    // ExitRoutes()/You() changed
 	TopicNet      Topic = "net"      // NetInfo()/Sites()/Direct() changed
 	TopicSettings Topic = "settings" // Settings()/Overrides() changed
@@ -27,23 +32,61 @@ const (
 
 	TopicCoreDownload Topic = "coredl"    // CoreDownload() changed (progress of DownloadCore / InstallCore / UseCore)
 	TopicCores        Topic = "cores"     // InstalledCores() changed (a version installed, removed or switched to)
-	TopicProbe        Topic = "probe"     // Probe() changed (检测 page: IP 纯净度 / 解锁检测 / 地区探查 progress)
+	TopicProbe        Topic = "probe"     // Probe() changed (检测 page: IP 纯净度 / 解锁检测 progress)
 	TopicStats        Topic = "stats"     // TrafficStats() changed (new bytes accounted, or a reset)
 	TopicProcIcons    Topic = "procicons" // ProcessIcon() has an icon it did not have before
+	TopicPerms        Topic = "perms"     // Permissions() changed
 )
 
-// Notice is a message the service wants the UI to show (toast or dialog),
-// for events the UI did not initiate: auto-update failures, core crashes,
-// recovery prompts.
+// Notice is something Lanflow tells without being asked: a row of the table
+// in events.go, which NewNotice fills in, with the words of this case. The
+// service raises it (notices.go); TakeNotices hands it out.
+//
+// Notices with the same Key are about the same thing and take one place on
+// the screen and one system notification: a later one replaces the earlier.
+// What is kept for the user is told apart by Key, Event and Subject (Same).
 type Notice struct {
-	Kind    string // "toast", "error", "core-crash", "invalid-config", "recovery"
-	Title   string
-	Detail  string
-	Subject string // e.g. subscription ID
-	// System asks the UI to also show the notice as a system notification,
-	// so it reaches the user while the window is hidden. Only for core
-	// crashes and failed subscription auto-updates (docs/design.md §9).
-	System bool
+	Event    EventID
+	Key      string
+	Level    NoticeLevel
+	Category NoticeCategory
+	// Resolved withdraws the notice Same as this one: it no longer holds.
+	// There is nothing to show; only the fields the table gives and the
+	// Subject are set.
+	Resolved bool
+
+	Title  string // what happened, in one sentence
+	Detail string // what holds now, or why; "" when the title says it all
+	// Raw is the original text behind it, for 查看详情: an error, or every
+	// problem of which Detail has the first.
+	Raw string
+	// Subject is what it is about: a subscription's ID, a file.
+	Subject string
+	// Subjects are the subscriptions a notice about several names
+	// (EvSubStale), by ID. It is kept with the notice: the next run tells
+	// from it whom the user knows of (Options.Notices).
+	Subjects []string `json:"subjects,omitempty"`
+
+	Form   NoticeForm  // while the window is in front (see SaidOn)
+	System bool        // a system notification while it is not
+	Record NoticeKeep  // how the messages keep it
+	Place  NoticePlace // where a click on the system notification leads
+	// Actions are its buttons as they stand in the row, the main one last.
+	Actions [2]NoticeAction
+
+	// Count is how often it happened since Since (1 for the first time): for
+	// a notice with an end since that last held, else within the last hour.
+	// It is for ×N alone. It does not say whether the notice is new to who
+	// takes it: of several since the last TakeNotices only the latest is
+	// there, and those of the previous run count on. Same tells.
+	Count int
+	Since time.Time // when it happened first
+	At    time.Time // when it happened now, or was resolved
+
+	// Case tells what reads alike apart, as one change to confirm from the
+	// next (ForCase). It is only compared, never shown.
+	Case string `json:",omitempty"`
+	anew bool   // told whatever was told before (raiseTried)
 }
 
 // API is everything the UI may call.
@@ -52,7 +95,8 @@ type Notice struct {
 // views may call them on every build. Actions may block (network, process
 // start, privilege prompts): the UI must call them off the UI thread and
 // publish results with Window.Update. Every action returns a user-facing
-// error message in Chinese (the error's Error() text is shown as is).
+// error message in the language shown (the error's Error() text is shown
+// as is).
 type API interface {
 	// ---- reads ----
 	Status() model.Status
@@ -70,7 +114,7 @@ type API interface {
 	ClosedConnectionsSince(since uint64, limit int) model.ConnPage
 	LogsSince(since uint64, limit int) model.LogPage
 	AppLogsSince(since uint64, limit int) model.LogPage
-	Rules() []model.Rule // runtime rules incl. custom ones first
+	Rules() []model.Rule // runtime rules, in the core's order and spelling; custom ones carry CustomID
 	CustomRules() []model.CustomRule
 	RuleProviders() []model.RuleProvider
 	ExitRoutes() []model.ExitRoute // main group first
@@ -87,23 +131,60 @@ type API interface {
 	// Calls are coalesced; fn must be quick (e.g. schedule Window.Update).
 	OnChange(fn func(Topic)) (off func())
 
+	// RetryNotice does again what the standing notice of ev about subject
+	// says failed (重试), for those no other action retries: the system DNS,
+	// the coexistence layers, the data bundle. nil when it is over; an error
+	// a notice told again is Told.
+	RetryNotice(ev EventID, subject string) error
+
 	// ---- core & switches ----
+	// StartCore starts the core, for a user who asks to connect: on a phone it
+	// returns an AuthError, with nothing done, while the VPN has yet to be
+	// allowed. So it does while the core needs a password that the keychain
+	// does not give before the user allows it (Status.NeedsKeychain).
 	StartCore() error
 	StopCore() error // also turns the system proxy off if Lanflow set it
 	RestartCore() error
+	// CancelStart gives up the start or restart of the core in progress and
+	// returns at once; without one it does nothing. The StartCore or
+	// RestartCore given up returns nil once everything it did is undone:
+	// Status() says CoreStopped with no error, and the system proxy Lanflow
+	// set is off. A StartCore called after CancelStart is not affected.
+	CancelStart() error
 	SetSystemProxy(on bool) error // on starts the core first if needed
-	SetTUN(on bool) error         // requires the helper; returns ErrHelperRequired if missing
+	// SetTUN requires the helper, installed and of this version, and returns
+	// an AuthError without it. Until it returns, Status().TUNChanging says where
+	// it takes TUN, and another call returns ErrTUNChanging at once. So does one
+	// that turns it on while the helper is being installed or removed, the
+	// user's answer included (PermissionStatus.Waiting).
+	SetTUN(on bool) error
 	TUNHelperInstalled() bool
-	InstallTUNHelper() error   // prompts for administrator rights
-	UninstallTUNHelper() error // prompts for administrator rights
+	// InstallTUNHelper and UninstallTUNHelper change nothing: while there is
+	// something to do they return the AuthError that says so. The window does it
+	// with RequestPermissions and RunPermissionOp.
+	InstallTUNHelper() error
+	UninstallTUNHelper() error
 	SetMode(m model.Mode) error
 	ResolveRecovery(restore bool) error // answer to a "recovery" notice: true = turn system proxy off
 
 	// ---- proxies ----
 	SelectProxy(group, name string) error
-	TestGroupDelay(group string) error // returns when done; Proxies() shows Testing meanwhile
+	UnfixProxy(group string) error
+	// TestGroupDelay returns when every node is done, or ErrDelayTestsCancelled
+	// when the test ended before that, as the two below. Proxies() shows Testing
+	// meanwhile.
+	TestGroupDelay(group string) error
 	TestProxyDelay(name string) error
+	// TestAllDelays returns when every node is done, or ErrDelayTestsCancelled
+	// when the test ended before that.
 	TestAllDelays() error
+	// CancelDelayTests ends every delay test in progress. Results that arrived stay; the
+	// other nodes keep the delay they had, not a timeout.
+	CancelDelayTests() error
+	// SuggestPort returns a mixed port that is free now and is none of the
+	// other ports set, searching upwards from the current one plus one. It
+	// changes nothing (Status().CoreErrorKind == model.CoreErrorPort).
+	SuggestPort() (int, error)
 	SetMainGroup(group string) error
 	ProxyProviders() []model.ProxyProvider // proxy-providers (代理集合), by name; changes emit TopicProxies
 	UpdateProxyProvider(name string) error // re-downloads the provider; ProxyProviders() shows Updating meanwhile
@@ -125,6 +206,10 @@ type API interface {
 	UpdateUIState(fn func(*model.UIState)) error
 
 	// ---- subscriptions ----
+	// ImportSubscriptionURL downloads a subscription, checks and stores it;
+	// use switches to it. The first one is always used and starts the core:
+	// when that does not start, the subscription is imported all the same
+	// and Status has the core's error.
 	ImportSubscriptionURL(url, name, userAgent string, viaProxy, use bool) (model.Subscription, error)
 	ImportSubscriptionFile(path string, use bool) (model.Subscription, error)
 	UpdateSubscription(id string) error
@@ -190,6 +275,11 @@ type API interface {
 	ResetTrafficStats() error
 
 	// ---- rules ----
+	// RefreshRules asks for the current hit counts: the service fetches the
+	// rules from the core in the background, once at a time, and TopicRules
+	// or TopicRuleHits fires when something changed. The rules page calls it
+	// while it is shown; it does nothing while the core is stopped.
+	RefreshRules()
 	SaveCustomRule(r model.CustomRule) (model.CustomRule, error) // empty ID = new, placed first
 	DeleteCustomRule(id string) error
 	MoveCustomRule(id string, delta int) error // -1 = up
@@ -201,6 +291,11 @@ type API interface {
 	// ---- exits & network ----
 	ProbeExits() error // measure all current exits via Cloudflare trace
 	RefreshNetwork() error
+	// CurrentWiFi reads the name of the Wi-Fi network, "" off Wi-Fi, for the
+	// user who is about to add a rule for it: systems count it as the
+	// location, so it lacks perm.Location until that is given. Window only.
+	// With rules it is in NetInfo as well.
+	CurrentWiFi() (string, error)
 	TestSites() error
 	DNSQuery(name, qtype string) (model.DNSResult, error)
 	FlushDNSCache() error
@@ -225,24 +320,68 @@ type API interface {
 	RunLeakCheckWith(domain string) error
 
 	// ---- 检测 page (probe.go) ----
-	// Probe is a cheap read of the 检测 page state: the IP 纯净度 and
-	// 解锁检测 reports by target (a node name or model.ProbeDirect) and the
-	// last 地区探查 (TopicProbe).
+	// Probe is a cheap read of the 检测 page state: the 出口 IP, 服务解锁,
+	// 更多服务 and 三轮复测 reports by target (a node name or
+	// model.ProbeDirect) and the run in progress (TopicProbe).
 	Probe() model.ProbeState
-	// ProbeRegions groups the current nodes by the country their names
-	// suggest, most nodes first. Cheap read (cached per node).
-	ProbeRegions() []model.ProbeRegion
-	// ProbeIP measures target's exit in the background (Cloudflare trace +
-	// bundled databases); with online it also asks the free, keyless
-	// ip-api.com and ippure.com through the same exit. Returns at once; the
-	// report lands in Probe().IP[target].
+	// ProbeAll runs the leak check, the 出口 IP and the 服务解锁 of target in
+	// one go and returns at once; one at a time. leakDomain may be "" (see
+	// RunLeakCheckWith); the leak check is left out while the core is
+	// stopped, 更多服务 unless Settings().Probe.MoreServices. Results land in
+	// Probe() and LeakCheck().
+	ProbeAll(target, leakDomain string) error
+	// StopProbe ends the ProbeAll or ProbeStability in progress, keeping what
+	// it has found; without one it does nothing.
+	StopProbe() error
+	// ProbeStability measures target's exit three times, 15 seconds apart, in
+	// the background; not beside ProbeAll. Each round lands in
+	// Probe().Stability[target] when it is over, with one that failed kept as
+	// such; ipquality.SumStability counts what they saw. The report's Error is
+	// set when no round got an address, and when the test was ended early:
+	// the rounds it had stay.
+	ProbeStability(target string) error
+	// ProbeReach checks in the background whether the services of 更多服务 can
+	// be reached through target, whatever Settings().Probe.MoreServices says;
+	// results arrive one by one in Probe().Reach[target].
+	ProbeReach(target string) error
+	// ProbeIP measures target's exit in the background and returns at once;
+	// the report lands in Probe().IP[target]. Without online it asks only
+	// Cloudflare, through the exit, and the local databases. With online more
+	// third parties are asked through the same exit: ipify when Cloudflare
+	// does not answer; IPQuery and IPPure for their risk scores; Cloudflare
+	// over IPv4 and IPv6; and, about the addresses found, the regional
+	// internet registries (RDAP; IANA for the list of them), RIPEstat (which
+	// is told the network prefix and ASN too) and Cloudflare's DNS (the
+	// reverse name). Settings().Probe turns off IPQuery, IPPure, DualStack,
+	// and with Registry the registries, RIPEstat and the reverse name. With
+	// online the result is also added to the local history when
+	// Settings().Probe.History is on.
 	ProbeIP(target string, online bool) error
 	// ProbeUnlock runs the service unlock checks through target in the
 	// background; results arrive one by one in Probe().Unlock[target].
 	ProbeUnlock(target string) error
-	// ProbeRegion tests every node of country (ProbeRegions): delay, exit
-	// and, with withUnlock, the unlock checks; Probe().Region follows along.
-	ProbeRegion(country string, withUnlock bool) error
+	// ProbeLists is a cheap read of the state of the network lists the exits
+	// are compared with, those turned off included (Settings().Probe;
+	// TopicProbe).
+	ProbeLists() []model.ProbeList
+	// UpdateProbeLists downloads the lists named in ids, or all of them when
+	// it is empty, in the background; those turned off are left out, and it
+	// is an error when none remains. Progress shows in ProbeLists(); once a
+	// list has changed, the results in Probe() are compared with it again.
+	// Turning a list on downloads it without this call, and ProbeAll
+	// refreshes the lists that are due.
+	UpdateProbeLists(ids []string) error
+	// ProbeHistory is a cheap read of what was recorded of target
+	// (TopicProbe; Settings().Probe.History turns recording on). Records stay
+	// after it is turned off, for 30 days or until ClearProbeHistory. The
+	// address never changed only when Compared is above 0 and DistinctIPv4,
+	// DistinctIPv6 and Networks are each at most 1: IPChanges does not count
+	// between two networks, nor between IPv4 and IPv6, nor in a network that
+	// is unknown.
+	ProbeHistory(target string) model.ProbeHistory
+	// ClearProbeHistory deletes the records of every exit; a check in
+	// progress is not recorded any more.
+	ClearProbeHistory() error
 
 	// ---- settings ----
 	// EffectiveDNS returns the DNS configuration in force: Settings().DNS
@@ -269,20 +408,23 @@ type API interface {
 	UpdateSettings(base, next model.Settings) error
 	ApplyDNS(d model.DNSSettings) error
 	ApplySniffer(s model.SnifferSettings) error
-	// SaveOverride sets the text of the override entry key (an override ID;
-	// "global" and a subscription's ID name the legacy entries, created on
-	// demand) after validating the composed config; "" removes it.
-	SaveOverride(key, text string) error
-	PreviewOverride(key, text string) ([]model.DiffLine, error)
+	// SaveOverride sets the type and text of the override entry key (an
+	// override ID; "global" and a subscription's ID name the legacy entries,
+	// created on demand) after validating the composed config; "" text
+	// removes it. typ is model.OverrideYAML (or "") or model.OverrideJS.
+	SaveOverride(key, typ, text string) error
+	PreviewOverride(key, typ, text string) ([]model.DiffLine, error)
 
 	// ---- override list (model.Override, docs/design.md §6.9) ----
 	// OverrideList is the ordered list; cheap read (TopicSettings).
 	OverrideList() []model.Override
 	// SaveOverrideEntry adds (empty ID) or updates an entry: name, enabled,
-	// global, source, URL and text. A URL entry without text is downloaded
-	// first. When the entry takes part in a subscription's config, that
-	// config is validated with the core before anything is stored, and the
-	// running core reloads when it is affected.
+	// global, source, URL, type and text. Type is model.OverrideYAML (or "",
+	// its default) or model.OverrideJS, and a URL entry without text is
+	// downloaded first, the type following what the link serves. When the
+	// entry takes part in a subscription's config, that config is validated
+	// with the core before anything is stored, and the running core reloads
+	// when it is affected.
 	SaveOverrideEntry(o model.Override) (model.Override, error)
 	DeleteOverrideEntry(id string) error
 	MoveOverrideEntry(id string, delta int) error // -1 = up
@@ -308,8 +450,14 @@ type API interface {
 	// UseCore switches the running core to the installed version ("" =
 	// bundled) with a fast stop/start on the same config, controller and
 	// ports; the system proxy is left alone. On failure the previous core
-	// is restored and started again.
+	// is restored and started again. With TUN on, a core the helper has not
+	// accepted yet needs the user: nothing is changed then, and the AuthError
+	// (perm.RegisterCore) says so. The window goes on with SwitchCore.
 	UseCore(version string) error
+	// SwitchCore is UseCore for what the user clicked just now: the system
+	// prompts for the helper to accept the core, while the one in use runs on,
+	// and the switch follows. It ends like RunPermissionOp. Window only.
+	SwitchCore(version string) error
 	// RemoveCore deletes an installed version; the active and the bundled
 	// core are refused.
 	RemoveCore(version string) error
@@ -338,6 +486,9 @@ type API interface {
 	// last load or refusal (with the line), conflict copies and links this
 	// machine's keychain lacks (TopicSettings).
 	ConfigSyncStatus() model.ConfigSyncStatus
+	// LookForICloud looks for iCloud Drive, for the page that offers it:
+	// while sync does not use it, ConfigSyncStatus reads none of it.
+	LookForICloud()
 	// SetConfigSync turns sync on (model.SyncICloud, or model.SyncFolder
 	// with dir) or off (model.SyncOff). When the folder already has a
 	// different lanflow.yaml, choice picks model.SyncUseFile or
@@ -366,6 +517,10 @@ type API interface {
 	// dryRun only returns what would change. The diff shows links as
 	// keychain references.
 	ApplyConfigFile(path string, dryRun bool) (model.ConfigApplyResult, error)
+	// ConfirmSyncFile loads the sync file's pending change after the user has seen it.
+	// hash must be ConfigSyncStatus.Pending.Hash; a file changed since is refused (ErrSyncPendingChanged).
+	// Window only: an agent confirming it would make the confirmation meaningless.
+	ConfirmSyncFile(hash string) (model.ConfigApplyResult, error)
 	// SetSyncPassphrase seals the sync file's secrets with passphrase
 	// (configseal.go): turns it on, or changes the passphrase (everything
 	// sealed again, the file rewritten atomically; other devices are asked
@@ -380,6 +535,32 @@ type API interface {
 	// ForgetSyncPassphrase removes the derived key from this machine's
 	// keychain; links already here stay.
 	ForgetSyncPassphrase() error
+
+	// ---- data bundle (databundle.go, lanflowpack.go; specs/data-bundle-sync) ----
+	// DataBundlePlan compares this machine's local file subscriptions,
+	// aggregate subscriptions, aggregate templates and (includeContent)
+	// link subscriptions' content with the sync folder's data/ and returns
+	// the plan. It writes nothing; the plan is valid for 10 minutes.
+	// Without an unlocked sync passphrase it returns ErrDataNeedsPassphrase.
+	DataBundlePlan(includeContent bool) (model.DataPlan, error)
+	// DataBundleApply applies the plan planID with choices (item key →
+	// "keepLocal", "useRemote", "keepBoth" or "skip"; items not named take
+	// their default). When either side changed since the plan it returns
+	// ErrDataPlanStale and writes nothing. What it replaces is backed up
+	// in <DataDir>/sync-backups first.
+	DataBundleApply(planID string, choices map[string]string) (model.DataApplyResult, error)
+	// ExportLanflowPack writes lanflow.yaml and the data items to path as
+	// a .lanflow file, sealed with passphrase ("" = plaintext: the window
+	// confirms it first); links and credentials only when includeSecrets.
+	// Window only.
+	ExportLanflowPack(path, passphrase string, includeSecrets bool) error
+	// ImportLanflowPackPlan opens the .lanflow file path (passphrase for a
+	// sealed one) and returns the plan of importing it. It writes nothing.
+	// Window only.
+	ImportLanflowPackPlan(path, passphrase string) (model.DataPlan, error)
+	// ImportLanflowPackApply applies the import plan planID with choices,
+	// then merges its lanflow.yaml as ImportSettings does.
+	ImportLanflowPackApply(planID string, choices map[string]string) (model.DataApplyResult, error)
 
 	// ---- aTrust 兼容 (atrustcfg.go) ----
 	// ATrustReference is a commented YAML template of the aTrust lists
@@ -416,15 +597,15 @@ type API interface {
 	TestMirrors() []model.MirrorTest
 
 	// ---- WebDAV backup (backup.go) ----
-	WebDAVInfo() model.WebDAVInfo                                            // cheap read: password store, busy, last backup (TopicSettings)
-	SetWebDAVPassword(pw string) error                                       // keychain, or the 0600 file fallback; "" removes it
-	SetWebDAVBackupPassphrase(passphrase string) error                       // E2E backup encryption passphrase; stores derived key only; "" clears it. Window only.
-	HasWebDAVBackupPassphrase() bool                                         // cheap read: whether an E2E WebDAV backup key is stored (TopicSettings)
-	TestWebDAV() error                                                       // connects, signs in, creates the remote directory
-	BackupNow() error                                                        // uploads lanflow-backup-<time>.enc/.yaml and prunes beyond Keep
-	ListBackups() ([]model.WebDAVBackup, error)                              // newest first
-	RestoreBackup(name string) (summary string, err error)                   // download + decrypt (with stored key) + in-memory import
-	RestoreBackupWithPassphrase(name, passphrase string) (string, error)     // download + decrypt (with passphrase) + in-memory import. Window only.
+	WebDAVInfo() model.WebDAVInfo                                        // cheap read: password store, busy, last backup (TopicSettings)
+	SetWebDAVPassword(pw string) error                                   // keychain, or the 0600 file fallback; "" removes it
+	SetWebDAVBackupPassphrase(passphrase string) error                   // E2E backup encryption passphrase; stores derived key only; "" clears it. Window only.
+	HasWebDAVBackupPassphrase() bool                                     // cheap read: whether an E2E WebDAV backup key is stored (TopicSettings)
+	TestWebDAV() error                                                   // connects, signs in, creates the remote directory
+	BackupNow() error                                                    // uploads lanflow-backup-<time>.enc/.yaml and prunes beyond Keep
+	ListBackups() ([]model.WebDAVBackup, error)                          // newest first
+	RestoreBackup(name string) (summary string, err error)               // download + decrypt (with stored key) + in-memory import
+	RestoreBackupWithPassphrase(name, passphrase string) (string, error) // download + decrypt (with passphrase) + in-memory import. Window only.
 	DeleteBackup(name string) error
 
 	// ---- Lanflow's own log & diagnostics ----
@@ -487,7 +668,10 @@ type API interface {
 	AddCaptureDomain(host string, enable bool) error
 	// AddCaptureApp adds the program behind a connection (and turns on).
 	AddCaptureApp(processPath, process string, enable bool) error
-	ClearCaptureFlows() error
+	// ClearCaptureFlows forgets the records with an ID up to through, for
+	// good: they do not come back when their connection goes on. Newer ones
+	// stay; 0 forgets all.
+	ClearCaptureFlows(through int64) error
 	// SearchCaptureBodies searches captured request/response headers, decoded
 	// bodies, and WebSocket text frames on the agent, returning matching IDs.
 	SearchCaptureBodies(query string) ([]int64, error)
@@ -500,21 +684,27 @@ type API interface {
 	// CheckCaptureTarget explains stage by stage whether a host, host:port
 	// or URL would be captured, with a stable reason code (model.Capture*).
 	CheckCaptureTarget(target string) model.CaptureCheck
-	// InstallCACert creates the root if needed and asks the system to
-	// trust it (the system shows its own prompt).
+	// InstallCACert is an AuthError while the system does not trust the
+	// root: RequestPermissions of perm.Certificate makes it if needed and
+	// has the user trust it. An error where the system takes no root from
+	// a program, and the user installs the exported certificate.
 	InstallCACert() error
 	// RegenerateCA replaces the root: new root trusted, old one removed.
+	// Where the user is asked for that it is an AuthError, and
+	// RunPermissionOp does it.
 	RegenerateCA() error
 	// RemoveCACert turns decryption off and removes the root's trust,
-	// key and certificate.
+	// key and certificate. Where the user is asked for that it is an
+	// AuthError, and RunPermissionOp does it.
 	RemoveCACert() error
 	// CaptureLeftoverRoots lists SHA-1 hashes of old Lanflow CA roots left
 	// in the user's trust store other than the active root.
 	CaptureLeftoverRoots() []string
 	// RemoveCaptureLeftoverRoots deletes leftover Lanflow CA roots from the
-	// user's trust store.
+	// user's trust store: an AuthError while there are any, as RemoveCACert.
 	RemoveCaptureLeftoverRoots() error
-	// ExportCACert writes the root certificate (never the key) as PEM.
+	// ExportCACert writes the root certificate (never the key) as PEM. Where
+	// the user has to install it, it makes the root when there is none.
 	ExportCACert(path string) error
 	// ExportHAR writes the records as HAR 1.2; bodies only with withBodies,
 	// credentials masked either way (docs/capture.md §7.4).
@@ -533,6 +723,77 @@ type API interface {
 	// RequestBatteryUnrestricted asks Android to exempt Lanflow from battery
 	// optimizations (system dialog or settings page).
 	RequestBatteryUnrestricted() error
+
+	// ---- 消息 (messages.go, specs/notifications/spec.md §6) ----
+	// Messages is a cheap read of what was told and kept: 待处理 and 最近. It
+	// and the actions on it are for the window only. TopicMessages follows a
+	// change alone, so ReadMessages may be called on every one.
+	Messages() Messages
+	// ReadMessages marks those up to through (Messages().Through) as seen.
+	ReadMessages(through uint64) error
+	// IgnoreMessage stops showing the pending message id (Message.ID) until
+	// it says something else, or what it is about ends and begins anew.
+	IgnoreMessage(id uint64) error
+	// ClearMessages empties 最近 up to through; 待处理 stays.
+	ClearMessages(through uint64) error
+	// RestoreMessages takes the last ClearMessages back.
+	RestoreMessages() error
+	// KeepMessage adds to 最近 what the window tells by itself: a new version,
+	// or an action that failed when the window was no longer in front. It is
+	// not shown anywhere else.
+	KeepMessage(n Notice) error
+
+	// ---- the system's permissions (perms.go, specs/permission-on-use) ----
+	// A method that lacks a permission returns an AuthError and prompts for
+	// nothing. When the user just clicked for it, the window asks with
+	// RequestPermissions (with RunPermissionOp when the error has an Op) and
+	// calls the method again. Nothing prompts any more once that window is
+	// gone.
+
+	// Permissions is a cheap read of the permissions in use: given, refused,
+	// waited for, or missed by something in the background (TopicPerms), and
+	// that of a phone's VPN also before it was asked for. They stand as when
+	// RecheckPermissions last looked.
+	Permissions() []PermissionStatus
+	// NotificationPermission is how that of system notifications stood when
+	// last looked at, in use or not: no notification is sent unless it is
+	// Given, and it is perm.Unknown before the first look (TopicPerms).
+	NotificationPermission() PermissionState
+	// AndroidChannelsOff is which kinds of notifications the user had turned
+	// off in Android's settings when RecheckPermissions last looked
+	// (TopicPerms); none on the other systems.
+	AndroidChannelsOff() model.AndroidChannels
+	// RecheckPermissions has the system asked, in the background and without
+	// a prompt, how they stand: when the window comes to the front, and when
+	// a page shows them. What waited for one given since is done then.
+	RecheckPermissions()
+	// RequestPermissions has the system prompt for ids, one after the other,
+	// for what the user clicked just now, and returns once they are given,
+	// however long that takes. The first that is not ends it: AuthError when
+	// refused, ErrAuthCanceled when the prompt was closed or called off.
+	// Window only.
+	RequestPermissions(ids []Permission) error
+	// RunPermissionOp does op, for what the user clicked just now. The system
+	// prompts for it though the permission is given, so it waits its turn as
+	// RequestPermissions does and ends like it. There is nothing to say of
+	// what op is about: the service knows. nil also when there is nothing to
+	// do. Window only.
+	RunPermissionOp(op PermissionOp) error
+	// CancelPermission stops waiting for the user's answer about id and its
+	// operations. Where the system cannot take its prompt back, a later answer
+	// is only noted. What the user has agreed to already goes on, and who waits
+	// for it with it (PermissionStatus.Agreed).
+	CancelPermission(id Permission) error
+	// OpenPermissionSettings opens the page of id in the system settings.
+	OpenPermissionSettings(id Permission) error
+
+	// Unreadable is what is stored here and cannot be decrypted, and why
+	// (TopicSettings, TopicSubs, TopicProxies, TopicPerms).
+	Unreadable() model.Unreadable
+	// NewLocalKey makes a new key in place of the one that is lost, after the
+	// user has agreed to what a NewKeyError said, and nothing when there is one.
+	// Window only.
+	NewLocalKey() error
 
 	// Shutdown restores the system proxy if Lanflow set it and stops the
 	// core. Called once when the app quits.

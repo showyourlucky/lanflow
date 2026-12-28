@@ -23,6 +23,7 @@ import (
 	"lanflow/internal/app/fake"
 	"lanflow/internal/i18n"
 	"lanflow/internal/model"
+	"lanflow/internal/view/env"
 )
 
 func sha256Hex(b []byte) string {
@@ -303,11 +304,12 @@ func TestPhoneAndroidUpdateUI(t *testing.T) {
 
 	f := fake.NewInstant()
 	e, r := testEnv(f)
-	e.Phone = true
+	e.SetForm(env.FormPhone)
 	p := New(e)
 	up := &fakeUpdate{version: "0.2.0"}
 	fu := &fakeUpdater{enabled: true, up: up}
 	p.SetUpdater(fu, nil)
+	p.tab = tabAbout
 
 	tt := ui.NewTester(p.View, 390, 2200)
 	if !tt.HasText("应用更新") || !tt.HasText("检查更新") {
@@ -369,6 +371,7 @@ func TestPhoneAndroidUpdateUI(t *testing.T) {
 	t.Cleanup(func() { i18n.SetLang(i18n.ZH) })
 	mobile.SetLook(mobile.Material)
 	pEN := New(e)
+	pEN.tab = tabAbout
 	upEN := &fakeUpdate{version: "0.2.0"}
 	pEN.SetUpdater(&fakeUpdater{enabled: true, up: upEN}, nil)
 	ttEN := ui.NewTester(pEN.View, 390, 2200)
@@ -403,4 +406,71 @@ func TestPhoneAndroidUpdateUI(t *testing.T) {
 	}
 	ttEN.Frame()
 	checkNoCJK("error")
+}
+
+// TestAndroidReleaseNotes checks release-notes.md is fetched by version and
+// checked against SHA256SUMS.txt, and that every way it can fail still
+// reports the update, with empty notes.
+func TestAndroidReleaseNotes(t *testing.T) {
+	apkSum := strings.Repeat("a", 64)
+	notes := []byte("### 新增功能\n- 更新内容弹窗\n")
+	big := []byte(strings.Repeat("x", androidNotesMax+1))
+	cases := []struct {
+		name      string
+		sumsNotes []byte // what SHA256SUMS.txt lists for release-notes.md, nil = no line
+		serve     []byte // what the server sends, nil = 404
+		want      string
+		wantHits  int32
+	}{
+		{"match", notes, notes, string(notes), 1},
+		{"hash mismatch", notes, []byte("tampered"), "", 1},
+		{"too large", big, big, "", 1},
+		{"404", notes, nil, "", 1},
+		{"no line", nil, notes, "", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits, latestHits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/latest/download/SHA256SUMS.txt":
+					fmt.Fprintf(w, "%s  lanflow-0.2.0-android-arm64.apk\n", apkSum)
+					if tc.sumsNotes != nil {
+						fmt.Fprintf(w, "%s  release-notes.md\n", sha256Hex(tc.sumsNotes))
+					}
+				case "/download/v0.2.0/release-notes.md":
+					hits.Add(1)
+					if tc.serve == nil {
+						http.NotFound(w, r)
+						return
+					}
+					_, _ = w.Write(tc.serve)
+				case "/latest/download/release-notes.md":
+					latestHits.Add(1)
+					http.NotFound(w, r)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			u := &androidUpdater{
+				enabled:     true,
+				releaseBase: srv.URL,
+				cacheDir:    func() string { return t.TempDir() },
+				currentVer:  func() string { return "0.1.27" },
+				installAPK:  func(context.Context, string) error { return nil },
+				httpDirect:  func(time.Duration) *http.Client { return srv.Client() },
+			}
+			up, err := u.Check(context.Background())
+			if err != nil || up == nil || up.Version() != "0.2.0" {
+				t.Fatalf("Check: up=%v err=%v", up, err)
+			}
+			if up.Notes() != tc.want {
+				t.Fatalf("Notes = %q, want %q", up.Notes(), tc.want)
+			}
+			if hits.Load() != tc.wantHits || latestHits.Load() != 0 {
+				t.Fatalf("notes requests = %d (latest/ %d), want %d", hits.Load(), latestHits.Load(), tc.wantHits)
+			}
+		})
+	}
 }

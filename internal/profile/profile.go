@@ -59,8 +59,9 @@ func (s *Store) SetContent(id string, data []byte) error { return s.s.setContent
 // Override returns the override text for key ("global" or a subscription ID), "" if none.
 func (s *Store) Override(key string) string { return s.s.override(key) }
 
-// SetOverride stores the override text ("" deletes it).
-func (s *Store) SetOverride(key, text string) error { return s.s.setOverride(key, text) }
+// SetOverride stores the type and text of an override ("" text deletes it).
+// An empty typ means model.OverrideYAML.
+func (s *Store) SetOverride(key, typ, text string) error { return s.s.setOverride(key, typ, text) }
 
 // CustomRules returns the custom rules in order.
 func (s *Store) CustomRules() []model.CustomRule { return s.s.customRules() }
@@ -102,6 +103,27 @@ func (s *Store) ProxyChains() []model.ProxyChain { return s.s.proxyChainsList() 
 // SetProxyChains replaces the proxy chains (IDs assigned to empty ones).
 func (s *Store) SetProxyChains(chains []model.ProxyChain) ([]model.ProxyChain, error) {
 	return s.s.setProxyChains(chains)
+}
+
+// ---- data bundle (bundle.go) ----
+
+// BundleItems exports the data items of the data bundle.
+func (s *Store) BundleItems(includeContent bool) ([]BundleItem, error) {
+	return s.bundleItems(includeContent)
+}
+
+// ApplyBundleItem writes a data item; newID != "" stores it as a copy.
+func (s *Store) ApplyBundleItem(it BundleItem, newID string) error {
+	return s.applyBundleItem(it, newID)
+}
+
+// DeleteBundleItem removes a data item.
+func (s *Store) DeleteBundleItem(kind, id string) error { return s.deleteBundleItem(kind, id) }
+
+// SetSubscriptionUpdatedAt moves a subscription's UpdatedAt forward to t
+// (never back): the time content written from the data bundle was saved.
+func (s *Store) SetSubscriptionUpdatedAt(id string, t time.Time) error {
+	return s.setSubscriptionUpdatedAt(id, t)
 }
 
 // ---- download ----
@@ -170,7 +192,14 @@ type Managed struct {
 
 // Input is everything Compose needs.
 type Input struct {
-	Subscription   []byte // raw subscription YAML
+	Subscription []byte // raw subscription YAML
+	// SubName is the subscription's name, handed to script overrides as
+	// profileName ("" when there is none).
+	SubName string
+	// ScriptLog, when not nil, receives what a script override prints: the
+	// layer's name and one line per console call (nil discards it, as tests
+	// and previews do).
+	ScriptLog      func(layer, line string)
 	SubOverride    string
 	GlobalOverride string
 	// Overrides are the override-list layers (Layers), applied in order
@@ -178,6 +207,9 @@ type Input struct {
 	Overrides   []Layer
 	CustomRules []model.CustomRule
 	ManualNodes []model.ManualNode
+	// LockedNodes are the IDs of the ManualNodes with a credential that
+	// cannot be read (locked.go): they refuse every connection.
+	LockedNodes map[string]bool
 	// ProxyChains are composed after the manual nodes and before the
 	// custom rules, which may target a chain (chains.go).
 	ProxyChains []model.ProxyChain
@@ -206,6 +238,11 @@ type Output struct {
 	// Warnings lists what composition removed on its own, e.g. a
 	// subscription's references to the decrypting outbound (capture.go).
 	Warnings []string
+	// CustomIndex is the position of each Input.CustomRules entry in the
+	// final rules (what the core reports as the rule's index), -1 for one
+	// that is not there. Other layers put rules in front of the custom ones,
+	// so their number says nothing about where they are.
+	CustomIndex []int
 	// ChainNotes are the chain warnings (also in Warnings, in Chinese)
 	// for the interface to translate.
 	ChainNotes []ChainNote

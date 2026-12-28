@@ -5,6 +5,7 @@ package ctl
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -54,7 +55,8 @@ const usage = `用法: lanflow ctl <命令> [参数] [--format json|table]
 命令:
   status                              内核、系统代理、TUN、模式与当前订阅
   proxies list [代理组]                代理组、当前选择与节点延迟
-  proxies select <代理组> <节点>        切换节点
+  proxies select <代理组> <节点>        切换节点；自动测速 / 故障转移组为固定节点
+  proxies unfix <代理组>                取消自动测速 / 故障转移组的固定节点，恢复自动选择
   proxies test <代理组>                 测试代理组内节点的延迟
   mode set <rule|global|direct>       切换出站模式
   sub list                            订阅列表（不含订阅链接）
@@ -77,14 +79,14 @@ const usage = `用法: lanflow ctl <命令> [参数] [--format json|table]
   call <方法> [JSON 参数...]            直接调用本机接口的方法
 
 修改类命令不在终端里运行时（脚本、agent 调用，标准输入或输出不是终端），
-第一次修改需要在澜流界面中确认，与 MCP 相同；影响较大的操作（导入或切换订阅、
+第一次修改需要在 Lanflow 界面中确认，与 MCP 相同；影响较大的操作（导入或切换订阅、
 覆写、内核启停、系统代理、TUN、加载配置文件）另行确认：选「仅本次」则每次运行
 都问，选「始终允许」后脚本可无人值守运行（可在 设置 › Agent 撤销）。
 
 选项:
   --format json|table   输出格式，默认 json
-  --reveal              允许敏感读取（需要在澜流界面中确认）
-  --timeout 秒数         单次调用超时，默认 120
+  --reveal              允许敏感读取（需要在 Lanflow 界面中确认）
+  --timeout 秒数         单次调用超时，默认 180
 `
 
 type opts struct {
@@ -99,8 +101,13 @@ type opts struct {
 	args    []string
 }
 
+// Timeout is for how long a call may take unless --timeout says otherwise: longer
+// than one may wait for the user's approval (rpc.ConsentCap), with time left for
+// what was approved.
+const Timeout = 3 * time.Minute
+
 func parseArgs(args []string) (opts, error) {
-	o := opts{format: "json", timeout: 120 * time.Second}
+	o := opts{format: "json", timeout: Timeout}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		val := func() (string, error) {
@@ -275,6 +282,14 @@ func (r *runner) run() (any, error) {
 				return nil, err
 			}
 			return map[string]any{"ok": true, "group": r.arg(2), "selected": r.arg(3)}, nil
+		case "unfix":
+			if err := r.need(3, "proxies unfix <代理组>"); err != nil {
+				return nil, err
+			}
+			if err := r.c.UnfixProxy(r.arg(2)); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "group": r.arg(2), "fixed": ""}, nil
 		case "test":
 			if err := r.need(3, "proxies test <代理组>"); err != nil {
 				return nil, err
@@ -428,6 +443,7 @@ type GroupView struct {
 	Name    string       `json:"name"`
 	Type    string       `json:"type"`
 	Now     string       `json:"now,omitempty"`
+	Fixed   string       `json:"fixed,omitempty"` // 自动测速 / 故障转移组手动固定的节点
 	Members []MemberView `json:"members"`
 }
 
@@ -460,7 +476,7 @@ func GroupsOf(px model.ProxySnapshot, only string) []GroupView {
 		if only == "" && (g.Hidden || g.Name == "GLOBAL") {
 			continue
 		}
-		gv := GroupView{Name: g.Name, Type: string(g.Type), Now: g.Now}
+		gv := GroupView{Name: g.Name, Type: string(g.Type), Now: g.Now, Fixed: g.Fixed}
 		for _, m := range g.All {
 			p := px.Proxies[m]
 			gv.Members = append(gv.Members, MemberView{Name: m, Type: p.Type, Delay: p.Delay})
@@ -510,9 +526,16 @@ func (r *runner) subCmd(sub string) (any, error) {
 				return nil, errors.New("标准输入里没有订阅链接")
 			}
 		}
+		before := r.c.Status()
 		s, err := r.c.ImportSubscriptionURL(link, r.o.name, "", false, r.o.use)
 		if err != nil {
 			return nil, err
+		}
+		// The first subscription starts the core. It is added even when the
+		// core does not start: say so without failing, or a script adds it
+		// again.
+		if st := r.c.Status(); before.CurrentSubscription == "" && st.CurrentSubscription == s.ID && (st.Core == model.CoreError || st.Core == model.CoreMissing) {
+			fmt.Fprintf(r.env.Stderr, "lanflow ctl: 订阅已添加，但内核没有启动：%s\n", cmp.Or(st.CoreError, "未找到内核文件"))
 		}
 		s.URL = ""
 		return s, nil
@@ -591,6 +614,11 @@ func (r *runner) ruleCmd(sub string) (any, error) {
 		}
 		rule := model.CustomRule{Type: typ, Payload: r.arg(3), Target: r.arg(4)}
 		if r.o.dryRun {
+			// as saving it stores or refuses it
+			rule, err := app.NormalizeCustomRule(rule)
+			if err != nil {
+				return nil, err
+			}
 			cur := r.c.CustomRules()
 			if err := r.read(); err != nil {
 				return nil, err
@@ -846,7 +874,15 @@ func (r *runner) print(v any) error {
 	switch x := v.(type) {
 	case []GroupView:
 		for _, g := range x {
-			fmt.Fprintf(tw, "%s\t%s\t→ %s\n", g.Name, g.Type, g.Now)
+			now := g.Now
+			if g.Fixed != "" {
+				if g.Now == "" || g.Fixed == g.Now {
+					now = g.Fixed + "（已固定）"
+				} else {
+					now = fmt.Sprintf("%s（固定 %s 不可用）", g.Now, g.Fixed)
+				}
+			}
+			fmt.Fprintf(tw, "%s\t%s\t→ %s\n", g.Name, g.Type, now)
 			for _, m := range g.Members {
 				mark := " "
 				if m.Name == g.Now {

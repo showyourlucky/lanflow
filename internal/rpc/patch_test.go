@@ -582,3 +582,42 @@ func TestProtocolVersionCoversUpdateSettings(t *testing.T) {
 		t.Fatalf("UpdateSettings in the manifest: %v, protocol version %d (1 had no UpdateSettings)", ok, rpc.ProtocolVersion)
 	}
 }
+
+// TestProtocolVersionCoversOverrideType: SaveOverride and PreviewOverride
+// gained the typ argument. A service from before it must fail the handshake
+// (and be replaced), not answer an old two-argument call with a parameter
+// count mismatch.
+func TestProtocolVersionCoversOverrideType(t *testing.T) {
+	for _, name := range []string{"SaveOverride", "PreviewOverride"} {
+		m, ok := rpc.Lookup(name)
+		if !ok {
+			t.Fatalf("%s is not in the manifest", name)
+		}
+		if len(m.Params) != 3 || m.Params[1].Name != "typ" {
+			t.Fatalf("%s params = %+v, want (key, typ, text)", name, m.Params)
+		}
+	}
+	if rpc.ProtocolVersion < 3 {
+		t.Fatalf("protocol version %d (2 had SaveOverride without typ)", rpc.ProtocolVersion)
+	}
+}
+
+// TestUndoKeepsAuthenticationForLocked: the authentication that a patch took the
+// place of could not be read, so nothing is there to go back to. Undoing the
+// patch must not leave the proxy open.
+func TestUndoKeepsAuthenticationForLocked(t *testing.T) {
+	h := start(t, nil)
+	h.fake.SetUnreadable(model.Unreadable{Reason: model.UnreadableChanged, Auth: true}, 0)
+	c := h.dial(t, "ctl", false)
+	mode := h.fake.Settings().TrayMode
+	if _, err := patchCall(c, map[string]any{"TrayMode": !mode, "Advanced": map[string]any{"authentication": []string{"n:pw"}}}, false); err != nil {
+		t.Fatal(err)
+	}
+	u, err := undoCall(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := h.fake.Settings(); !slices.Equal(got.Advanced.Authentication, []string{"n:pw"}) || got.TrayMode != mode || !strings.Contains(u.Desc, "代理认证") {
+		t.Errorf("after undo: %v, tray mode %v, %q", got.Advanced.Authentication, got.TrayMode, u.Desc)
+	}
+}

@@ -14,11 +14,14 @@
 # A device build signs with the profiles of a paid developer account with the
 # Network Extensions and App Groups capabilities (docs/phone-ios.md):
 #   - the app's: picked by mygo (mygo.json ios.provisioningProfile / team);
+#     with App Groups, Network Extensions and, for the containers of
+#     ios.infoPlist.NSUbiquitousContainers, iCloud (iCloud Documents);
 #   - the extension's, for <identifier>.PacketTunnel:
 #       LANFLOW_IOS_EXT_PROFILE=/path/to/PacketTunnel.mobileprovision
 #   - the identity defaults to the one mygo signed the app with;
 #       LANFLOW_IOS_IDENTITY overrides it (a SHA-1 or a name).
-# LANFLOW_IOS_SKIP_APP=1 reuses the app mygo built last.
+# LANFLOW_IOS_SKIP_APP=1 reuses the app mygo built last. SKIP_GEO=1 packs the
+# geo databases bin/geo/ has instead of the latest (scripts/prepare-geo.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
@@ -51,6 +54,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 # --- 1. the app -------------------------------------------------------------
 if [ "${LANFLOW_IOS_SKIP_APP:-}" != 1 ]; then
+	scripts/prepare-geo.sh ios arm64
 	if [ "$MODE" = simulator ]; then
 		go tool mygo build -platform ios/simulator
 	else
@@ -58,7 +62,7 @@ if [ "${LANFLOW_IOS_SKIP_APP:-}" != 1 ]; then
 	fi
 fi
 if [ "$MODE" = simulator ]; then
-	APP="$OUT/Lanflow.app"
+	APP="$ROOT/$OUT/Lanflow.app" # whole: actool works from another directory
 	[ -d "$APP" ] || { echo "error: $APP missing" >&2; exit 1; }
 else
 	IPA="$(ls -t "$OUT"/*.ipa 2>/dev/null | head -1)"
@@ -66,6 +70,7 @@ else
 	ditto -x -k "$IPA" "$WORK/ipa"
 	APP="$(ls -d "$WORK"/ipa/Payload/*.app | head -1)"
 fi
+[ -s "$APP/geo/geoip.metadb" ] || { echo "error: the app has no geo databases (scripts/prepare-geo.sh)" >&2; exit 1; }
 
 # --- 2. Mihomo as a library -------------------------------------------------
 # Tags: gVisor for the TUN's mixed stack; low memory buffers for the
@@ -105,11 +110,11 @@ fi
 xcrun --sdk "$SDK" swiftc -target "$TARGET" -sdk "$SDK_PATH" \
 	-module-name PacketTunnel -parse-as-library -application-extension -O -wmo \
 	-import-objc-header "$EXT_SRC/Bridge.h" -I "$WORK" \
-	"$EXT_SRC/PacketTunnelProvider.swift" "$WORK/libtunnelcore.a" \
+	"$EXT_SRC/PacketTunnelProvider.swift" "$EXT_SRC/VPNEnding.swift" "$WORK/libtunnelcore.a" \
 	-o "$APPEX/PacketTunnel" \
 	-Xlinker -e -Xlinker _NSExtensionMain -Xlinker -dead_strip \
 	-framework NetworkExtension -framework Foundation -framework Security \
-	-framework CoreFoundation -framework SystemConfiguration -lresolv \
+	-framework CoreFoundation -framework SystemConfiguration -framework UserNotifications -lresolv \
 	${LINK_EXTRA[@]+"${LINK_EXTRA[@]}"}
 
 rm -rf "$APP/PlugIns/PacketTunnel.appex"
@@ -117,7 +122,79 @@ mkdir -p "$APP/PlugIns"
 cp -R "$APPEX" "$APP/PlugIns/"
 APPEX="$APP/PlugIns/PacketTunnel.appex"
 
-# --- 4. signing: the extension first, then the app around it ----------------
+# --- 4. the icon and the launch screen's color ------------------------------
+# mygo.json's UILaunchScreen names the color LaunchBackground of the app's
+# asset catalog. MyGo makes that color in one value only, so the catalog is
+# compiled again here, with the app's icon light and dark (scripts/icon, to
+# the edges and opaque: the App Store takes no transparency) and the color light
+# and dark: the token Bg of internal/view/env/tokens.go (TestLaunchBackground).
+LAUNCH_LIGHT=F2F2F4
+LAUNCH_DARK=111113
+echo "==> Assets.car (icon, launch screen $LAUNCH_LIGHT / $LAUNCH_DARK)"
+CATALOG="$WORK/Assets.xcassets"
+mkdir -p "$CATALOG/AppIcon.appiconset" "$CATALOG/LaunchBackground.colorset"
+CATALOG_INFO='"info":{"author":"lanflow","version":1}'
+echo "{$CATALOG_INFO}" >"$CATALOG/Contents.json"
+srgb() { # srgb RRGGBB : the color of a colorset
+	printf '{"color-space":"srgb","components":{"red":"0x%s","green":"0x%s","blue":"0x%s","alpha":"1.000"}}' "${1:0:2}" "${1:2:2}" "${1:4:2}"
+}
+cat >"$CATALOG/LaunchBackground.colorset/Contents.json" <<EOF
+{"colors":[
+  {"idiom":"universal","color":$(srgb "$LAUNCH_LIGHT")},
+  {"idiom":"universal","appearances":[{"appearance":"luminosity","value":"dark"}],"color":$(srgb "$LAUNCH_DARK")}
+],$CATALOG_INFO}
+EOF
+cat >"$CATALOG/AppIcon.appiconset/Contents.json" <<EOF
+{"images":[
+  {"filename":"light.png","idiom":"universal","platform":"ios","size":"1024x1024"},
+  {"filename":"dark.png","idiom":"universal","platform":"ios","size":"1024x1024","appearances":[{"appearance":"luminosity","value":"dark"}]}
+],$CATALOG_INFO}
+EOF
+cat >"$WORK/opaque.go" <<'EOF'
+package main
+
+import (
+	"image"
+	"image/draw"
+	"image/png"
+	"log"
+	"os"
+)
+
+func main() {
+	img, err := png.Decode(os.Stdin)
+	if err != nil {
+		log.Fatal(err)
+	}
+	b := img.Bounds()
+	out := image.NewNRGBA(b)
+	draw.Draw(out, b, image.White, image.Point{}, draw.Src)
+	draw.Draw(out, b, img, b.Min, draw.Over)
+	if err := png.Encode(os.Stdout, out); err != nil {
+		log.Fatal(err)
+	}
+}
+EOF
+for look in light dark; do
+	go run "$WORK/opaque.go" <"scripts/icon/out/ios-$look.png" >"$CATALOG/AppIcon.appiconset/$look.png"
+done
+xcrun actool --compile "$APP" --platform "$SDK" --minimum-deployment-target "$MIN_OS" \
+	--target-device iphone --target-device ipad --app-icon AppIcon \
+	--output-partial-info-plist "$WORK/assets-info.plist" \
+	--output-format human-readable-text --errors --warnings "$CATALOG"
+for want in AppIcon LaunchBackground; do
+	grep -q "\"Name\" : \"$want\"" <<<"$(xcrun assetutil --info "$APP/Assets.car")" ||
+		{ echo "error: $APP/Assets.car has no $want" >&2; exit 1; }
+done
+
+# Why the system says Lanflow asks, in each language: MyGo takes no .lproj for
+# iOS (mygo.json has the English).
+for lproj in resources/darwin/*.lproj; do
+	mkdir -p "$APP/$(basename "$lproj")"
+	grep '^"NSLocalNetworkUsageDescription"' "$lproj/InfoPlist.strings" >"$APP/$(basename "$lproj")/InfoPlist.strings"
+done
+
+# --- 5. signing: the extension first, then the app around it ----------------
 echo "==> signing"
 if [ "$MODE" = simulator ]; then
 	codesign --force --sign - "$APPEX"
@@ -159,6 +236,31 @@ else
 		-c "Add :com.apple.developer.networking.networkextension:0 string packet-tunnel-provider" "$APP_ENT"
 	pb 'Print :com.apple.security.application-groups' "$APP_ENT" | grep -q "$APP_GROUP" ||
 		{ echo "error: the app's profile lacks the App Group $APP_GROUP" >&2; exit 1; }
+
+	# iCloud Documents (the containers of mygo.json
+	# ios.infoPlist.NSUbiquitousContainers): a profile lists both container
+	# environments and every service (*), which App Store Connect refuses;
+	# sign with the values Xcode exports, the profile's environment and
+	# CloudDocuments, and leave out what the app does not use (key-value
+	# storage, development containers).
+	CONTAINERS="$(plutil -extract ios.infoPlist.NSUbiquitousContainers json -o - mygo.json 2>/dev/null |
+		grep -oE '"iCloud\.[^"]+"' | tr -d '"' || true)"
+	if [ -n "$CONTAINERS" ]; then
+		for c in $CONTAINERS; do
+			for k in icloud-container-identifiers ubiquity-container-identifiers; do
+				grep -qF "$c" <<<"$(pb "Print :com.apple.developer.$k" "$APP_ENT")" ||
+					{ echo "error: the app's profile lacks the iCloud container $c ($k): turn on iCloud (iCloud Documents, container $c) for $IDENTIFIER at developer.apple.com, then make the profile again" >&2; exit 1; }
+			done
+		done
+		ICLOUD_ENV=Production
+		[ "$(pb 'Print :get-task-allow' "$APP_ENT")" = true ] && ICLOUD_ENV=Development
+		for k in icloud-container-environment icloud-services icloud-container-development-container-identifiers ubiquity-kvstore-identifier; do
+			/usr/libexec/PlistBuddy -c "Delete :com.apple.developer.$k" "$APP_ENT" 2>/dev/null || true
+		done
+		/usr/libexec/PlistBuddy -c "Add :com.apple.developer.icloud-container-environment string $ICLOUD_ENV" \
+			-c "Add :com.apple.developer.icloud-services array" \
+			-c "Add :com.apple.developer.icloud-services:0 string CloudDocuments" "$APP_ENT"
+	fi
 
 	IDENTITY="${LANFLOW_IOS_IDENTITY:-}"
 	if [ -z "$IDENTITY" ]; then

@@ -10,9 +10,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
+	"lanflow/internal/i18n"
 	"lanflow/internal/model"
 	"lanflow/internal/netx"
 )
@@ -31,6 +33,8 @@ const overridesFile = "overrides.json"
 type Layer struct {
 	Name string
 	Text string
+	// Type is model.OverrideYAML (empty means this too) or model.OverrideJS.
+	Type string
 }
 
 // Layers returns the overrides that apply to sub, in list order: the
@@ -59,7 +63,7 @@ func Layers(list []model.Override, sub model.Subscription) []Layer {
 		case name == "":
 			name = o.ID
 		}
-		out = append(out, Layer{Name: name, Text: o.Text})
+		out = append(out, Layer{Name: name, Text: o.Text, Type: o.Type})
 	}
 	return out
 }
@@ -96,7 +100,7 @@ func (s *store) loadOverrides() error {
 	case err == nil:
 		if len(strings.TrimSpace(string(data))) > 0 {
 			if err := json.Unmarshal(data, &s.ovs); err != nil {
-				return fmt.Errorf("覆写列表 %s 已损坏：%w", overridesFile, err)
+				return fmt.Errorf(i18n.T("覆写列表 %s 已损坏：%w"), overridesFile, err)
 			}
 		}
 		if s.ovs == nil {
@@ -106,7 +110,7 @@ func (s *store) loadOverrides() error {
 	case errors.Is(err, os.ErrNotExist):
 		return s.migrateOverrides()
 	default:
-		return fmt.Errorf("无法读取覆写列表：%w", err)
+		return fmt.Errorf(i18n.T("无法读取覆写列表：%w"), err)
 	}
 }
 
@@ -130,14 +134,14 @@ func (s *store) migrateOverrides() error {
 		if !ok {
 			continue
 		}
-		s.ovs = append(s.ovs, model.Override{ID: e.ID, Name: e.Name + " 覆写", Enabled: true, Source: model.OverrideLocal, Text: text, UpdatedAt: now})
+		s.ovs = append(s.ovs, model.Override{ID: e.ID, Name: i18n.Tf("%s 覆写", e.Name), Enabled: true, Source: model.OverrideLocal, Text: text, UpdatedAt: now})
 		if !hasID(e.Overrides, e.ID) {
 			e.Overrides = append(e.Overrides, e.ID)
 		}
 		old = append(old, e.ID)
 	}
 	if text, ok := read(overrideGlobal); ok {
-		s.ovs = append(s.ovs, model.Override{ID: overrideGlobal, Name: "全局覆写", Enabled: true, Global: true, Source: model.OverrideLocal, Text: text, UpdatedAt: now})
+		s.ovs = append(s.ovs, model.Override{ID: overrideGlobal, Name: i18n.T("全局覆写"), Enabled: true, Global: true, Source: model.OverrideLocal, Text: text, UpdatedAt: now})
 		old = append(old, overrideGlobal)
 	}
 	if err := s.saveOverrides(); err != nil {
@@ -202,7 +206,7 @@ func (s *store) putOverride(o model.Override) (model.Override, error) {
 	if o.ID == "" {
 		o.ID = newID(func(id string) bool { return s.findOverride(id) >= 0 || s.find(id) >= 0 })
 	} else if !validOverrideKey(o.ID) {
-		return o, fmt.Errorf("覆写 ID 无效：%q", o.ID)
+		return o, fmt.Errorf(i18n.T("覆写 ID 无效：%q"), o.ID)
 	}
 	if o.Source != model.OverrideURL {
 		o.Source = model.OverrideLocal
@@ -228,7 +232,7 @@ func (s *store) deleteOverride(id string) error {
 	defer s.mu.Unlock()
 	i := s.findOverride(id)
 	if i < 0 {
-		return fmt.Errorf("覆写不存在（%s），可能已被删除", id)
+		return fmt.Errorf(i18n.T("覆写不存在（%s），可能已被删除"), id)
 	}
 	backup := append([]model.Override(nil), s.ovs...)
 	s.ovs = append(s.ovs[:i:i], s.ovs[i+1:]...)
@@ -265,7 +269,7 @@ func (s *store) moveOverride(id string, delta int) error {
 	defer s.mu.Unlock()
 	i := s.findOverride(id)
 	if i < 0 {
-		return fmt.Errorf("覆写不存在（%s），可能已被删除", id)
+		return fmt.Errorf(i18n.T("覆写不存在（%s），可能已被删除"), id)
 	}
 	j := i + delta
 	if j < 0 {
@@ -301,13 +305,13 @@ func (s *store) legacyOverride(key string) string {
 	return ""
 }
 
-// setLegacyOverride is Store.SetOverride: it writes the text of the entry
-// whose ID is key, creating it ("global" as a global entry, a subscription
-// ID as an entry that subscription selects) and deleting it when text is
-// empty, as the single texts behaved.
-func (s *store) setLegacyOverride(key, text string) error {
+// setLegacyOverride is Store.SetOverride: it writes the type and text of the
+// entry whose ID is key, creating it ("global" as a global entry, a
+// subscription ID as an entry that subscription selects) and deleting it when
+// text is empty, as the single texts behaved.
+func (s *store) setLegacyOverride(key, typ, text string) error {
 	if !validOverrideKey(key) {
-		return fmt.Errorf("覆写键无效：%q（应为 global 或订阅 ID）", key)
+		return fmt.Errorf(i18n.T("覆写键无效：%q（应为 global 或订阅 ID）"), key)
 	}
 	if text == "" {
 		if _, ok := s.getOverride(key); !ok {
@@ -322,15 +326,19 @@ func (s *store) setLegacyOverride(key, text string) error {
 	} else {
 		o = model.Override{ID: key, Enabled: true, Source: model.OverrideLocal}
 		if key == overrideGlobal {
-			o.Name, o.Global = "全局覆写", true
+			o.Name, o.Global = i18n.T("全局覆写"), true
 		} else if k := s.find(key); k >= 0 {
-			o.Name = s.index.Subscriptions[k].Name + " 覆写"
+			o.Name = i18n.Tf("%s 覆写", s.index.Subscriptions[k].Name)
 		} else {
 			o.Name = key
 		}
 	}
 	s.mu.Unlock()
 	o.Text = text
+	o.Type = ""
+	if typ == model.OverrideJS {
+		o.Type = model.OverrideJS
+	}
 	o.UpdatedAt = time.Now()
 	if _, err := s.putOverride(o); err != nil {
 		return err
@@ -350,10 +358,43 @@ func (s *store) setLegacyOverride(key, text string) error {
 // maxOverrideBody is the largest override text accepted from a URL.
 const maxOverrideBody = 4 << 20
 
-// FetchOverride downloads an override's YAML from url with client (nil =
-// a direct client) and checks it is a key/value mapping. Errors are
+// scriptMainPattern finds the entry point a script override defines. The
+// assignment forms also cover an async one, so a script that cannot run is
+// reported as such (the compose step refuses async) rather than as a script
+// without main.
+var scriptMainPattern = regexp.MustCompile(`\bfunction\s+main\s*\(|\bmain\s*=\s*(?:async\s+)?(?:function\b|\(|[\w$]+\s*=>)`)
+
+// DetectOverrideType tells what a downloaded override is: a link whose file
+// name ends in .js is a script, and so is text that defines a main function
+// but cannot be read as a YAML mapping; anything else must be a YAML mapping.
+// YAML is tried first on purpose — a script is never a mapping, so this order
+// cannot misread a script, while the other way round a YAML override that
+// happens to contain "function main(" (in a comment, say) would be taken for
+// a script and refused.
+func DetectOverrideType(ext, text string) (string, error) {
+	isJS := strings.EqualFold(ext, ".js")
+	var yamlErr error
+	if !isJS {
+		if _, err := parseOverride(text); err != nil {
+			yamlErr = err
+		} else {
+			return model.OverrideYAML, nil
+		}
+	}
+	if err := CheckOverrideScript(text); err != nil {
+		if isJS || scriptMainPattern.MatchString(text) {
+			return "", err
+		}
+		return "", fmt.Errorf(i18n.T("下载的内容不是 YAML 覆写：%s"), yamlErr.Error())
+	}
+	return model.OverrideJS, nil
+}
+
+// FetchOverride downloads an override from url with client (nil = a direct
+// client): the text, and the type it detected (DetectOverrideType). YAML must
+// be a key/value mapping; a script must be valid JavaScript. Errors are
 // user-facing Chinese like Fetch's.
-func FetchOverride(ctx context.Context, client *http.Client, rawURL string) (string, error) {
+func FetchOverride(ctx context.Context, client *http.Client, rawURL string) (string, string, error) {
 	if client == nil {
 		client = netx.SafeDirect(30*time.Second, netx.SafeOptions{AllowExplicitLocal: true})
 	}
@@ -362,35 +403,36 @@ func FetchOverride(ctx context.Context, client *http.Client, rawURL string) (str
 	}
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", errors.New("覆写链接无效：请填写以 http:// 或 https:// 开头的完整地址")
+		return "", "", errors.New(i18n.T("覆写链接无效：请填写以 http:// 或 https:// 开头的完整地址"))
 	}
 	if err := netx.ValidateURL(u, netx.SafeOptions{AllowExplicitLocal: true}); err != nil {
-		return "", errors.New("覆写链接无效：" + sanitizeErr(err, u))
+		return "", "", fmt.Errorf(i18n.T("覆写链接无效：%s"), sanitizeErr(err, u))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return "", errors.New("覆写链接无效：" + sanitizeErr(err, u))
+		return "", "", fmt.Errorf(i18n.T("覆写链接无效：%s"), sanitizeErr(err, u))
 	}
 	req.Header.Set("User-Agent", netx.UserAgent)
 	req.Header.Set("Accept", "*/*")
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", transportError(err, u)
+		return "", "", transportError(err, u)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return "", statusError(resp.StatusCode)
+		return "", "", statusError(resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOverrideBody+1))
 	if err != nil {
-		return "", transportError(err, u)
+		return "", "", transportError(err, u)
 	}
 	if len(body) > maxOverrideBody {
-		return "", errors.New("下载失败：覆写内容超过 4 MB，不像是覆写文件，请检查链接")
+		return "", "", errors.New(i18n.T("下载失败：覆写内容超过 4 MB，不像是覆写文件，请检查链接"))
 	}
 	text := string(body)
-	if _, err := parseOverride(text); err != nil {
-		return "", fmt.Errorf("下载的内容不是 YAML 覆写：%s", err.Error())
+	typ, err := DetectOverrideType(filepath.Ext(u.Path), text)
+	if err != nil {
+		return "", "", err
 	}
-	return text, nil
+	return text, typ, nil
 }

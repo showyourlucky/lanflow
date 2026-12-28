@@ -1,7 +1,6 @@
 package rules
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -9,327 +8,308 @@ import (
 	"lanflow/internal/i18n"
 	"lanflow/internal/model"
 	"lanflow/internal/view/env"
-	"lanflow/internal/view/rules/ruleform"
 )
 
-// The 规则 page on a phone (env.Env.Phone, docs/phone-ui.md): a toolbar
-// of two rows, and one list that scrolls the custom rules, the
-// subscription's rules and the rule sets, each rule an item of two lines
-// rather than a table row the narrow screen would cut off. The list
-// builds only the items in view, as the desktop's table does, so a
-// subscription of many thousand rules scrolls as well. The desktop's
-// layout is untouched.
+// The 规则 page on a phone (env.Env.Phone, docs/phone-ui.md): what to show
+// under the title, and one list that scrolls the custom rules and the
+// subscription's, or the rule sets, each rule an item of two lines rather
+// than a table row the narrow screen would cut off. The list builds only the
+// items in view, as the desktop's table does, so a subscription of many
+// thousand rules scrolls as well.
+
+// phoneState is what the page keeps only on a phone.
+type phoneState struct {
+	list        ui.ListState
+	strip       ui.ScrollState // of what to show
+	search      ui.Handle
+	searching   bool // the search field shows
+	focusSearch bool // and takes the focus
+	items       []phoneItem
+}
 
 // phoneKind is what an item of the phone's list shows.
 type phoneKind int
 
 const (
 	phoneHead     phoneKind = iota // a section's title and note
-	phoneCustom                    // custom rule list[at]
-	phoneSub                       // subscription rule rules[at]
-	phoneProvider                  // rule set provs[at]
-	phoneMsg                       // a muted line: an empty section, a note
+	phoneCustom                    // a custom rule
+	phoneSub                       // a rule of the subscription
+	phoneProvider                  // a rule set
+	phoneMsg                       // a card saying why a section is empty
+	phoneNote                      // rules are disabled
 )
 
 // phoneItem is one item of the phone's list.
 type phoneItem struct {
 	kind        phoneKind
-	at          int
+	at          int // which row of its kind
 	title, note string
-	first, last bool // the first and last row of a group: rounded corners
-	key         any
+	first, last bool // the first and last row of a card: rounded corners
 }
 
-// phoneView draws the page on a phone.
-func (p *Page) phoneView(c *ui.Context, t *ui.Theme, running bool) {
+// PhonePrimary is the top bar's primary button.
+func (p *Page) PhonePrimary() *env.Btn { return p.addButton() }
+
+// PhoneActions are the top bar's: the search, 测试地址 and ⋯ with which rules to
+// list, and in what order.
+func (p *Page) PhoneActions(c *ui.Context) {
 	e := p.e
-	ui.Column(c).Fill().Children(func() {
-		p.phoneTools(c, running)
-		if c.Shortcut(ui.Cmd, ui.KeyF) {
-			p.search.Focus(c)
-		}
-		if !running {
-			e.Kit.Empty(c, "rules", i18n.T("内核未启动"), i18n.T("启动内核后这里会显示当前生效的规则及命中次数。"), func() {
-				ui.PrimaryButton(c, i18n.T("启动内核")).MinHeight(env.TouchSize).OnClick(func() { e.Run(e.API.StartCore, "") })
-			})
+	running := e.API.Status().Core == model.CoreRunning
+	if env.IconButton(c, e.Kit, "search", i18n.T("搜索")).Expanded(p.phone.searching || p.query != "").Clicked() {
+		// A field with a query stays: it is why rules are missing.
+		p.phone.searching = !p.phone.searching
+		p.phone.focusSearch = p.phone.searching
+		c.Invalidate()
+	}
+	test := p.testButton(running)
+	test.Kind, test.IconOnly = env.Plain, true
+	env.Button(c.Key("test"), test)
+	env.Menu(c, env.IconButton(c, e.Kit, "more", i18n.T("更多")).Disabled(!running), func(m *ui.Menu) {
+		if p.filter == showSets {
+			updatable, updating := providersUpdateState(p.loadRuleProviders())
+			if env.Item(m, i18n.T("更新全部规则集")).Disabled(!updatable || updating).Chosen() {
+				p.updateAll()
+			}
 			return
 		}
-		rules := p.loadRules()
-		q := strings.TrimSpace(p.query)
-		lq := p.lowerQuery()
-		disabledCount := p.countDisabledSubRules(rules)
+		p.statusItems(m)
+		if p.filter == showCustom {
+			return // in the order the user gave them
+		}
+		m.Separator()
+		byHits := p.sort.Column == "hits"
+		if env.Item(m, i18n.T("按命中排序")).Checked(byHits).Chosen() {
+			p.sort = ui.SortOrder{Column: "hits", Descending: true}
+			if byHits {
+				p.sort = ui.SortOrder{Column: "#"}
+			}
+			p.sorted = p.sort
+		}
+	}, env.MenuOptions{End: true})
+}
 
-		if p.filter != 1 {
-			ui.Row(c).Gap(6).Padding(4, 16, 4, 16).AlignItems(ui.Center).Wrap().Shrink(0).Children(func() {
-				ui.Toggle(c.Key("phone-only-hit"), &p.onlyHit, i18n.T("已命中")).FontSize(12).MinHeight(32).Padding(2, 10)
-				ui.Toggle(c.Key("phone-only-disabled"), &p.onlyDisabled, i18n.T("已停用")).FontSize(12).MinHeight(32).Padding(2, 10)
-				if disabledCount > 0 {
-					ui.Button(c.Key("phone-restore-disabled"), i18n.T("恢复全部已停用")).FontSize(12).MinHeight(32).Padding(2, 10).OnClick(func() {
-						p.restoreAllDisabled()
-					})
-				}
-			})
-		}
+// phoneView draws the page on a phone, under the shell's top bar.
+func (p *Page) phoneView(c *ui.Context, st model.Status) {
+	p.phoneTools(c)
+	if st.Core != model.CoreRunning {
+		p.stopped(c, st)
+		return
+	}
+	rules := p.liveRules(c)
+	p.loadCustomRules() // for the count of those disabled: what is being deleted is not
 
-		// The custom rules shown, and their hit counts in the core.
-		var all, custom []model.CustomRule
-		var hits map[ruleKey]model.Rule
-		if p.filter != 2 {
-			all = p.loadCustomRules()
-			if len(all) > 0 {
-				hits = p.loadCustomHits(rules)
-			}
-			custom = p.filteredCustomRules(all, lq)
+	var custom []model.CustomRule
+	var hits map[string]model.Rule
+	var sub []int
+	var provs []model.RuleProvider
+	items := p.phone.items[:0]
+	group := func(kind phoneKind, n int, why func() string) {
+		if n == 0 {
+			items = append(items, phoneItem{kind: phoneMsg, at: int(kind), title: why()})
 		}
-		var provs []model.RuleProvider
-		var subPos []int
-		subTotal := 0
-		hasUpdatableProv, anyProvUpdating := false, false
-		if p.filter != 1 {
-			subPos, subTotal = p.subRows(rules)
-			provs = p.loadRuleProviders()
-			hasUpdatableProv, anyProvUpdating = providersUpdateState(provs)
+		for i := range n {
+			items = append(items, phoneItem{kind: kind, at: i, first: i == 0, last: i == n-1})
 		}
+	}
+	head := func(kind phoneKind, title, note string) {
+		if p.filter == showAll {
+			items = append(items, phoneItem{kind: phoneHead, at: int(kind), title: title, note: note})
+		}
+	}
+	if p.filter == showSets {
+		provs = p.shownProviders()
+		group(phoneProvider, len(provs), p.noProviders)
+	} else {
+		if n := p.countDisabledRules(rules); n > 0 {
+			items = append(items, phoneItem{kind: phoneNote, at: n})
+		}
+		if p.filter != showSub {
+			custom, hits = p.customRows(rules)
+			head(phoneCustom, i18n.T("自定义规则"), i18n.T("优先于订阅规则"))
+			group(phoneCustom, len(custom), p.noCustom)
+		}
+		if p.filter != showCustom {
+			sub = p.subRows(rules)
+			head(phoneSub, i18n.T("订阅规则"), p.loadSubName())
+			group(phoneSub, len(sub), p.noSub)
+		}
+	}
+	p.phone.items = items
 
-		var items []phoneItem
-		add := func(it phoneItem) { items = append(items, it) }
-		group := func(kind phoneKind, n int, key func(i int) any) {
-			for i := range n {
-				add(phoneItem{kind: kind, at: i, first: i == 0, last: i == n-1, key: key(i)})
+	ls := &p.phone.list
+	if target := p.pendingPhoneJump; target >= 0 {
+		p.pendingPhoneJump = -1
+		for i, it := range items {
+			if it.kind == phoneSub && rules[sub[it.at]].Index == target ||
+				it.kind == phoneCustom && p.highlightCustomID != "" && custom[it.at].ID == p.highlightCustomID {
+				ls.ScrollTo(i, ui.Center)
+				break
 			}
 		}
-		if p.filter != 2 {
-			add(phoneItem{kind: phoneHead, title: i18n.T("自定义规则"), note: i18n.T("优先于订阅规则，修改后自动重新加载配置"), key: "h:custom"})
-			if len(custom) == 0 {
-				msg := i18n.T("还没有自定义规则。可点击「添加规则」，或在连接页选中一条连接后添加。")
-				if q != "" {
-					msg = i18n.T("没有匹配的自定义规则")
-				}
-				add(phoneItem{kind: phoneMsg, title: msg, key: "m:custom"})
-			}
-			group(phoneCustom, len(custom), func(i int) any { return "c:" + custom[i].ID })
+	}
+	ls.Key = func(i int) any {
+		switch it := items[i]; it.kind {
+		case phoneCustom:
+			return "c:" + custom[it.at].ID
+		case phoneSub:
+			return rules[sub[it.at]].Index
+		case phoneProvider:
+			return "p:" + provs[it.at].Name
+		case phoneNote:
+			return "note"
+		default: // of the kind of rule it is over, or in place of
+			return [2]int{int(it.kind), it.at}
 		}
-		if p.filter != 1 {
-			subName := p.loadSubName()
-			note := i18n.Tf("共 %d 条", subTotal)
-			if subName != "" {
-				note = subName + " · " + note
-			}
-			add(phoneItem{kind: phoneHead, title: i18n.T("订阅规则"), note: note, key: "h:sub"})
-			if len(subPos) == 0 {
-				msg := i18n.T("订阅中没有规则")
-				if q != "" {
-					msg = i18n.Tf("没有匹配“%s”的规则", q)
-				} else if p.onlyHit || p.onlyDisabled {
-					msg = i18n.T("没有符合筛选条件的规则")
-				}
-				add(phoneItem{kind: phoneMsg, title: msg, key: "m:sub"})
-			}
-			group(phoneSub, len(subPos), func(i int) any { return rules[subPos[i]].Index })
-			add(phoneItem{kind: phoneMsg, title: i18n.T("命中次数自本次内核启动起统计。「停用」只在本次运行有效，重新加载配置后恢复；要长期修改，请使用自定义规则或覆写。"), key: "m:sub-note"})
-			if len(provs) > 0 {
-				add(phoneItem{kind: phoneHead, title: i18n.T("规则集"), note: i18n.T("订阅引用的 rule-providers，可单独更新"), key: "h:providers"})
-				group(phoneProvider, len(provs), func(i int) any { return "p:" + provs[i].Name })
-			}
+	}
+	// The rows move as their hits change: the list stays where it is.
+	ls.KeepOffset = true
+	s := env.Sizes(c)
+	room := env.BarRoom(c) // the list runs on under the bar of tabs
+	list := ui.List(c.Key("phone-rules"), ls, len(items), func(i int) {
+		it := items[i]
+		below := float32(0)
+		if i == len(items)-1 {
+			below = room + env.PhoneGap
 		}
-
-		if p.pendingPhoneJump >= 0 {
-			target := p.pendingPhoneJump
-			p.pendingPhoneJump = -1
-			for idx, it := range items {
-				if it.kind == phoneSub && rules[subPos[it.at]].Index == target {
-					p.phoneList.ScrollTo(idx, ui.Center)
-					break
-				}
-				if it.kind == phoneCustom && p.highlightCustomID != "" && custom[it.at].ID == p.highlightCustomID {
-					p.phoneList.ScrollTo(idx, ui.Center)
-					break
-				}
-			}
-		}
-
-		p.phoneList.Key = func(i int) any {
-			if i < len(items) {
-				return items[i].key
-			}
-			return i
-		}
-		ui.List(c.Key("phone-rules"), &p.phoneList, len(items), func(i int) {
-			if i >= len(items) {
-				return
-			}
-			it := items[i]
+		ui.Column(c).FillWidth().Padding(0, s.PagePad, below, s.PagePad).Children(func() {
 			switch it.kind {
 			case phoneHead:
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(18, 20, 6, 20).Children(func() {
-					ui.Column(c).Gap(2).Grow(1).Basis(0).MinWidth(0).Children(func() {
-						ui.Text(c, it.title).FontSize(13).FontWeight(600)
-						if it.note != "" {
-							ui.Text(c, it.note).FontSize(11).TextColor(t.TextMuted)
-						}
-					})
-					if it.key == "h:providers" && hasUpdatableProv {
-						ui.Button(c.Key("phone-update-all-providers"), i18n.T("更新全部规则集")).FontSize(12).Padding(4, 10).Disabled(anyProvUpdating).Shrink(0).OnClick(func() {
-							e.Run(e.API.UpdateAllRuleProviders, i18n.T("全部规则集已更新"))
-						})
-					}
-				})
+				top := float32(8)
+				if i > 0 {
+					top = 24
+				}
+				ui.Box(c).Padding(top, 0, 10, 0).Children(func() { sectionTitle(c, it.title, it.note) })
 			case phoneMsg:
-				ui.Text(c, it.title).FontSize(12).TextColor(t.TextMuted).Padding(6, 20)
+				emptyCard(c, it.title)
+			case phoneNote:
+				ui.Box(c).Padding(0, 0, 8, 0).Children(func() { p.disabledNote(c, it.at) })
 			case phoneCustom:
-				p.phoneGroupRow(c, t, it, func() { p.phoneCustomRow(c, t, custom, it.at, all, hits, q) })
+				p.phoneRow(c, it, p.customRow(custom[it.at], hits))
 			case phoneSub:
-				p.phoneGroupRow(c, t, it, func() { p.phoneSubRow(c, t, rules[subPos[it.at]], q) })
+				p.phoneRow(c, it, p.subRow(rules[sub[it.at]]))
 			case phoneProvider:
-				p.phoneGroupRow(c, t, it, func() { p.providerRows(c, t, provs[it.at:it.at+1]) })
+				p.phoneCard(c, it).Children(func() { p.providerRow(c, provs[it.at]) })
 			}
-		}).Grow(1).Basis(0).FillWidth().Label(i18n.T("规则"))
-	})
-}
-
-// phoneGroupRow draws a row of a rounded group: the group's box is drawn
-// row by row, so that the list can build only the rows in view.
-func (p *Page) phoneGroupRow(c *ui.Context, t *ui.Theme, it phoneItem, row func()) {
-	ui.Column(c).Padding(0, 16).Children(func() {
-		box := ui.Column(c).Background(t.Surface).BorderColor(t.Border)
-		var top, bottom float32
-		if it.first {
-			top = 10
-		}
-		if it.last {
-			bottom = 10
-		}
-		box.Radius(top, top, bottom, bottom)
-		// Sides on every row, the top on the first, a hairline under
-		// each row (the group's bottom on the last).
-		var tw float32
-		if it.first {
-			tw = 1
-		}
-		box.BorderWidth(tw, 1, 1, 1)
-		box.Children(row)
-	})
-}
-
-// phoneTools are the toolbar on a phone: the search with 测试 and 添加,
-// then the source filter across the width.
-func (p *Page) phoneTools(c *ui.Context, running bool) {
-	e := p.e
-	ui.Column(c).Gap(8).Padding(10, 16, 4, 16).Shrink(0).Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.SearchField(c.Key("search"), &p.query).Placeholder(i18n.T("搜索规则")).Label(i18n.T("搜索规则")).
-				Grow(1).Basis(0).MinWidth(0).MinHeight(36).Bind(&p.search)
-			ui.Button(c, i18n.T("测试…")).Disabled(!running).MinHeight(env.TouchSize).Shrink(0).OnClick(func() {
-				p.testOpen = true
-			})
-			ui.PrimaryButton(c, "").Label(i18n.T("添加规则")).Size(env.TouchSize, env.TouchSize).Shrink(0).Children(func() {
-				e.Kit.Icon(c, "plus", 16)
-			}).OnClick(func() {
-				p.form.Open(model.CustomRule{Target: e.API.Proxies().MainGroup})
-			})
 		})
-		ui.Segmented(c.Key("filter"), &p.filter, i18n.T("全部"), i18n.T("自定义"), i18n.T("订阅")).Label(i18n.T("规则来源")).FillWidth()
-	})
-}
-
-// phoneCustomRow is a custom rule in two lines: its type and content,
-// then where it goes and its hits; ⋯ opens its menu.
-func (p *Page) phoneCustomRow(c *ui.Context, t *ui.Theme, list []model.CustomRule, i int, all []model.CustomRule, hits map[ruleKey]model.Rule, q string) {
-	e := p.e
-	rule := list[i]
-	first, last := customRuleBounds(rule, all)
-	h, hasHit := hits[ruleKey{typ: rule.Type, payload: rule.Payload}]
-	row := ui.Row(c.Key(rule.ID)).Gap(8).AlignItems(ui.Center).MinHeight(env.TouchSize+12).Padding(6, 4, 6, 14)
-	if p.isCustomHighlighted(rule.ID) {
-		row.Background(t.Accent.Alpha(0.12))
+	}).Grow(1).Basis(0).MinHeight(0).FillWidth().Label(i18n.T("规则|页"))
+	if p.e.PhoneScroll != nil {
+		list.TrackScroll(p.e.PhoneScroll(env.Rules))
 	}
-	row.Children(func() {
-		ui.Column(c).Gap(4).Grow(1).Basis(0).MinWidth(0).Children(func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				e.Kit.Tag(c, env.RuleTypeName(rule.Type), "gray")
-				env.Highlight(c, rule.Payload, q, t.Text).Font("monospace").Grow(1).Basis(0).MinWidth(0)
-			})
-			hitText := i18n.T("命中 0")
-			if hasHit {
-				hitText = i18n.Tn(int(h.HitCount), "命中 %s", env.FmtInt(h.HitCount))
-				if h.HitCount > 0 {
-					hitText += " · " + env.FmtAgo(h.HitAt)
-				}
+}
+
+// phoneTools are under the title: the search field when asked for, what to
+// show, and the status that leaves rules out.
+func (p *Page) phoneTools(c *ui.Context) {
+	if c.Shortcut(ui.Cmd, ui.KeyF) {
+		p.phone.searching, p.phone.focusSearch = true, true
+		c.Invalidate()
+	}
+	pad := env.Sizes(c).PagePad
+	ui.Column(c).Gap(8).Padding(0, pad, 12, pad).Shrink(0).Children(func() {
+		if p.phone.searching || p.query != "" {
+			f := env.SearchBox(c.Key("search"), &p.query, i18n.T("搜索规则")).Bind(&p.phone.search)
+			if p.phone.focusSearch {
+				p.phone.focusSearch = false
+				p.phone.search.Focus(c)
+				f.ScrollIntoView()
 			}
-			ui.Text(c, "→ "+env.TargetName(rule.Target)+"  ·  "+hitText).FontSize(12).TextColor(t.TextMuted).FontFeatures("tnum")
-		})
-		more := ui.ButtonBase(c).Label(i18n.T("规则操作")).Size(env.TouchSize, env.TouchSize).Radius(10).
-			AlignItems(ui.Center).Justify(ui.Center).Shrink(0).TextColor(t.TextMuted)
-		if more.Pressed() {
-			more.Background(t.SurfacePressed)
 		}
-		more.Children(func() { e.Kit.Icon(c, "more", 18) })
-		more.PopoverMenuButton(func(m *ui.Menu) {
-			if m.Item(i18n.T("编辑…")).Chosen() {
-				p.form.Open(rule)
-			}
-			if m.Item(i18n.T("上移")).Disabled(first).Chosen() {
-				e.Run(func() error { return e.API.MoveCustomRule(rule.ID, -1) }, "")
-			}
-			if m.Item(i18n.T("下移")).Disabled(last).Chosen() {
-				e.Run(func() error { return e.API.MoveCustomRule(rule.ID, +1) }, "")
-			}
-			m.Separator()
-			if m.Item(i18n.T("删除…")).Danger().Chosen() {
-				e.Confirm(i18n.Tf("删除规则「%s」？", ruleform.Describe(rule)), i18n.T("删除后会重新生成配置并让内核重新加载。"), i18n.T("删除"), true, func() {
-					e.Run(func() error { return e.API.DeleteCustomRule(rule.ID) }, i18n.T("规则已删除"))
-				})
-			}
-		}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd})
+		p.phoneFilter(c)
+		if (p.onlyHit || p.onlyDisabled) && p.filter != showSets {
+			env.Button(c.Key("status"), env.Btn{Kind: env.Secondary, Icon: "close", Label: p.status(), OnClick: func() {
+				p.onlyHit, p.onlyDisabled = false, false
+				c.Invalidate()
+			}}).AlignSelf(ui.Start)
+		}
 	})
 }
 
-// phoneSubRow is a subscription rule in two lines: its content (and the
-// size of a rule set), then its number, type, policy and hits; 停用 or
-// 恢复 on the right.
-func (p *Page) phoneSubRow(c *ui.Context, t *ui.Theme, r model.Rule, q string) {
-	e := p.e
-	muted := t.TextMuted
-	row := ui.Row(c).Gap(8).AlignItems(ui.Center).MinHeight(env.TouchSize+12).Padding(6, 8, 6, 14)
-	if p.isSubRuleHighlighted(r.Index) {
-		row.Background(t.Accent.Alpha(0.12))
+// phoneFilter chooses what to show. Where the names have no room beside each
+// other, as in English on the narrowest phones, they scroll sideways: a
+// segmented control would cut the longest.
+func (p *Page) phoneFilter(c *ui.Context) {
+	short := filterLabels()
+	short[showSub] = i18n.T("订阅|分段")
+	w, _ := c.Size()
+	_, right, _, left := c.SafeArea()
+	room := w - left - right - 2*env.Sizes(c).PagePad - 2*3 // the control's edges
+	size, weight := env.TextStyle(c, env.TextSegment)
+	for _, name := range short {
+		w, _ := c.MeasureText(0, ui.Span{Text: name, Size: size, Weight: weight})
+		room -= w + 2*14 // a segment's padding
 	}
-	row.Children(func() {
-		col := ui.Column(c).Gap(4).Grow(1).Basis(0).MinWidth(0)
-		if r.Disabled {
-			col.Opacity(0.5)
-		}
-		col.Children(func() {
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-				if r.Payload == "" {
-					env.Highlight(c, r.Type, q, t.Text).Font("monospace")
-				} else {
-					env.Highlight(c, r.Payload, q, t.Text).Font("monospace").Shrink(1).MinWidth(0)
-				}
-				if r.Size > 0 {
-					ui.Text(c, i18n.Tn(r.Size, "%s 条", env.FmtInt(int64(r.Size)))).FontSize(11).TextColor(muted).FontFeatures("tnum").SingleLine().Shrink(0)
+	if room >= 0 || env.TextScale(c) > 1 { // enlarged, they wrap
+		p.filterSegment(c, short).FillWidth()
+		return
+	}
+	pick := p.filter
+	if env.NamedSegmentStrip(c, "filter", &pick, &p.phone.strip, short, filterLabels()).Label(i18n.T("规则来源")).Changed() {
+		p.filter = pick
+		c.Invalidate()
+	}
+}
+
+// phoneCard is a row's part of its card, which is drawn row by row so that
+// the list can build only the rows in view.
+func (p *Page) phoneCard(c *ui.Context, it phoneItem) ui.Element {
+	k := env.Tokens(c)
+	box := env.CardPart(c, ui.Column(c).FillWidth().Background(k.Card), it.first, it.last)
+	if !it.first {
+		box.DrawOver(func(p *ui.Painter, r ui.Rect) { p.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W, H: 1}, k.Hair, 0) })
+	}
+	return box
+}
+
+// phoneRow is a rule in two lines, its content over its type and hits, then
+// where it goes and ⋯.
+func (p *Page) phoneRow(c *ui.Context, it phoneItem, r row) {
+	k, s := env.Tokens(c), env.Sizes(c)
+	q := strings.TrimSpace(p.query)
+	card := p.phoneCard(c, it)
+	if r.marked {
+		card.Background(k.AccentSoft.Over(k.Card))
+	}
+	env.ContextMenu(c, card, func(m *ui.Menu) { p.rowMenu(m, r) })
+	card.Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).MinHeight(s.TableRow).Padding(10, 4, 10, s.CardPad).Children(func() {
+			ui.Column(c).Gap(2).Grow(1).Shrink(1).Basis(0).MinWidth(0).Children(func() {
+				env.OneLine(c, highlight(c, env.TextBodyStrong, r.name(), q, ruleInk(k, r))).MinWidth(0)
+				env.OneLine(c, highlight(c, env.TextCaption, phoneLine(c, r), q, k.Muted)).FontFeatures("tnum").MinWidth(0)
+				if r.rule.Disabled {
+					env.Tag(c, i18n.T("已临时停用"), "orange").AlignSelf(ui.Start)
 				}
 			})
-			line := fmt.Sprintf("#%d", r.Index+1)
-			if r.Payload != "" {
-				line += " · " + r.Type
-			}
-			line += " → " + env.TargetName(r.Proxy) + "  ·  " + i18n.Tn(int(r.HitCount), "命中 %s", env.FmtInt(r.HitCount))
-			if r.HitCount > 0 {
-				line += " · " + env.FmtAgo(r.HitAt)
-			}
-			env.Highlight(c, line, q, muted).FontSize(12).FontFeatures("tnum")
-		})
-		if r.Disabled {
-			ui.Box(c).Shrink(0).Children(func() { e.Kit.Tag(c, i18n.T("已临时停用"), "orange") })
-		}
-		label := i18n.T("停用")
-		if r.Disabled {
-			label = i18n.T("恢复")
-		}
-		idx, dis := r.Index, !r.Disabled
-		ui.Button(c, label).FontSize(13).MinHeight(env.TouchSize).Shrink(0).OnClick(func() {
-			e.Run(func() error { return e.API.SetRuleDisabled(idx, dis) }, "")
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).MaxWidthPercent(40).Children(func() { p.policy(c, r, q) })
+			p.moreButton(c, r)
 		})
 	})
+}
+
+// phoneLine is the second line of a phone's row: the rule's type, its hits
+// and, where there is room for it in full, when the last one was.
+func phoneLine(c *ui.Context, r row) string {
+	line := i18n.Tn(int(r.rule.HitCount), "命中 %s", env.FmtInt(r.rule.HitCount))
+	if r.payload != "" {
+		line = r.typ + " · " + line
+	}
+	if r.rule.HitCount == 0 || r.rule.HitAt.IsZero() {
+		return line
+	}
+	long := line + " · " + env.FmtAgo(r.rule.HitAt)
+	if env.TextScale(c) > 1 {
+		return long // it wraps (env.OneLine)
+	}
+	// What phoneRow leaves it beside the policy and ⋯.
+	s := env.Sizes(c)
+	w, _ := c.Size()
+	_, right, _, left := c.SafeArea()
+	room := w - left - right - 2*s.PagePad - s.CardPad - 4
+	size, weight := env.TextStyle(c, env.TextSegment)
+	policy, _ := c.MeasureText(0, ui.Span{Text: r.policy, Size: size, Weight: weight})
+	room -= min(8+8+policy, room*0.4) + s.Control + 2*8
+	size, weight = env.TextStyle(c, env.TextCaption)
+	if need, _ := c.MeasureText(0, ui.Span{Text: long, Size: size, Weight: weight, Features: "tnum"}); need > room {
+		return line
+	}
+	return long
 }

@@ -78,6 +78,14 @@ func TestConfigDryRunAndUndo(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "+ DOMAIN-SUFFIX,example.org,DIRECT") {
 		t.Fatalf("rule dry run: %s", out)
 	}
+	// The rule is shown as it would be saved, and refused as saving refuses it.
+	out, _, code = run(t, s, "rule", "add", "domain-suffix", "*.例子.中国", "DIRECT", "--dry-run")
+	if code != 0 || !strings.Contains(out, "+ DOMAIN-SUFFIX,xn--fsqu00a.xn--fiqs8s,DIRECT") {
+		t.Fatalf("rule dry run: %s", out)
+	}
+	if out, errs, code = run(t, s, "rule", "add", "domain", "*.example.org", "DIRECT", "--dry-run"); code != ExitError || !strings.Contains(errs, "example.org") {
+		t.Fatalf("dry run of a rule that cannot be saved: %d %s %s", code, out, errs)
+	}
 	out, _, _ = run(t, s, "audit")
 	if !strings.Contains(out, `"method": "PatchSettings"`) {
 		t.Fatalf("audit: %s", out)
@@ -145,5 +153,49 @@ func TestConfigSync(t *testing.T) {
 	}
 	if _, _, code = run(t, s, "config", "sync", "frobnicate"); code != ExitUsage {
 		t.Fatalf("unknown sub: %d", code)
+	}
+}
+
+func TestProxiesFixAndUnfix(t *testing.T) {
+	s := rpctest.Start(t, nil)
+	if _, errs, code := run(t, s, "proxies", "select", "自动选择", "东京 03"); code != 0 {
+		t.Fatalf("fix: %s", errs)
+	}
+	out, _, code := run(t, s, "proxies", "list", "自动选择")
+	var gs []GroupView
+	if code != 0 || json.Unmarshal([]byte(out), &gs) != nil || len(gs) != 1 || gs[0].Fixed != "东京 03" {
+		t.Fatalf("list after fix: %s", out)
+	}
+	out, _, _ = run(t, s, "proxies", "list", "自动选择", "--format", "table")
+	if !strings.Contains(out, "东京 03（已固定）") {
+		t.Fatalf("table:\n%s", out)
+	}
+	if _, errs, code := run(t, s, "proxies", "unfix", "自动选择"); code != 0 {
+		t.Fatalf("unfix: %s", errs)
+	}
+	out, _, _ = run(t, s, "proxies", "list", "自动选择")
+	gs = nil
+	if json.Unmarshal([]byte(out), &gs) != nil || len(gs) != 1 || gs[0].Fixed != "" {
+		t.Fatalf("list after unfix: %s", out)
+	}
+	if _, _, code := run(t, s, "proxies", "unfix"); code != ExitUsage {
+		t.Fatalf("unfix without group: %d", code)
+	}
+}
+
+func TestProxiesTableFixedFallback(t *testing.T) {
+	var out bytes.Buffer
+	r := &runner{o: opts{format: "table"}, env: Env{Stdout: &out}}
+	err := r.print([]GroupView{{
+		Name:  "自动选择",
+		Type:  "url-test",
+		Now:   "东京 03",
+		Fixed: "香港 01",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "东京 03（固定 香港 01 不可用）") {
+		t.Fatalf("table fallback output:\n%s", out.String())
 	}
 }

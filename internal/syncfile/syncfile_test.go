@@ -74,6 +74,36 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
+// TestScriptOverride keeps a script entry's type through the file, and checks
+// that validation compiles a script instead of parsing it as YAML
+// (docs/design.md §6.9).
+func TestScriptOverride(t *testing.T) {
+	t.Parallel()
+	doc := Doc{Format: Format, Overrides: []Override{
+		{ID: "js1", Name: "脚本", Enabled: true, Global: true, Type: model.OverrideJS,
+			Text: "function main(config, profileName) {\n  config.mode = 'global';\n  return config;\n}\n"},
+	}}
+	data := Encode(doc)
+	got, err := Decode(data, model.Settings{})
+	if err != nil {
+		t.Fatalf("Decode: %v\n%s", err, data)
+	}
+	if len(got.Overrides) != 1 || got.Overrides[0].Type != model.OverrideJS {
+		t.Fatalf("type lost: %+v", got.Overrides)
+	}
+	// A script that does not compile, and an unknown type, are refused; the
+	// messages tell the two kinds apart.
+	for _, c := range []struct{ name, text, has string }{
+		{"bad script", "format: 1\noverrides:\n  - id: g\n    name: g\n    enabled: true\n    type: js\n    text: \"function main( {\"\n", "JavaScript"},
+		{"bad type", "format: 1\noverrides:\n  - id: g\n    name: g\n    enabled: true\n    type: ts\n    text: \"a: 1\"\n", "yaml"},
+	} {
+		_, err := Decode([]byte(c.text), model.Settings{})
+		if err == nil || !strings.Contains(err.Error(), c.has) {
+			t.Errorf("%s: got %v, want an error mentioning %q", c.name, err, c.has)
+		}
+	}
+}
+
 func TestMachineLocalItemsStayOut(t *testing.T) {
 	t.Parallel()
 	doc := sampleDoc()
@@ -104,6 +134,34 @@ func TestMachineLocalItemsStayOut(t *testing.T) {
 	local.Advanced.TUNDevice = "utun9"
 	m := KeepLocal(got.Settings, local)
 	if m.CorePath != local.CorePath || !m.TUN || !m.OpenAtLogin || !m.UI.ProxyGrid || m.Advanced.TUNDevice != "utun9" || !m.Advanced.IPv6 {
+		t.Fatalf("KeepLocal: %+v", m)
+	}
+}
+
+// TestProbeSettingsLocalOnly: the probe settings are never written, a file
+// that has them is read without them, and this machine's are kept.
+func TestProbeSettingsLocalOnly(t *testing.T) {
+	t.Parallel()
+	def := model.Settings{Probe: model.ProbeSettings{IPQuery: true, IPPure: true, Registry: true, DualStack: true}}
+	doc := sampleDoc()
+	doc.Settings.Probe = model.ProbeSettings{NetworkLists: true, AppleRelay: true, SpamhausDROP: true, MoreServices: true, History: true}
+	data := string(Encode(doc))
+	if strings.Contains(data, "probe:") {
+		t.Fatalf("probe settings written:\n%s", data)
+	}
+	if strings.Contains(string(Schema()), `"probe"`) {
+		t.Fatal("probe settings in the schema")
+	}
+	in := strings.Replace(data, "settings:\n", "settings:\n  probe:\n    ipQuery: false\n    history: true\n", 1)
+	got, warn, err := DecodeWarn([]byte(in), def)
+	if err != nil || len(warn) != 0 {
+		t.Fatalf("Decode: %v, warnings %v", err, warn)
+	}
+	if got.Settings.Probe != def.Probe {
+		t.Fatalf("probe settings read from the file: %+v", got.Settings.Probe)
+	}
+	local := model.Settings{Probe: model.ProbeSettings{Registry: true, History: true}}
+	if m := KeepLocal(got.Settings, local); m.Probe != local.Probe || !m.Advanced.IPv6 {
 		t.Fatalf("KeepLocal: %+v", m)
 	}
 }
