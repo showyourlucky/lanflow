@@ -299,6 +299,12 @@ func (s *Service) SetBackground(background bool) {
 	if !background {
 		s.wakeRefresh()
 		s.wakeWatch()
+		s.RecheckPermissions() // the user may come from the system settings
+		if onPhone() {
+			s.goBackground(s.wifiCheck) // iOS tells of no change it slept through
+			s.goBackground(s.lookAtVPNEnd)
+			s.goBackground(s.youWithoutVPN)
+		}
 		if onAndroid() {
 			s.em.emit(TopicStatus, TopicTraffic, TopicMetrics, TopicConns, TopicStats, TopicLogs)
 		}
@@ -307,7 +313,7 @@ func (s *Service) SetBackground(background bool) {
 	// window shown and hidden quickly must not pile them up (each holds an
 	// OS thread on Windows).
 	if background && s.trimming.CompareAndSwap(false, true) {
-		// Release rebuildable caches, idle off-heap MMDBs, and unused OS pages
+		// Release rebuildable caches, idle databases and lists, and unused OS pages
 		// when no window is visible so the 24/7 tray service stays tiny.
 		s.goBackground(func() {
 			defer s.trimming.Store(false)
@@ -328,9 +334,7 @@ func (s *Service) SetBackground(background bool) {
 			if s.stats != nil {
 				s.stats.trimCaches()
 			}
-			if r, ok := s.d.loc.(interface{ ReleaseIdle(time.Duration) }); ok {
-				r.ReleaseIdle(0)
-			}
+			s.releaseIdleData(0)
 			trimProcessMemory()
 		})
 	} else if !background {
@@ -889,12 +893,20 @@ func (s *Service) CloseConnection(id string) error {
 	return nil
 }
 
-// CloseAllConnections closes every connection in the core.
+// CloseAllConnections closes every connection in the core. Those of a 检测
+// run are among them, so it ends the runs: before, or the cut requests would
+// count as failures of the sources, and again those that began meanwhile.
 func (s *Service) CloseAllConnections() error {
 	if !s.running() {
 		return errCoreNotRunning
 	}
 	ctx, cancel := s.svcCtx(ctrlTimeout)
 	defer cancel()
-	return s.d.ctrl.CloseAllConnections(ctx)
+	cut := func() { s.endProbeRunsIf(endedByCut, func(*probeRun) bool { return true }) }
+	cut()
+	err := s.d.ctrl.CloseAllConnections(ctx)
+	if err == nil {
+		cut()
+	}
+	return err
 }

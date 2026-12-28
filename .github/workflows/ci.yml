@@ -26,9 +26,7 @@ concurrency:
 
 jobs:
   # All platform-independent checks, cross builds, static analysis, and
-  # vulnerability scanning run together on one Linux runner. Keeping a single
-  # Ubuntu job also ensures actions/setup-go saves the full Linux build cache
-  # instead of racing with a lighter job that only ran `go list`.
+  # vulnerability scanning run together on one Linux runner.
   lint:
     name: Lint and cross builds
     runs-on: ubuntu-24.04
@@ -45,6 +43,13 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # Lint, the Android build and the tests compile different things on
+          # Linux (no cgo; for Android; with the race detector), and only the
+          # first job to end saves a cache of one key. Each therefore names a
+          # file of its own beside go.sum, for a key of its own.
+          cache-dependency-path: |
+            go.sum
+            staticcheck.conf
 
       # Cache compiled linter binaries and staticcheck's own analysis cache
       # (~/.cache/staticcheck, which setup-go does not include).
@@ -54,9 +59,9 @@ jobs:
           path: |
             ~/.cache/staticcheck
             ~/.cache/lanflow-ci-tools
-          key: lint-tools-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-sc0.8.2-gv1.10.0-${{ hashFiles('go.sum') }}
+          key: lint-tools-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-sc0.8.2-gv1.11.0-${{ hashFiles('go.sum') }}
           restore-keys: |
-            lint-tools-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-sc0.8.2-gv1.10.0-
+            lint-tools-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-sc0.8.2-gv1.11.0-
 
       # The release workflow refuses a tag whose helper changed without a
       # cmd/lanflow-helper/VERSION bump (scripts/check-helper-version.sh); the
@@ -125,7 +130,7 @@ jobs:
       - name: govulncheck
         run: |
           TOOLS_BIN="$HOME/.cache/lanflow-ci-tools"
-          [ -x "$TOOLS_BIN/govulncheck" ] || GOBIN="$TOOLS_BIN" go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          [ -x "$TOOLS_BIN/govulncheck" ] || GOBIN="$TOOLS_BIN" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           status=0
           for target in darwin/arm64 windows/amd64 linux/amd64; do
             echo "::group::govulncheck ${target}"
@@ -151,6 +156,9 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache-dependency-path: | # its own cache, see the job lint
+            go.sum
+            scripts/build-android.sh
 
       - name: Android SDK packages
         run: |
@@ -173,25 +181,40 @@ jobs:
             gradle-${{ runner.os }}-
 
       - name: Build APK
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # the geo databases' sums, from the GitHub API
         run: scripts/build-android.sh
 
-  test:
-    name: Test (${{ matrix.os }})
+  # The tests, in parts that run at the same time (scripts/testparts deals them
+  # out). They are many enough for each to end within some 15 minutes: when one
+  # does not, first look for a test that waits or repeats costly work, then
+  # update scripts/testparts/costs.txt, and only then add a part. Drawing the
+  # interface is some 5 to 15 times slower under the race detector, and
+  # internal/app several times. On macOS both run without it (-plain): an
+  # account has few macOS runners at a time, and more parts there made runs wait
+  # for one another. Linux has all tests under it. The first part on macOS gets
+  # fewer tests (-less), as it restores a larger cache and builds the iOS tunnel
+  # core too. The job Test below says whether every test ran once and passed.
+  test-part:
+    name: Test part ${{ matrix.part }}/${{ matrix.parts }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            cgo: "1"
-            test_flags: "-race -shuffle=on"
-          - os: windows-2022
-            cgo: "0"
-            test_flags: "-shuffle=on"
-          - os: ubuntu-24.04
-            cgo: "1"
-            test_flags: "-race -shuffle=on"
+          - { os: macos-15, part: 1, parts: 2, cgo: "1", test_flags: "-less 100 -plain lanflow/internal/view,lanflow/internal/app -race -shuffle=on" }
+          - { os: macos-15, part: 2, parts: 2, cgo: "1", test_flags: "-less 100 -plain lanflow/internal/view,lanflow/internal/app -race -shuffle=on" }
+          - { os: windows-2022, part: 1, parts: 2, cgo: "0", test_flags: "-shuffle=on" }
+          - { os: windows-2022, part: 2, parts: 2, cgo: "0", test_flags: "-shuffle=on" }
+          - { os: ubuntu-24.04, part: 1, parts: 8, cgo: "1", test_flags: "-race -shuffle=on" }
+          - { os: ubuntu-24.04, part: 2, parts: 8, cgo: "1", test_flags: "-race -shuffle=on" }
+          - { os: ubuntu-24.04, part: 3, parts: 8, cgo: "1", test_flags: "-race -shuffle=on" }
+          - { os: ubuntu-24.04, part: 4, parts: 8, cgo: "1", test_flags: "-race -shuffle=on" }
+          - { os: ubuntu-24.04, part: 5, parts: 8, cgo: "1", test_flags: "-race -shuffle=on" }
+          - { os: ubuntu-24.04, part: 6, parts: 8, cgo: "1", test_flags: "-race -shuffle=on" }
+          - { os: ubuntu-24.04, part: 7, parts: 8, cgo: "1", test_flags: "-race -shuffle=on" }
+          - { os: ubuntu-24.04, part: 8, parts: 8, cgo: "1", test_flags: "-race -shuffle=on" }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30 # a run takes a few minutes; a hung end-to-end test should not hold a runner for hours
+    timeout-minutes: 30 # twice what a part should take; a hung end-to-end test should not hold a runner for hours
     env:
       CGO_ENABLED: ${{ matrix.cgo }}
     defaults:
@@ -216,6 +239,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # The part that builds the iOS tunnel core has a cache of its own, as
+          # the first part to end saves the one they share. It builds both modules:
+          # a change to either's go.sum makes a new one.
+          cache-dependency-path: |
+            ${{ matrix.os == 'macos-15' && matrix.part == 1 && '**/go.sum' || 'go.sum' }}
+            scripts/testparts/plan.go
 
       # MyGo lays text out with Pango on Linux, which finds fonts through
       # fontconfig. The runner has no Chinese font, so the interface tests
@@ -254,16 +283,16 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: scripts/fetch-core.sh
 
-      # One pass of the tests per platform: with the race detector on macOS
-      # (it needs cgo, and that runner has a C toolchain), without on
-      # Windows. -shuffle=on runs the tests of each package in a random
-      # order, so one that depends on what an earlier test left behind shows
-      # up; a failure prints the seed (-shuffle=<seed> repeats the order).
+      # One pass of the tests per platform: with the race detector on Linux and,
+      # but for the interface and internal/app, on macOS (it needs cgo, and those
+      # runners have a C toolchain), without on Windows. -shuffle=on runs the
+      # tests of each package in a random order, so one that depends on what an
+      # earlier test left behind shows up; a failure prints the seed
+      # (-shuffle=<seed> repeats the order).
+      # The whole output is in ci-diagnostics/go-test.log, beside the record of
+      # which tests ran.
       - name: go test
-        run: |
-          set -o pipefail
-          mkdir -p ci-diagnostics
-          go test ${{ matrix.test_flags }} ./... 2>&1 | tee ci-diagnostics/go-test.log
+        run: go run ./scripts/testparts -part ${{ matrix.part }}/${{ matrix.parts }} -out ci-diagnostics -timeout 20m ${{ matrix.test_flags }}
 
       # mobile/ios/tunnelcore (Mihomo as a library for the iOS packet tunnel)
       # is a module of its own, which ./... above leaves out: test it, and
@@ -271,7 +300,7 @@ jobs:
       # runner's Xcode, so a dependency update that breaks Mihomo's build
       # fails here and not at release.
       - name: iOS tunnel core
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.part == 1
         working-directory: mobile/ios/tunnelcore
         env:
           CGO_ENABLED: "1"
@@ -290,7 +319,48 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-output-${{ matrix.os }}
+          name: test-output-${{ matrix.os }}-${{ matrix.part }}
           path: ci-diagnostics/
           if-no-files-found: ignore
           retention-days: 14
+
+      # Of a part of which every step passed: the job Test fails without it.
+      - name: Upload the record of the tests that ran
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-record-${{ matrix.os }}-${{ matrix.part }}
+          path: ci-diagnostics/part-*.json
+          if-no-files-found: error
+          overwrite: true # of an earlier attempt
+          retention-days: 14
+
+  # Whether all parts of a platform passed and together ran every test once.
+  # It goes by the records, not by the result of test-part, which is one for
+  # all platforms.
+  test:
+    name: Test (${{ matrix.os }})
+    needs: test-part
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022, ubuntu-24.04]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false # not to save one with next to nothing in it
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: test-record-${{ matrix.os }}-*
+          path: test-records
+
+      - name: Every test ran once and passed
+        run: go run ./scripts/testparts -check test-records

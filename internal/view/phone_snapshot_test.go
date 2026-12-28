@@ -1,9 +1,12 @@
 package view
 
 import (
+	"errors"
+	"fmt"
 	"image/png"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +17,6 @@ import (
 	"lanflow/internal/app"
 	"lanflow/internal/app/fake"
 	"lanflow/internal/i18n"
-	"lanflow/internal/model"
 	"lanflow/internal/view/env"
 )
 
@@ -30,207 +32,133 @@ var phoneSizes = []struct {
 	{"android", 360, 780, 24, 0, mobile.Material},
 }
 
-// phoneSnapshots are the phone's frames for review: every tab, 活动's
-// segments, 设置 and its pages, the settings' sections and a few states.
-var phoneSnapshots = []snapshot{
-	// 首页: connected, not connected, connecting, an error, first run.
-	{name: "home", page: env.Overview},
-	{name: "home-stopped", page: env.Overview, prep: stopCore},
-	{name: "home-connecting", page: env.Overview, prep: func(_ *testing.T, _ *fake.Fake, s *Shell, _ *ui.Tester) {
-		setCore(s, model.CoreStarting, "")
+// phoneSnapshots are the phone's frames for review: the shell's own, and each
+// page's in its phone_snapshot_<page>_test.go.
+var phoneSnapshots = slices.Concat(phoneShellSnapshots, phoneDialogSnapshots, messagesSnapshots, noteSnapshots, phoneNoteSnapshots, phoneOverviewSnapshots, vpnSnapshots, phoneProxiesSnapshots, phoneSubsSnapshots, phoneAggregateSnapshots, phoneConnsSnapshots, phoneCaptureSnapshots,
+	phoneLogsSnapshots, phoneRulesSnapshots, phoneNetSnapshots, phoneStatsSnapshots, phoneProbeSnapshots, phoneSettingsSnapshots, keySnapshots)
+
+// phoneShellSnapshots are 更多, 设置 opened from it and the notifications.
+var phoneShellSnapshots = []snapshot{
+	{name: "disclaimer", page: env.Overview, prep: func(_ *testing.T, _ *fake.Fake, s *Shell, _ *ui.Tester) {
+		s.gate.due = true
 	}},
-	{name: "home-error", page: env.Overview, prep: func(_ *testing.T, _ *fake.Fake, s *Shell, _ *ui.Tester) {
-		setCore(s, model.CoreError, "start mihomo: permission denied")
+	// 更多, at its start and its end, a search, 设置 pushed over it.
+	{name: "more", page: env.Overview, prep: openMore()},
+	{name: "more-scrolled", page: env.Overview, prep: func(t *testing.T, api *fake.Fake, s *Shell, tt *ui.Tester) {
+		openMore()(t, api, s, tt)
+		tt.Scroll(195, 500, 0, 1000)
+		pass(tt, time.Second)
+		tt.Frame()
 	}},
-	{name: "home-first-run", page: env.Overview, prep: snapFirstRun},
+	{name: "more-search", page: env.Overview, prep: func(t *testing.T, api *fake.Fake, s *Shell, tt *ui.Tester) {
+		openMore()(t, api, s, tt)
+		click(t, tt, i18n.T("搜索页面"))
+		tt.Type("络")
+	}},
+	{name: "more-none", page: env.Overview, prep: func(t *testing.T, api *fake.Fake, s *Shell, tt *ui.Tester) {
+		openMore()(t, api, s, tt)
+		click(t, tt, i18n.T("搜索页面"))
+		tt.Type("zzz")
+	}},
+	{name: "settings", page: env.Overview, prep: openMore("设置")},
 	// Notifications (docs/notifications.md): a confirmation, a failure with
 	// its action, the same note twice, a core crash from the service.
 	{name: "toast-done", page: env.Overview, prep: func(_ *testing.T, _ *fake.Fake, s *Shell, tt *ui.Tester) {
 		showNote(s, tt, env.Note{Title: i18n.Tf("已切换到 %s", "东京 03")})
 	}},
 	{name: "toast-error", page: env.Subs, prep: func(_ *testing.T, _ *fake.Fake, s *Shell, tt *ui.Tester) {
-		s.errorToast(i18n.T("订阅更新失败：连接超时。仍在使用上次的配置。"), "")
+		s.errorToast(fmt.Errorf(i18n.T("%w。仍在使用上次的配置。"), errors.New(i18n.T("超时"))).Error(), "")
 		settleToast(tt)
 	}},
 	{name: "toast-merged", page: env.Proxies, prep: func(_ *testing.T, _ *fake.Fake, s *Shell, tt *ui.Tester) {
 		showNote(s, tt, env.Note{Title: i18n.T("已复制")})
 		showNote(s, tt, env.Note{Title: i18n.T("已复制")})
-		showNote(s, tt, env.Note{Level: env.News, Title: i18n.T("已重新连接澜流后台服务")})
+		showNote(s, tt, env.Note{Level: env.News, Title: i18n.Tf("Lanflow 有新版本 %s", "0.2.0")})
 	}},
 	{name: "toast-core-crash", page: env.Overview, prep: func(_ *testing.T, _ *fake.Fake, s *Shell, tt *ui.Tester) {
-		queueNotice(s, app.Notice{Kind: "core-crash", Detail: "exit status 1"})
+		queueNotice(s, app.NewNotice(app.EvVPNDown, i18n.T("VPN 已断开"), i18n.T("意外停止，网络恢复直连。")))
 		settleToast(tt)
 	}},
-	{name: "home-scrolled", page: env.Overview, prep: func(_ *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		tt.Scroll(195, 500, 0, 300)
-		tt.Advance(time.Second)
-		tt.Frame()
-	}},
-	{name: "proxies", page: env.Proxies},
-	{name: "proxies-group", page: env.Proxies, arg: "流媒体"},
-	{name: "proxies-search", page: env.Proxies, arg: env.QueryArg("东京")},
-	{name: "proxies-stopped", page: env.Proxies, prep: stopCore},
-	{name: "subs", page: env.Subs},
-	// 活动's segments.
-	{name: "activity-conns", page: env.Conns},
-	{name: "activity-conns-detail", page: env.Conns, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		for _, txt := range tt.Texts() {
-			if strings.HasSuffix(txt, ":443") {
-				if r, ok := tt.Find(txt); ok {
-					tapAt(tt, r)
-				}
-				return
+}
+
+// phoneDialogSnapshots are the shell's dialogs that a phone has too; the new
+// version's is in dialog_buttons_test.go.
+var phoneDialogSnapshots = slices.DeleteFunc(slices.Clone(shellSnapshots), func(sh snapshot) bool {
+	return !slices.Contains([]string{"dialog-error-detail-long", "dialog-error-detail-toast", "dialog-invalid-long", "dialog-feedback", "dialog-feedback-preview"}, sh.name)
+})
+
+// openMore opens 更多, then taps the rows given.
+func openMore(rows ...string) func(*testing.T, *fake.Fake, *Shell, *ui.Tester) {
+	return func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
+		tapTab(t, tt, i18n.T("更多"))
+		for _, r := range rows {
+			phoneClick(t, tt, i18n.T(r))
+		}
+	}
+}
+
+// TestPhoneSnapshotSteps goes through the steps before each phone snapshot
+// on one screen: TestPhoneSnapshots, which stops at the first that no longer
+// works, does not run by default.
+func TestPhoneSnapshotSteps(t *testing.T) {
+	t.Cleanup(func() { mobile.SetLook(mobile.Automatic) })
+	sz := phoneSizes[0]
+	mobile.SetLook(sz.look)
+	mobileSteps(t, slices.Concat(phoneSnapshots, moreSnapshots), func(t *testing.T) (*fake.Fake, *Shell, *ui.Tester) {
+		api, s, tt := newPhoneSketch(t)
+		tt.SetSize(sz.w, sz.h)
+		tt.SetInsets(sz.insetTop, 0, sz.insetDown, 0)
+		return api, s, tt
+	})
+}
+
+// TestTabletSnapshotSteps is TestPhoneSnapshotSteps for a tablet.
+func TestTabletSnapshotSteps(t *testing.T) {
+	if raceEnabled {
+		t.Skip("hundreds of windows, one after the other")
+	}
+	t.Cleanup(func() { mobile.SetLook(mobile.Automatic) })
+	mobile.SetLook(mobile.Cupertino)
+	list := slices.DeleteFunc(slices.Concat(snapshots, vpnSnapshots), func(sh snapshot) bool { return sh.desktop })
+	mobileSteps(t, list, func(t *testing.T) (*fake.Fake, *Shell, *ui.Tester) { return newTabletSketch(t, 1180, 820) })
+}
+
+// mobileSteps goes through the steps before each of list. None of them ends in
+// words about the system proxy, which iOS and Android have not.
+func mobileSteps(t *testing.T, list []snapshot, open func(t *testing.T) (*fake.Fake, *Shell, *ui.Tester)) {
+	for _, sh := range list {
+		t.Run(sh.name, func(t *testing.T) {
+			api, s, tt := open(t)
+			// The VPN of a phone is its core's TUN, to which the fake wants a helper.
+			if err := errors.Join(api.InstallTUNHelper(), api.SetTUN(true)); err != nil {
+				t.Fatal(err)
 			}
-		}
-	}},
-	{name: "activity-map", page: env.Conns, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		click(t, tt, i18n.T("地图"))
-	}},
-	{name: "activity-logs", page: env.Logs},
-	// 设置 and its pages.
-	{name: "settings", page: env.Overview, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		tapTab(t, tt, i18n.T("设置"))
-	}},
-	{name: "settings-scrolled", page: env.Overview, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		tapTab(t, tt, i18n.T("设置"))
-		tt.Scroll(195, 500, 0, 300)
-		tt.Advance(time.Second)
-		tt.Frame()
-	}},
-	{name: "rules", page: env.Rules},
-	{name: "net", page: env.Net},
-	{name: "net-connectivity", page: env.Net, prep: clickOnly("连通性")},
-	{name: "net-dns", page: env.Net, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		click(t, tt, "DNS")
-		tt.Frame()
-		click(t, tt, i18n.T("查询"))
-	}},
-	{name: "net-scrolled", page: env.Net, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		tt.Scroll(195, 500, 0, 600)
-	}},
-	{name: "stats", page: env.Stats},
-	{name: "stats-domain", page: env.Stats, prep: clickOnly("域名")},
-	{name: "stats-process", page: env.Stats, prep: clickOnly("进程")},
-	{name: "stats-proxy", page: env.Stats, prep: clickOnly("代理|统计")},
-	{name: "stats-scrolled", page: env.Stats, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		tt.Scroll(195, 500, 0, 600)
-	}},
-	{name: "stats-empty", page: env.Stats, prep: func(t *testing.T, api *fake.Fake, _ *Shell, _ *ui.Tester) {
-		if err := api.ResetTrafficStats(); err != nil {
-			t.Fatal(err)
-		}
-	}},
-	{name: "probe", page: env.Probe},
-	{name: "probe-leak-result", page: env.Probe, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		click(t, tt, i18n.T("开始检查"))
-		tt.Frame()
-		_ = tt.Click(i18n.T("仅遵守系统代理的应用由澜流解析域名"))
-	}},
-	{name: "probe-ip-result", page: env.Probe, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		click(t, tt, i18n.T("IP 纯净度"))
-		tt.Frame()
-		click(t, tt, i18n.T("检测出口"))
-		tt.Frame()
-		click(t, tt, i18n.T("在线检测"))
-	}},
-	{name: "probe-unlock-result", page: env.Probe, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		click(t, tt, i18n.T("解锁检测"))
-		tt.Frame()
-		click(t, tt, i18n.T("开始检测"))
-	}},
-	{name: "probe-region-result", page: env.Probe, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		click(t, tt, i18n.T("地区探查"))
-		tt.Frame()
-		click(t, tt, i18n.T("开始探查"))
-	}},
-	{name: "aggregate", page: env.Aggregate},
-	{name: "capture", page: env.Capture},
-	{name: "settings-general", page: env.Settings, arg: "general"},
-	{name: "settings-proxy", page: env.Settings, arg: "proxy"},
-	{name: "settings-dns", page: env.Settings, arg: "dns"},
-	{name: "settings-sniffer", page: env.Settings, arg: "sniffer"},
-	{name: "settings-override", page: env.Settings, arg: "override"},
-	// DNS taken over, its 上游服务器 pushed; its per-domain servers.
-	{name: "settings-dns-edit", page: env.Settings, arg: "dns", prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		phoneClick(t, tt, i18n.T("DNS 设置来源"))
-		phoneClick(t, tt, i18n.T("由澜流接管"))
-		phoneClick(t, tt, i18n.T("上游服务器"))
-	}},
-	{name: "settings-dns-policy", page: env.Settings, arg: "dns", prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		phoneClick(t, tt, i18n.T("DNS 设置来源"))
-		phoneClick(t, tt, i18n.T("由澜流接管"))
-		phoneClick(t, tt, i18n.T("使用推荐设置"))
-		tt.Scroll(195, 400, 0, 420)
-		tt.Advance(time.Second)
-		tt.Frame()
-	}},
-	{name: "settings-dns-policy-edit", page: env.Settings, arg: "dns", prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		phoneClick(t, tt, i18n.T("DNS 设置来源"))
-		phoneClick(t, tt, i18n.T("由澜流接管"))
-		phoneClick(t, tt, "geosite:geolocation-!cn")
-	}},
-	{name: "settings-override-entry", page: env.Settings, arg: "override", prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		phoneClick(t, tt, "去广告规则")
-	}},
-	{name: "settings-kernel", page: env.Settings, arg: "kernel"},
-	{name: "settings-advanced", page: env.Settings, arg: "advanced"},
-	{name: "settings-general-mid", page: env.Settings, arg: "general", prep: func(_ *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		tt.Scroll(195, 500, 0, 700)
-		tt.Advance(time.Second)
-		tt.Frame()
-	}},
-	{name: "settings-general-scrolled", page: env.Settings, arg: "general", prep: func(_ *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		tt.Scroll(195, 500, 0, 5000)
-		tt.Advance(time.Second)
-		tt.Frame()
-	}},
-	{name: "settings-kernel-scrolled", page: env.Settings, arg: "kernel", prep: func(_ *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		tt.Scroll(195, 500, 0, 5000)
-		tt.Advance(time.Second)
-		tt.Frame()
-	}},
-	{name: "settings-edit", page: env.Settings, arg: "kernel", prep: clickOnly("GeoIP 数据库")},
-	{name: "settings-export", page: env.Settings, arg: "general", prep: clickOnly("导出设置…")},
-	{name: "dialog-import", page: env.Subs, arg: "import-url"},
-	// 订阅, 聚合订阅 and 规则 (internal/view/subs, internal/view/rules).
-	{name: "subs-empty", page: env.Subs, prep: snapFirstRun},
-	{name: "subs-swiped", page: env.Subs, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		r, ok := tt.Find("备用机场")
-		if !ok {
-			t.Fatalf("no 备用机场: %q", tt.Texts())
-		}
-		// The progress bar spans the card: start a finger near its end.
-		bar, _ := tt.Find(i18n.T("已用流量"))
-		x, y := bar.X+bar.W-8, r.Y+r.H/2
-		tt.FingerDown(x, y)
-		tt.Advance(50 * time.Millisecond)
-		for range 9 {
-			x -= 20
-			tt.FingerMove(x, y)
+			s.navigate(sh.page, sh.arg)
 			tt.Frame()
-			tt.Advance(16 * time.Millisecond)
+			if sh.prep != nil {
+				sh.prep(t, api, s, tt)
+			}
+			tt.Frame()
+			for _, text := range saidWith(tt, i18n.T("系统代理")) {
+				t.Errorf("speaks of the system proxy: %q", text)
+			}
+		})
+	}
+}
+
+// saidWith are the texts of the window, for the eyes or for a screen reader,
+// that have part in them.
+func saidWith(tt *ui.Tester, part string) (found []string) {
+	texts := tt.Texts()
+	for _, a := range tt.AccessAll() {
+		texts = append(texts, a.Name, a.Description, a.Value, a.Placeholder)
+	}
+	for _, text := range texts {
+		if strings.Contains(text, part) && !slices.Contains(found, text) {
+			found = append(found, text)
 		}
-		tt.FingerUp(x, y)
-		for range 120 {
-			tt.Advance(16 * time.Millisecond)
-		}
-	}},
-	{name: "aggregate-list", page: env.Aggregate, prep: aggregateSaved},
-	{name: "aggregate-new", page: env.Aggregate, arg: "new"},
-	{name: "aggregate-edit", page: env.Aggregate, prep: aggregatePrep()},
-	{name: "aggregate-edit-preview", page: env.Aggregate, prep: aggregatePrep("生成配置", "预览")},
-	{name: "rules-custom", page: env.Rules, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		click(t, tt, i18n.T("自定义"))
-	}},
-	{name: "rules-add", page: env.Rules, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		click(t, tt, i18n.T("添加规则"))
-	}},
-	{name: "rules-test", page: env.Rules, prep: func(t *testing.T, _ *fake.Fake, _ *Shell, tt *ui.Tester) {
-		click(t, tt, i18n.T("测试…"))
-		tt.Frame()
-		tt.Type("www.google.com")
-		click(t, tt, i18n.T("测试"))
-	}},
+	}
+	return found
 }
 
 // TestPhoneSnapshots renders phoneSnapshots on phone screens, light and
@@ -242,6 +170,7 @@ func TestPhoneSnapshots(t *testing.T) {
 		t.Skip("set LANFLOW_SNAP_DIR to write snapshots")
 	}
 	only := os.Getenv("LANFLOW_SNAP_ONLY")
+	lang := snapLang(t)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -252,12 +181,13 @@ func TestPhoneSnapshots(t *testing.T) {
 			theme = "dark"
 		}
 		for _, sz := range phoneSizes {
-			for _, sh := range phoneSnapshots {
+			for _, sh := range slices.Concat(phoneSnapshots, moreSnapshots) {
 				if only != "" && !strings.Contains(sh.name, only) {
 					continue
 				}
 				mobile.SetLook(sz.look) // each system's bars, whatever runs the tests
 				api, s, tt := newPhoneTest(t)
+				speak(t, api, lang)
 				tt.SetDark(dark)
 				tt.SetSize(sz.w, sz.h)
 				tt.SetInsets(sz.insetTop, 0, sz.insetDown, 0)
@@ -267,6 +197,9 @@ func TestPhoneSnapshots(t *testing.T) {
 					sh.prep(t, api, s, tt)
 					tt.Frame()
 				}
+				pass(tt, time.Second) // a dialog or a menu is in place
+				tt.Frame()
+				noChinese(t, tt, lang)
 				name := filepath.Join(dir, "phone-"+sh.name+"-"+sz.name+"-"+theme+".png")
 				f, err := os.Create(name)
 				if err != nil {

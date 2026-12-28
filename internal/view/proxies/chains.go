@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"lanflow/internal/geo"
 	"lanflow/internal/i18n"
 	"lanflow/internal/model"
 	"lanflow/internal/profile"
@@ -25,9 +26,14 @@ type chainsDialog struct {
 	open    bool
 	session int // a new key per opening: fields start afresh
 	editing bool
+	direct  bool // the editor was not opened from the list
 	draft   chainDraft
+	bad     fieldError
 	err     string
+	shown   string     // the list's error drawn last (env.DialogError)
+	orig    chainDraft // draft as the editor opened
 	saving  bool
+	codes   map[string]string // the regions of the nodes to choose from, by name
 }
 
 // chainDraft is the chain being edited.
@@ -38,10 +44,25 @@ type chainDraft struct {
 	hops    []string // entry, middle…, exit; "" = not chosen yet
 }
 
+// chain is what d says, to be stored.
+func (d chainDraft) chain() model.ProxyChain {
+	return model.ProxyChain{ID: d.id, Name: strings.TrimSpace(d.name), Hops: slices.Clone(d.hops), Enabled: d.enabled}
+}
+
 // openChains opens the dialog on the chain list.
 func (p *Page) openChains() {
 	d := &p.chains
-	d.open, d.editing, d.err, d.saving = true, false, "", false
+	d.open, d.editing, d.err, d.bad, d.saving = true, false, "", fieldError{}, false
+	d.codes = nil
+	d.session++
+}
+
+// edit opens the editor, on the draft its caller sets.
+func (d *chainsDialog) edit() {
+	if d.direct = !d.open; d.direct {
+		d.codes = nil
+	}
+	d.open, d.editing, d.err, d.bad, d.saving = true, true, "", fieldError{}, false
 	d.session++
 }
 
@@ -49,18 +70,34 @@ func (p *Page) openChains() {
 // exit ("" = to choose).
 func (p *Page) newChain(entry, exit string) {
 	d := &p.chains
-	d.open, d.editing, d.err, d.saving = true, true, "", false
-	d.session++
+	d.edit()
 	d.draft = chainDraft{enabled: true, hops: []string{entry, exit}}
+	d.orig = d.draft.clone()
 }
 
 // editChain opens the editor on ch.
 func (p *Page) editChain(ch model.ProxyChain) {
+	// a chain on its way out stays out: saving it would bring it back
+	if p.e.Undoing(chainUndoKey(ch.ID)) {
+		return
+	}
 	d := &p.chains
-	d.open, d.editing, d.err, d.saving = true, true, "", false
-	d.session++
+	d.edit()
 	d.draft = chainDraft{id: ch.ID, name: ch.Name, enabled: ch.Enabled, hops: append([]string(nil), ch.Hops...)}
+	d.orig = d.draft.clone()
 }
+
+func (dr chainDraft) clone() chainDraft {
+	dr.hops = slices.Clone(dr.hops)
+	return dr
+}
+
+func (dr chainDraft) equal(o chainDraft) bool {
+	return dr.id == o.id && dr.name == o.name && dr.enabled == o.enabled && slices.Equal(dr.hops, o.hops)
+}
+
+// chainUndoKey names a chain whose deletion can be taken back.
+func chainUndoKey(id string) string { return "chain:" + id }
 
 // chainCandidates lists what a hop may be: nodes are the configuration's
 // own nodes (not those of a proxy provider, which dialer-proxy cannot
@@ -186,346 +223,473 @@ func chainHints(hops []string, px model.ProxySnapshot, groups map[string]bool) [
 	return out
 }
 
-// chainPath is how a chain reads: 你 → A → B → 目标网站.
-func chainPath(hops []string) string {
-	var parts []string
-	for _, h := range hops {
-		if h == "" {
-			h = "…"
-		}
-		parts = append(parts, h)
-	}
-	return i18n.T("你") + " → " + strings.Join(parts, " → ") + " → " + i18n.T("目标网站")
-}
-
-// chainsDialogView draws the dialog when it is open.
+// chainsDialogView draws the dialog when it is open: the list of the chains,
+// or, as its next layer, the chain that is edited.
 func (p *Page) chainsDialogView(c *ui.Context, px model.ProxySnapshot) {
 	d := &p.chains
 	if !d.open {
 		return
 	}
 	chains := p.e.API.ProxyChains()
+	o := env.DialogOptions{Title: i18n.T("链式代理|对话框")}
+	body := func() { p.chainRows(c, d, chains, px) }
 	if d.editing {
-		p.chainEditor(c, d, chains, px)
-		return
+		o = p.chainEditorOptions(d)
+		body = func() { p.chainEditor(c, d, chains, px) }
 	}
-	t := c.Theme()
-	k := p.e.Kit
-	env.Dialog(c, &d.open, env.DialogOptions{Title: i18n.T("链式代理|对话框"), Width: 520}, func() {
-		ui.Column(c.Key(fmt.Sprint("chains", d.session))).Gap(8).Padding(0, 4, 4, 0).Children(func() {
-			ui.Text(c, i18n.Tf("让流量依次经过几个节点：入口 → … → 落地。每条链路会成为一个同名的代理组，放进「%s」组，也可以作为规则的目标。", profile.ChainGroupName)).
-				FontSize(12).TextColor(t.TextMuted)
-			if len(chains) == 0 {
-				ui.Box(c).Padding(16).Children(func() {
-					ui.Text(c, i18n.T("还没有链路。")).FontSize(13).TextColor(t.TextMuted)
-				})
-			}
-			ui.Scroll(c).MaxHeight(env.DialogMaxHeight(c, 200)).Children(func() {
-				ui.Column(c).Gap(6).Children(func() {
-					for i, ch := range chains {
-						p.chainRow(c, ch, i, chains, px)
-					}
-				})
-			})
-			if d.err != "" {
-				ui.Text(c, d.err).FontSize(12).TextColor(t.Danger).Role(ui.RoleAlert)
-			}
-		})
-	}, func() {
-		add := ui.Button(c, "").Label(i18n.T("新建链路")).Disabled(d.saving)
-		add.Children(func() {
-			k.Icon(c, "plus", 13)
-			ui.Text(c, i18n.T("新建链路")).SingleLine()
-		})
-		if add.Clicked() {
-			p.newChain("", "")
-		}
-		ui.Spacer(c)
-		if ui.PrimaryButton(c, i18n.T("完成")).Clicked() {
-			d.open = false
-		}
-	})
+	env.Dialog(c.Key("chains"), &d.open, o, body, nil)
 }
 
-// chainState says whether a chain is in force in the running config.
-func chainState(ch model.ProxyChain, px model.ProxySnapshot) (active bool, label, color string) {
+// chainBroken reports whether an enabled chain is not in force in the
+// running configuration.
+func chainBroken(ch model.ProxyChain, px model.ProxySnapshot) bool {
 	for _, g := range px.Groups {
-		if g.Name != ch.Name {
-			continue
-		}
-		if len(g.All) == 1 && profile.IsChainClone(g.All[0]) {
-			return true, i18n.T("生效中"), "green"
+		if g.Name == ch.Name && len(g.All) == 1 && profile.IsChainClone(g.All[0]) {
+			return false
 		}
 	}
-	if !ch.Enabled {
-		return false, i18n.T("已停用"), "gray"
-	}
-	return false, i18n.T("未生效"), "accent"
+	return ch.Enabled
 }
 
-// chainRow is one chain of the list.
-func (p *Page) chainRow(c *ui.Context, ch model.ProxyChain, i int, chains []model.ProxyChain, px model.ProxySnapshot) {
-	t := c.Theme()
-	k := p.e.Kit
-	d := &p.chains
-	ui.Row(c.Key("chain:"+ch.ID)).MinHeight(48).Padding(6, 8, 6, 12).Gap(10).AlignItems(ui.Center).Radius(8).
-		Background(t.Surface).Border(1, t.Border.Alpha(0.6)).Children(func() {
-		ui.Column(c).Gap(4).Grow(1).Shrink(1).Children(func() {
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, ch.Name).FontSize(13).FontWeight(600).SingleLine().Shrink(1).Tooltip(ch.Name)
-				_, label, color := chainState(ch, px)
-				tag := ui.Box(c).Children(func() { k.Tag(c, label, color) })
-				if label == i18n.T("未生效") {
-					tag.Tooltip(i18n.T("当前配置里缺少某一跳，或链路无效；打开编辑查看原因。"))
+// chainRows is the list: a row for each chain, and the one that adds another.
+func (p *Page) chainRows(c *ui.Context, d *chainsDialog, chains []model.ProxyChain, px model.ProxySnapshot) {
+	env.DialogFields(c, 12, func() {
+		about := env.RowGroupOptions{Note: i18n.Tf("流量依次经过多个节点。每条链路是「%s」组里的一个同名代理组，也可作为规则的目标。", profile.ChainGroupName)}
+		env.RowGroup(c.Key(fmt.Sprint("chains", d.session)), func() {
+			for _, ch := range chains {
+				if !p.e.Undoing(chainUndoKey(ch.ID)) {
+					p.chainRow(c, ch, px)
 				}
-			})
-			path := strings.Join(ch.Hops, " → ")
-			ui.Text(c, path).FontSize(12).TextColor(t.TextMuted).SingleLine().Tooltip(path)
-		})
-		on := ch.Enabled
-		sw := ui.Switch(c.Key("on"), &on).Label(i18n.Tf("启用 %s", ch.Name)).Disabled(d.saving)
-		if sw.Changed() {
-			next := model.CloneProxyChains(chains)
-			next[i].Enabled = on
-			msg := i18n.Tf("已启用「%s」", ch.Name)
-			if !on {
-				msg = i18n.Tf("已停用「%s」", ch.Name)
 			}
-			p.applyChains(next, msg, false)
+			env.RowAction(c, env.Btn{Icon: "plus", Label: i18n.T("新建链路"), Disabled: d.saving, OnClick: func() { p.newChain("", "") }})
+		}, about)
+		env.DialogError(c, d.err, &d.shown)
+	})
+}
+
+// testChain measures the chain name. What it measured shows in its row.
+func (p *Page) testChain(name string) {
+	p.e.Try(testFailed(name), func() error { return p.e.API.TestGroupDelay(name) }, nil)
+}
+
+// chainRow is one chain of the list, which a press on it opens to be edited.
+func (p *Page) chainRow(c *ui.Context, ch model.ProxyChain, px model.ProxySnapshot) {
+	k, d := env.Tokens(c), &p.chains
+	menu := func(m *ui.Menu) {
+		if env.Item(m, i18n.T("测试延迟")).Disabled(!slices.ContainsFunc(px.Groups, func(g model.ProxyGroup) bool { return g.Name == ch.Name })).Chosen() {
+			name := ch.Name
+			p.testChain(name)
 		}
-		if ui.Button(c, i18n.T("编辑")).Disabled(d.saving).Clicked() {
+		if env.DeleteItem(m, i18n.T("删除")).Disabled(d.saving).Chosen() {
+			p.deleteChain(ch)
+		}
+	}
+	row := env.RowOf(c, "chain:"+ch.ID)
+	env.ContextMenu(c, row, menu)
+	row.Children(func() {
+		path := strings.Join(ch.Hops, " → ")
+		// It lies under all of the row: the switch and the menu are beside it, not in it.
+		edit := ui.ButtonBase(c.Key("edit")).Absolute().Top(0).Right(0).Bottom(0).Left(0).ZIndex(-1).
+			Label(ch.Name).Description(path).Cursor(ui.CursorPointer).Disabled(d.saving)
+		pressedRow(c, row, edit)
+		if edit.Clicked() {
 			p.editChain(ch)
+			c.Invalidate()
 		}
-		env.Actions(c, func() {
-			ui.Button(c, "").Label(i18n.Tf("更多 %s", ch.Name)).Tooltip(i18n.T("更多")).Children(func() { k.Icon(c, "more", 14) }).Menu(func(m *ui.Menu) {
-				if m.Item(i18n.T("测试延迟")).Disabled(!slices.ContainsFunc(px.Groups, func(g model.ProxyGroup) bool { return g.Name == ch.Name })).Chosen() {
-					name := ch.Name
-					p.e.Run(func() error { return p.e.API.TestGroupDelay(name) }, "")
+		ui.Column(c.Key("chain")).Gap(2).Grow(1).Shrink(1).Basis(0).MinWidth(0).PassThrough().Children(func() {
+			var cut []string // what is not there in full
+			ui.Row(c).Gap(6).AlignItems(ui.Center).PassThrough().Children(func() {
+				if env.NodeName(c, env.Text(c, env.TextBody, ch.Name)).Shrink(1).MinWidth(0).IgnoreInput(true).Truncated() {
+					cut = append(cut, ch.Name)
 				}
-				if m.Item(i18n.T("删除…")).Danger().Chosen() {
-					p.askDeleteChain(ch, chains)
+				if chainBroken(ch, px) {
+					env.Tag(c, i18n.T("未生效"), "accent").Tooltip(i18n.T("当前配置里缺少某一跳，或链路无效；打开编辑查看原因。"))
 				}
 			})
+			if env.NodeName(c, env.Text(c, env.TextCaption, path)).TextColor(k.Muted).IgnoreInput(true).Truncated() {
+				cut = append(cut, path)
+			}
+			if len(cut) > 0 {
+				edit.Tooltip(strings.Join(cut, "\n"))
+			}
 		})
+		env.Switch(c.Key("on"), env.SwitchRow, env.SwitchOf(ch.Enabled), i18n.Tf("启用 %s", ch.Name), func() {
+			id, on := ch.ID, !ch.Enabled
+			p.applyChains(func(next []model.ProxyChain) []model.ProxyChain {
+				for i := range next {
+					if next[i].ID == id {
+						next[i].Enabled = on
+					}
+				}
+				return next
+			}, false)
+		}).Disabled(d.saving).Shrink(0)
+		moreButton(c, ch.Name, menu).Margin(0, -moreOut, 0, 0)
 	})
 }
 
-func (p *Page) askDeleteChain(ch model.ProxyChain, chains []model.ProxyChain) {
-	p.e.Confirm(i18n.Tf("删除链路「%s」？", ch.Name), i18n.T("正在使用它的代理组会改回之前的选择。被自定义规则使用的链路需先修改规则，或改为停用。"), i18n.T("删除"), true, func() {
-		next := slices.DeleteFunc(model.CloneProxyChains(chains), func(x model.ProxyChain) bool { return x.ID == ch.ID })
-		p.applyChains(next, i18n.T("链路已删除"), false)
+// moreOut is how far the ⋯ of a row reaches into the room at the row's end.
+const moreOut = 8
+
+// moreButton is the ⋯ at the end of the row called name.
+func moreButton(c *ui.Context, name string, menu func(m *ui.Menu)) ui.Element {
+	b := env.Button(c.Key("more"), env.Btn{Kind: env.Plain, Icon: "more", IconOnly: true, Label: i18n.Tf("更多 %s", name)})
+	return env.Menu(c, b, menu, env.MenuOptions{End: true}).Shrink(0)
+}
+
+// deleteChain deletes a chain once its notification is gone.
+func (p *Page) deleteChain(ch model.ProxyChain) {
+	id := ch.ID
+	p.e.Undoable(env.Undo{
+		Key:   chainUndoKey(id),
+		Title: i18n.Tf("已删除「%s」", ch.Name),
+		Commit: func() error {
+			next := slices.DeleteFunc(model.CloneProxyChains(p.e.API.ProxyChains()), func(x model.ProxyChain) bool { return x.ID == id })
+			_, err := p.e.API.SetProxyChains(next)
+			return err
+		},
 	})
 }
 
-// applyChains stores the whole list off the UI thread; close leaves the
-// editor (back to the list) when it succeeds.
-func (p *Page) applyChains(next []model.ProxyChain, okMsg string, back bool) {
+// applyChains changes the stored list off the UI thread, after the
+// deletions that wait; back leaves the editor (for the list) when it
+// succeeds.
+func (p *Page) applyChains(change func([]model.ProxyChain) []model.ProxyChain, back bool) {
 	d := &p.chains
-	d.saving, d.err = true, ""
-	var err error
-	p.e.Then(func() error {
-		_, err = p.e.API.SetProxyChains(next)
-		return nil
-	}, func(error) {
-		d.saving = false
+	d.err = ""
+	p.e.FlushUndo()
+	p.e.WithKey(env.KeyWork{Name: "chains", Do: func() error {
+		_, err := p.e.API.SetProxyChains(change(model.CloneProxyChains(p.e.API.ProxyChains())))
+		return err
+	}, Busy: func(on bool) { d.saving = on }, Done: func(err error) {
 		if err != nil {
 			d.err = err.Error()
 			if !d.open {
-				p.e.Toast(err.Error(), true)
+				p.e.Failed(i18n.T("链路没有保存"), err)
 			}
 			return
 		}
 		if back {
 			d.editing = false
 		}
-		if okMsg != "" {
-			p.e.Toast(okMsg, false)
-		}
-	})
+	}})
+}
+
+// chainEditorOptions are the dialog's while d.draft is edited. The arrow leads
+// to the list, and asks before it loses anything; 取消 goes back to where the
+// editor was opened from.
+func (p *Page) chainEditorOptions(d *chainsDialog) env.DialogOptions {
+	o := env.DialogOptions{
+		Title:     i18n.T("新建链路"),
+		OK:        &env.Btn{Label: i18n.T("保存"), Busy: d.saving, Disabled: d.draft.name == "", OnClick: p.saveChain},
+		Enter:     true,
+		Err:       d.err,
+		Unsaved:   !d.draft.equal(d.orig),
+		Layer:     1,
+		Back:      func() { d.editing, d.err, d.bad = false, "", fieldError{} },
+		BackLoses: true,
+	}
+	if d.draft.id != "" {
+		o.Title = i18n.T("编辑链路")
+	}
+	if d.direct {
+		o.OnCancel = func() { d.open = false }
+	}
+	return o
+}
+
+// hopKey names the row of hop i in fieldError.
+func hopKey(i int) string { return fmt.Sprint("hop", i) }
+
+// mendHops takes away what is said to be wrong with a hop once a change to
+// another row has mended it, as of two that were the same.
+func (d *chainsDialog) mendHops() {
+	if d.bad.field == "name" {
+		return
+	}
+	if i, msg := chainDraftError(d.draft.chain()); d.bad != (fieldError{field: hopKey(i), msg: msg}) {
+		d.bad = fieldError{}
+	}
 }
 
 // chainEditor draws the editor of d.draft.
 func (p *Page) chainEditor(c *ui.Context, d *chainsDialog, chains []model.ProxyChain, px model.ProxySnapshot) {
-	t := c.Theme()
-	k := p.e.Kit
 	dr := &d.draft
 	entries, nodes := chainCandidates(px, chains)
 	groups := groupNames(px)
-	title := i18n.T("新建链路")
-	if dr.id != "" {
-		title = i18n.T("编辑链路")
-	}
-	// a hop chosen before but no longer offered (gone with a subscription
-	// update) stays selectable so the user sees it
-	withCur := func(opts []string, cur string) []string {
-		if cur != "" && !slices.Contains(opts, cur) {
-			return append([]string{cur}, opts...)
-		}
-		return opts
-	}
-	env.Dialog(c, &d.open, env.DialogOptions{Title: title, Width: 520}, func() {
-		ui.Scroll(c.Key(fmt.Sprint("chain-edit", d.session))).MaxHeight(env.DialogMaxHeight(c, 150)).Children(func() {
-			ui.Column(c).Gap(10).Padding(0, 4, 4, 0).Children(func() {
-				manualField(c, i18n.T("名称"), func() {
-					in := ui.TextInput(c.Key("name"), &dr.name).Placeholder(i18n.T("例如：家宽中转 · 东京")).
-						Label(i18n.T("链路名称")).FillWidth().ReadOnly(d.saving)
-					if dr.id == "" {
-						in.AutoFocus()
-					}
-					if in.Changed() {
-						d.err = ""
-					}
-				})
-				last := len(dr.hops) - 1
-				for i := range dr.hops {
-					i := i
-					label := i18n.Tf("中间 %d", i)
-					opts := nodes
-					switch i {
-					case 0:
-						label, opts = i18n.T("入口"), entries
-					case last:
-						label = i18n.T("落地")
-					}
-					opts = withCur(opts, dr.hops[i])
-					ui.Row(c.Key(fmt.Sprint("hop", i))).Gap(6).AlignItems(ui.End).FillWidth().Children(func() {
-						ui.Column(c).Grow(1).Shrink(1).Children(func() {
-							manualField(c, label, func() {
-								sel := ui.Select(c.Key("sel"), &dr.hops[i], opts).Label(label).Disabled(d.saving || len(opts) == 0).FillWidth()
-								if sel.Changed() {
-									d.err = ""
-								}
-							})
-						})
-						up := ui.Button(c, "").Label(i18n.Tf("上移 %s", label)).Tooltip(i18n.T("上移")).Disabled(d.saving || i == 0).Children(func() { k.Icon(c, "up", 13) })
-						if up.Clicked() {
-							dr.hops[i-1], dr.hops[i] = dr.hops[i], dr.hops[i-1]
-						}
-						down := ui.Button(c, "").Label(i18n.Tf("下移 %s", label)).Tooltip(i18n.T("下移")).Disabled(d.saving || i == last).Children(func() { k.Icon(c, "down", 13) })
-						if down.Clicked() {
-							dr.hops[i], dr.hops[i+1] = dr.hops[i+1], dr.hops[i]
-						}
-						rm := ui.Button(c, "").Label(i18n.Tf("移除 %s", label)).Tooltip(i18n.T("移除这一跳")).
-							Disabled(d.saving || len(dr.hops) <= model.ProxyChainMinHops).Children(func() { k.Icon(c, "close", 12) })
-						if rm.Clicked() {
-							dr.hops = slices.Delete(dr.hops, i, i+1)
-						}
-					})
-				}
-				if len(dr.hops) < model.ProxyChainMaxHops {
-					add := ui.Button(c, "").Label(i18n.T("添加一跳")).Disabled(d.saving)
-					add.Children(func() {
-						k.Icon(c, "plus", 13)
-						ui.Text(c, i18n.T("添加一跳")).SingleLine()
-					})
-					if add.Clicked() {
-						// before the exit: the new hop is a middle one
-						dr.hops = slices.Insert(dr.hops, len(dr.hops)-1, "")
-					}
-				}
-				ui.Text(c, chainPath(dr.hops)).FontSize(12).TextColor(t.Accent).Tooltip(chainPath(dr.hops))
-				ui.Text(c, i18n.T("入口可以是节点或代理组；中间与落地只能是配置里的节点（订阅提供方的节点需先放进一个代理组，作为入口使用）。会绕回链路自身的代理组不能做入口。")).
-					FontSize(11).TextColor(t.TextMuted)
-				for _, h := range chainHints(dr.hops, px, groups) {
-					ui.Row(c).Gap(6).AlignItems(ui.Start).Children(func() {
-						ui.Box(c).TextColor(t.Warning).Children(func() { k.Icon(c, "warn", 13) })
-						ui.Text(c, h).FontSize(12).TextColor(t.Warning).Shrink(1)
-					})
-				}
-				ui.Checkbox(c, &dr.enabled, i18n.T("启用这条链路")).Disabled(d.saving)
-				if d.err != "" {
-					ui.Text(c, d.err).FontSize(12).TextColor(t.Danger).Role(ui.RoleAlert)
-				}
-			})
+	entryItems, nodeItems := d.hopItems(entries, px, groups), d.hopItems(nodes, px, groups)
+	ui.Column(c.Key(fmt.Sprint("chain-edit", d.session))).Gap(12).Children(func() {
+		env.RowGroup(c.Key("name"), func() {
+			if env.RowInput(c, &dr.name, env.RowInputOptions{Label: i18n.T("名称"), Err: d.bad.of("name")}).Changed() {
+				d.err = ""
+				d.mendHops()
+				c.Invalidate() // it is drawn already
+			}
 		})
-	}, func() {
-		saved := dr.id != "" && slices.ContainsFunc(chains, func(x model.ProxyChain) bool {
-			return x.ID == dr.id && x.Name == strings.TrimSpace(dr.name) && slices.Equal(x.Hops, dr.hops) && x.Enabled == dr.enabled
-		})
-		inForce := saved && slices.ContainsFunc(px.Groups, func(g model.ProxyGroup) bool { return g.Name == dr.name })
-		test := ui.Button(c, i18n.T("测试延迟")).Disabled(d.saving || !inForce)
-		if !inForce {
-			test.Tooltip(i18n.T("保存并生效后才能测试延迟"))
+		var about env.RowGroupOptions
+		if len(p.e.API.ProxyProviders()) > 0 {
+			about.Note = i18n.T("代理集合里的节点不能直接选；先放进一个代理组，再把该组选为入口。")
 		}
-		if test.Clicked() {
-			name := dr.name
-			p.e.Run(func() error { return p.e.API.TestGroupDelay(name) }, "")
-		}
-		if inForce {
-			for _, g := range px.Groups {
-				if g.Name == dr.name && len(g.All) == 1 {
-					pr := px.Proxies[g.All[0]]
-					k.Delay(c, pr.Delay, pr.Testing)
+		env.RowGroup(c.Key("hops"), func() {
+			last := len(dr.hops) - 1
+			var change func() // of the hops, once all their rows are built
+			for i := range dr.hops {
+				label, items := i18n.Tf("中间 %d", i), nodeItems
+				switch i {
+				case 0:
+					label, items = i18n.T("入口"), entryItems
+				case last:
+					label = i18n.T("落地")
+				}
+				if done := p.hopRow(c, d, i, label, items); done != nil {
+					change = done
 				}
 			}
+			if change != nil {
+				change()
+				d.err, d.bad = "", fieldError{}
+				c.Invalidate()
+			}
+			if last+1 < model.ProxyChainMaxHops {
+				env.RowAction(c, env.Btn{Icon: "plus", Label: i18n.T("添加一跳"), OnClick: func() {
+					// before the exit: the new hop is a middle one
+					dr.hops = slices.Insert(dr.hops, len(dr.hops)-1, "")
+					d.err, d.bad = "", fieldError{}
+				}})
+			}
+		}, about)
+		k := env.Tokens(c)
+		if hints := chainHints(dr.hops, px, groups); len(hints) > 0 {
+			ui.Column(c.Key("hints")).Gap(6).PaddingX(16).Children(func() {
+				for _, h := range hints {
+					ui.Row(c).Gap(6).AlignItems(ui.Start).TextColor(k.WarnText).Children(func() {
+						ui.Icon(c, env.Icon("warn")).Size(env.Sizes(c).IconInline, env.Sizes(c).IconInline).Shrink(0)
+						env.Text(c, env.TextCaption, h).Shrink(1)
+					})
+				}
+			})
 		}
-		ui.Spacer(c)
-		if ui.Button(c, i18n.T("返回")).Disabled(d.saving).Clicked() {
-			d.editing, d.err = false, ""
-		}
-		label := i18n.T("保存")
-		if d.saving {
-			label = i18n.T("保存中…")
-		}
-		if ui.PrimaryButton(c, label).Disabled(d.saving).Clicked() {
-			p.saveChain(chains)
-		}
+		env.RowGroup(c.Key("use"), func() {
+			env.RowSwitch(c, i18n.T("启用这条链路"), "", &dr.enabled)
+			p.chainTest(c, d, chains, px)
+		})
 	})
 }
 
-// saveChain checks the draft and stores the list with it.
-func (p *Page) saveChain(chains []model.ProxyChain) {
-	d := &p.chains
-	dr := d.draft
-	ch := model.ProxyChain{ID: dr.id, Name: strings.TrimSpace(dr.name), Hops: append([]string(nil), dr.hops...), Enabled: dr.enabled}
-	if _, err := profile.NormalizeProxyChain(ch); err != nil {
-		d.err = chainDraftError(ch)
-		return
+// hopItems are the choices called names for a hop.
+func (d *chainsDialog) hopItems(names []string, px model.ProxySnapshot, groups map[string]bool) []env.PickItem {
+	items := make([]env.PickItem, len(names))
+	for i, n := range names {
+		it := env.PickItem{Label: n, Code: "–"}
+		if groups[n] {
+			it.Note = i18n.T("代理组|类型")
+		} else {
+			code, known := d.codes[n]
+			if !known {
+				if at, ok := geo.FromName(n); ok {
+					code = at.Country
+				}
+				if d.codes == nil {
+					d.codes = map[string]string{}
+				}
+				d.codes[n] = code
+			}
+			if code != "" {
+				it.Code = code
+			}
+			if pr := px.Proxies[n]; pr.Delay != 0 || pr.Testing {
+				it.Note, it.Tone = env.FmtDelay(pr.Delay, pr.Testing), env.DelayKind(pr.Delay)
+			}
+		}
+		items[i] = it
 	}
-	next := model.CloneProxyChains(chains)
-	if i := slices.IndexFunc(next, func(x model.ProxyChain) bool { return x.ID == ch.ID && ch.ID != "" }); i >= 0 {
-		next[i] = ch
-	} else {
-		next = append(next, ch)
-	}
-	p.applyChains(next, i18n.Tf("链路「%s」已保存", ch.Name), true)
+	return items
 }
 
-// chainDraftError says in the interface's language what is wrong with a
-// draft profile.NormalizeProxyChain refuses.
-func chainDraftError(ch model.ProxyChain) string {
+// hopRow is the row of hop i: its node, which a press on it chooses, and a ⋯
+// that moves and removes it. It returns what the ⋯ was told to do, nil for
+// nothing.
+func (p *Page) hopRow(c *ui.Context, d *chainsDialog, i int, label string, items []env.PickItem) (change func()) {
+	dr := &d.draft
+	picked := dr.hops[i]
+	// a hop chosen before but no longer offered (gone with a subscription
+	// update) stays selectable so the user sees it
+	if picked != "" && !slices.ContainsFunc(items, func(it env.PickItem) bool { return it.Label == picked }) {
+		items = append([]env.PickItem{{Label: picked, Code: "–"}}, items...)
+	}
+	ui.Column(c.Key("hop:" + label)).Children(func() {
+		more := env.Sizes(c).Control
+		row := env.RowChoice(c, env.RowChoiceOptions{
+			Label: label, Value: picked, Empty: i18n.T("选择节点…"), Err: d.bad.of(hopKey(i)), Disabled: len(items) == 0,
+			Pick: &env.PickOptions{Title: i18n.T("选择节点"), Search: i18n.T("搜索节点"), Items: items, Value: &picked},
+		})
+		row.PaddingRight(more + moreOut)
+		if row.Changed() {
+			dr.hops[i], d.err = picked, ""
+			d.mendHops()
+			c.Invalidate()
+		}
+		ui.Row(c.Key("end")).Absolute().Top(0).Right(moreOut).Bottom(0).AlignItems(ui.Center).PassThrough().Children(func() {
+			moreButton(c, label, func(m *ui.Menu) {
+				if env.Item(m, i18n.T("上移")).Disabled(i == 0).Chosen() {
+					change = func() { dr.hops[i-1], dr.hops[i] = dr.hops[i], dr.hops[i-1] }
+				}
+				if env.Item(m, i18n.T("下移")).Disabled(i == len(dr.hops)-1).Chosen() {
+					change = func() { dr.hops[i], dr.hops[i+1] = dr.hops[i+1], dr.hops[i] }
+				}
+				if env.DeleteItem(m, i18n.T("移除")).Disabled(len(dr.hops) <= model.ProxyChainMinHops).Chosen() {
+					change = func() { dr.hops = slices.Delete(dr.hops, i, i+1) }
+				}
+			})
+		})
+	})
+	return change
+}
+
+// chainTest is the row of the editor's latency test, of the chain as it is
+// stored and in force, and what it measured.
+func (p *Page) chainTest(c *ui.Context, d *chainsDialog, chains []model.ProxyChain, px model.ProxySnapshot) {
+	dr := &d.draft
+	saved := dr.id != "" && slices.ContainsFunc(chains, func(x model.ProxyChain) bool {
+		return x.ID == dr.id && x.Name == strings.TrimSpace(dr.name) && slices.Equal(x.Hops, dr.hops) && x.Enabled == dr.enabled
+	})
+	inForce := saved && slices.ContainsFunc(px.Groups, func(g model.ProxyGroup) bool { return g.Name == dr.name })
+	name := dr.name
+	b := env.Btn{Icon: "bolt", Label: i18n.T("测试延迟"), Disabled: !inForce, OnClick: func() {
+		p.testChain(name)
+	}}
+	var r env.RowResult
+	if inForce {
+		for _, g := range px.Groups {
+			if g.Name == name && len(g.All) == 1 {
+				if pr := px.Proxies[g.All[0]]; pr.Testing {
+					b.Busy = true
+				} else if pr.Delay != 0 {
+					r = env.RowResult{Text: env.FmtDelay(pr.Delay, false), Failed: pr.Delay < 0}
+				}
+			}
+		}
+	}
+	if row := env.RowAction(c, b, r); !inForce {
+		row.Tooltip(i18n.T("保存并生效后才能测试延迟"))
+	}
+}
+
+// saveChain checks the draft and stores the list with it.
+func (p *Page) saveChain() {
+	d := &p.chains
+	if d.saving {
+		return
+	}
+	dr := d.draft
+	ch := dr.chain()
+	d.err, d.bad = "", fieldError{}
+	if msg := p.chainNameError(ch); msg != "" {
+		d.bad = fieldError{field: "name", msg: msg}
+		return
+	}
+	if _, err := profile.NormalizeProxyChain(ch); err != nil {
+		if i, msg := chainDraftError(ch); i < 0 {
+			d.err = msg
+		} else {
+			d.bad = fieldError{field: hopKey(i), msg: msg}
+		}
+		return
+	}
+	p.applyChains(func(next []model.ProxyChain) []model.ProxyChain {
+		if i := slices.IndexFunc(next, func(x model.ProxyChain) bool { return x.ID == ch.ID && ch.ID != "" }); i >= 0 {
+			next[i] = ch
+			return next
+		}
+		return append(next, ch)
+	}, true)
+}
+
+// chainNameError says why ch cannot have its name, "" when it can: what
+// profile.NormalizeProxyChain and the service would refuse it for.
+func (p *Page) chainNameError(ch model.ProxyChain) string {
 	switch {
 	case ch.Name == "":
 		return i18n.T("请填写链路名称。")
 	case profile.IsReservedName(ch.Name):
 		return i18n.T("链路名称不能以 LANFLOW- 开头。")
+	case ch.Name == profile.ChainGroupName || ch.Name == profile.ChainGroupAltName:
+		return i18n.Tf("「%s」是链路总组的名字，请换一个名称。", ch.Name)
 	}
+	// a chain's own group is in the configuration under its name: this one's,
+	// and that of one on its way out, which is gone before the list is saved
+	own := false
+	for _, x := range p.e.API.ProxyChains() {
+		if x.Name != ch.Name {
+			continue
+		}
+		if x.ID != ch.ID && !p.e.Undoing(chainUndoKey(x.ID)) {
+			return i18n.Tf("已有名为「%s」的链路，请换一个名称。", ch.Name)
+		}
+		own = true
+	}
+	if _, taken := p.e.API.Proxies().Proxies[ch.Name]; taken && !own {
+		return i18n.Tf("「%s」与当前配置中的节点或代理组重名，请换一个名称。", ch.Name)
+	}
+	return ""
+}
+
+// chainDraftError says in the interface's language what is wrong with the
+// hops of a draft profile.NormalizeProxyChain refuses, and with which: -1 for
+// how many there are.
+func chainDraftError(ch model.ProxyChain) (hop int, msg string) {
 	seen := map[string]bool{}
 	for i, h := range ch.Hops {
 		h = strings.TrimSpace(h)
 		switch {
 		case h == "":
-			return i18n.Tf("第 %d 跳还没有选择。", i+1)
+			return i, i18n.T("还没有选择。")
 		case seen[h]:
-			return i18n.Tf("「%s」在链路里出现了两次。", h)
+			return i, i18n.Tf("「%s」在链路里出现了两次。", h)
 		case h == ch.Name:
-			return i18n.T("链路不能把自己作为一跳。")
+			return i, i18n.T("链路不能把自己作为一跳。")
 		}
 		seen[h] = true
 	}
-	return i18n.Tf("链路需要 %d–%d 跳。", model.ProxyChainMinHops, model.ProxyChainMaxHops)
+	return -1, i18n.Tf("链路需要 %d–%d 跳。", model.ProxyChainMinHops, model.ProxyChainMaxHops)
 }
+
+// hopPad is the room beside the name of a chain's hop, hopGap that beside the
+// arrow from one to the next.
+const hopPad, hopGap = 8, 6
 
 // chainGroupPanel draws an in-force chain's group: the path of its hops
 // and the delay of the whole chain instead of the generated node.
 func (p *Page) chainGroupPanel(c *ui.Context, g model.ProxyGroup, ch model.ProxyChain, px model.ProxySnapshot) {
-	t := c.Theme()
-	k := p.e.Kit
-	ui.Row(c.Key("chain-path")).MinHeight(nodeRowH+4).Padding(2, 8, 2, 12).Gap(10).AlignItems(ui.Center).Children(func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Grow(1).Shrink(1).Children(func() {
+	k := env.Tokens(c)
+	row := ui.Row(c.Key("chain-path")).MinHeight(nodeRowH+4).Padding(2, 8, 2, 12).Gap(10).AlignItems(ui.Center)
+	large := env.TextScale(c) > 1
+	if large {
+		row.Wrap().Justify(ui.End) // the delay goes under the path
+	}
+	// On a phone the whole names come first: the delay goes under them where
+	// there is no room beside them.
+	fold := !large && env.FormOf(c) == env.FormPhone
+	if fold {
+		row.Wrap().Gap(6).Justify(ui.End)
+	}
+	row.Children(func() {
+		path := ui.Row(c).Gap(hopGap).AlignItems(ui.Center).Grow(1).Shrink(1)
+		if large {
+			path.Wrap().GapY(4).BasisPercent(100)
+		}
+		if fold {
+			body, weight := env.TextStyle(c, env.TextBody)
+			caption, _ := env.TextStyle(c, env.TextCaption)
+			names, _ := c.MeasureText(0, ui.Span{Text: strings.Join(ch.Hops, ""), Size: body, Weight: weight})
+			arrow, _ := c.MeasureText(0, ui.Span{Text: "→", Size: caption})
+			n := float32(len(ch.Hops))
+			path.Wrap().GapY(4).Basis(names + n*2*hopPad + (n-1)*(arrow+2*hopGap) + 1)
+		}
+		path.Children(func() {
 			for i, h := range ch.Hops {
 				if i > 0 {
-					ui.Text(c, "→").FontSize(12).TextColor(t.TextMuted)
+					env.Text(c, env.TextCaption, "→").TextColor(k.Muted)
 				}
 				role := i18n.T("中间")
 				switch i {
@@ -534,27 +698,37 @@ func (p *Page) chainGroupPanel(c *ui.Context, g model.ProxyGroup, ch model.Proxy
 				case len(ch.Hops) - 1:
 					role = i18n.T("落地")
 				}
-				ui.Box(c).Padding(2, 8).Radius(6).Background(t.Surface).Border(1, t.Border.Alpha(0.6)).Shrink(1).Children(func() {
-					ui.Text(c, h).FontSize(13).SingleLine().Tooltip(role + " · " + h)
+				ui.Box(c).Padding(2, hopPad).Radius(env.RadiusFull).Background(k.Track).Shrink(1).Children(func() {
+					env.NodeName(c, env.Text(c, env.TextBody, h)).Tooltip(role + " · " + h)
 				})
 			}
 		})
-		if len(g.All) == 1 {
-			clone := g.All[0]
-			pr := px.Proxies[clone]
-			dl := ui.ButtonBase(c.Key("delay")).Label(i18n.Tf("重新测速 %s", g.Name)).Tooltip(i18n.T("测试整条链路的延迟")).
-				Padding(2, 8).Radius(6).MinWidth(48).AlignItems(ui.Center).Justify(ui.End).Cursor(ui.CursorPointer)
-			if dl.Hovered() {
-				dl.Background(t.Accent.Alpha(0.14))
+		tail := func() {
+			if len(g.All) == 1 {
+				clone := g.All[0]
+				pr := px.Proxies[clone]
+				dl := ui.ButtonBase(c.Key("delay")).Label(i18n.Tf("重新测速 %s", g.Name)).Tooltip(i18n.T("测试整条链路的延迟")).
+					Padding(2, 8).Radius(env.RadiusFull).MinWidth(48).AlignItems(ui.Center).Justify(ui.End).Cursor(ui.CursorPointer)
+				if env.FormOf(c) != env.FormDesktop {
+					dl.MinHeight(env.TouchSize)
+				}
+				if dl.Hovered() {
+					dl.Background(k.AccentSoft)
+				}
+				dl.Children(func() { p.e.Kit.Delay(c, pr.Delay, pr.Testing) })
+				if dl.Clicked() {
+					name := g.Name
+					p.testChain(name)
+				}
 			}
-			dl.Children(func() { k.Delay(c, pr.Delay, pr.Testing) })
-			if dl.Clicked() {
-				name := g.Name
-				p.e.Run(func() error { return p.e.API.TestGroupDelay(name) }, "")
+			if env.Button(c, env.Btn{Kind: env.Secondary, OnCard: true, Label: i18n.T("编辑")}).Clicked() {
+				p.editChain(ch)
 			}
 		}
-		if ui.Button(c, i18n.T("编辑")).Clicked() {
-			p.editChain(ch)
+		if fold { // the two stay together
+			ui.Row(c.Key("tail")).Gap(6).AlignItems(ui.Center).Shrink(0).Children(tail)
+		} else {
+			tail()
 		}
 	})
 }
@@ -574,21 +748,21 @@ func (p *Page) nodeChainMenu(m *ui.Menu, g model.ProxyGroup, n string, px model.
 	m.Separator()
 	switch pr := px.Proxies[n]; {
 	case names[n]:
-		if m.Item(i18n.T("以此为入口新建链路…")).Chosen() {
+		if env.Item(m, i18n.T("以此为入口新建链路…")).Chosen() {
 			p.newChain(n, "")
 		}
 	case pr.Provider != "":
 		// dialer-proxy cannot name a provider's node: through its group
 		ok := g.Name != "GLOBAL" && !chainNames[g.Name]
-		if m.Item(i18n.T("以所在代理组为入口新建链路…")).Disabled(!ok).Chosen() {
+		if env.Item(m, i18n.T("以所在代理组为入口新建链路…")).Disabled(!ok).Chosen() {
 			p.newChain(g.Name, "")
 			p.e.Note(env.Note{Level: env.News, Title: i18n.Tf("订阅提供方的节点不能直接做入口，已改用它所在的代理组「%s」", g.Name)})
 		}
 	default:
-		if m.Item(i18n.T("以此为落地新建链路…")).Chosen() {
+		if env.Item(m, i18n.T("以此为落地新建链路…")).Chosen() {
 			p.newChain("", n)
 		}
-		if m.Item(i18n.T("以此为入口新建链路…")).Chosen() {
+		if env.Item(m, i18n.T("以此为入口新建链路…")).Chosen() {
 			p.newChain(n, "")
 		}
 	}

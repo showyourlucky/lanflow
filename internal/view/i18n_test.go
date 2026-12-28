@@ -2,6 +2,8 @@ package view
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,9 +13,9 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"lanflow/internal/app"
+	"lanflow/internal/app/fake"
 	"lanflow/internal/i18n"
 	"lanflow/internal/model"
-	"lanflow/internal/profile"
 	"lanflow/internal/view/env"
 )
 
@@ -28,15 +30,34 @@ func hasCJK(s string) bool {
 	return false
 }
 
-// englishChecker fails the test for any rendered text that still holds
-// Chinese once the fake's data (names, places) is removed.
-type englishChecker struct {
+// chineseChecker fails the test for any rendered text that still holds
+// Chinese once the fake's data (names, places) is removed. In Japanese, Han
+// and punctuation of its texts are none (japaneseHan).
+type chineseChecker struct {
 	t    *testing.T
+	lang string
 	data []string
 	seen map[string]bool
 }
 
-func (c *englishChecker) text(where, s string) {
+// newChineseChecker checks a window in lang. data is let through, and so are the
+// languages' names for themselves, as the language selector has them.
+func newChineseChecker(t *testing.T, lang string, data ...string) *chineseChecker {
+	for _, l := range i18n.Languages {
+		data = append(data, i18n.Autonym(l))
+	}
+	return &chineseChecker{t: t, lang: lang, data: data, seen: map[string]bool{}}
+}
+
+func (c *chineseChecker) chinese(s string) bool {
+	if c.lang != i18n.JA {
+		return hasCJK(s)
+	}
+	own := japaneseHan(c.t)
+	return slices.ContainsFunc(han.FindAllString(s, -1), func(h string) bool { return !own[h] })
+}
+
+func (c *chineseChecker) text(where, s string) {
 	c.t.Helper()
 	clean := s
 	for _, d := range c.data {
@@ -44,13 +65,13 @@ func (c *englishChecker) text(where, s string) {
 			clean = strings.ReplaceAll(clean, d, "")
 		}
 	}
-	if hasCJK(clean) && !c.seen[s] {
+	if c.chinese(clean) && !c.seen[s] {
 		c.seen[s] = true
-		c.t.Errorf("%s: Chinese in English UI: %q", where, s)
+		c.t.Errorf("%s: Chinese in %s: %q", where, c.lang, s)
 	}
 }
 
-func (c *englishChecker) frame(where string, tt *ui.Tester) {
+func (c *chineseChecker) frame(where string, tt *ui.Tester) {
 	c.t.Helper()
 	tt.Frame()
 	for _, s := range tt.Texts() {
@@ -58,7 +79,7 @@ func (c *englishChecker) frame(where string, tt *ui.Tester) {
 	}
 }
 
-func (c *englishChecker) menu(where string, items []*mygo.MenuItem) {
+func (c *chineseChecker) menu(where string, items []*mygo.MenuItem) {
 	c.t.Helper()
 	for _, it := range items {
 		c.text(where, it.Label)
@@ -67,17 +88,22 @@ func (c *englishChecker) menu(where string, items []*mygo.MenuItem) {
 	}
 }
 
-// TestEnglishUIHasNoChinese renders every page, the settings tabs and the
-// dialogs the fake backend can show in English and fails on any Chinese
-// left in the chrome (docs/design.md §5.8 语言). Names the fake fabricates
-// (nodes, groups, subscriptions, places) are data and are ignored.
-func TestEnglishUIHasNoChinese(t *testing.T) {
-	i18n.SetLang(i18n.EN)
+// TestTranslatedUIHasNoChinese renders every page, the settings tabs and the
+// dialogs the fake backend can show in each language but Chinese and fails on
+// any Chinese left in the chrome (docs/design.md §5.8 语言). Names the fake
+// fabricates (nodes, groups, subscriptions, places) are data and are ignored.
+func TestTranslatedUIHasNoChinese(t *testing.T) {
+	for _, lang := range translations {
+		t.Run(lang, func(t *testing.T) { uiHasNoChinese(t, lang) })
+	}
+}
+
+func uiHasNoChinese(t *testing.T, lang string) {
+	i18n.SetLang(lang)
 	t.Cleanup(func() { i18n.SetLang(i18n.ZH) })
 	api, s, _ := newTest(t)
-	tt := ui.NewTester(s.View, 1180, 900)
-	// The language selector names Chinese in Chinese, by design.
-	c := &englishChecker{t: t, data: append(api.DataStrings(), i18n.Autonym(i18n.ZH)), seen: map[string]bool{}}
+	tt := newSketchTester(t, s.View, 1180, 900)
+	c := newChineseChecker(t, lang, api.DataStrings()...)
 	tt.SetTitleBar(ui.TitleBar{Height: 52})
 
 	// Pages, with the core running.
@@ -116,7 +142,7 @@ func TestEnglishUIHasNoChinese(t *testing.T) {
 	c.frame("system proxy toast", tt)
 
 	// Settings tabs and the dialogs behind them.
-	for _, tab := range []string{"general", "proxy", "dns", "sniffer", "override", "kernel", "sync"} {
+	for _, tab := range []string{"general", "theme", "proxy", "dns", "sniffer", "override", "kernel", "sync", "about"} {
 		s.navigate(env.Settings, tab)
 		c.frame("settings "+tab, tt)
 	}
@@ -130,7 +156,7 @@ func TestEnglishUIHasNoChinese(t *testing.T) {
 	click(t, tt, i18n.T("关闭"))
 	s.navigate(env.Settings, "general")
 	tt.Frame()
-	click(t, tt, i18n.T("导出…"))
+	clickScrolled(t, tt, i18n.T("导出…"))
 	c.frame("export dialog", tt)
 	click(t, tt, i18n.T("取消"))
 	s.navigate(env.Settings, "tun")
@@ -166,25 +192,36 @@ func TestEnglishUIHasNoChinese(t *testing.T) {
 	click(t, tt, i18n.T("取消"))
 	tt.Frame()
 	click(t, tt, i18n.Tf("更多 %s", "备用机场"))
-	if err := tt.ChooseMenuItem(i18n.T("删除…")); err != nil {
+	if err := tt.ChooseMenuItem(i18n.T("删除")); err != nil {
 		t.Fatal(err)
 	}
-	c.frame("delete confirmation", tt)
-	click(t, tt, i18n.T("取消"))
+	settleToast(tt)
+	c.frame("subscription deleted", tt)
+	click(t, tt, i18n.T("撤销|删除"))
 	tt.Frame()
 	click(t, tt, i18n.Tf("更多 %s", "备用机场"))
 	if err := tt.ChooseMenuItem(i18n.T("使用此订阅")); err != nil {
 		t.Fatal(err)
 	}
 	c.frame("invalid config dialog", tt)
-	click(t, tt, i18n.T("好"))
+	click(t, tt, i18n.T("关闭"))
 
-	// The aggregate subscription editor: both modes, the preview and the
-	// dialogs. The generated group and node names are profile data.
-	for _, m := range profile.AggregateModules {
-		c.data = append(c.data, m.Name())
+	// What a failed import says.
+	for _, link := range []string{"https://example.com/fail", "example.com"} {
+		s.navigate(env.Subs, "import-url:"+link)
+		tt.Frame()
+		pressDialog(t, tt, i18n.T("导入"))
+		pass(tt, time.Second)
+		c.frame("import of "+link, tt)
+		if !importOpen(tt) {
+			t.Fatalf("the import of %s did not fail: %q", link, tt.Texts())
+		}
+		click(t, tt, i18n.T("取消"))
+		settleToast(tt)
 	}
-	tt.Advance(time.Minute) // the toast of the step above, over the editor's footer
+	// The aggregate subscription editor: both modes, the preview and the
+	// dialogs. A new one's generated groups are in English.
+	pass(tt, time.Minute) // the toast of the step above, over the editor's footer
 	tt.Frame()
 	click(t, tt, i18n.T("导入"))
 	if err := tt.ChooseMenuItem(i18n.T("新建聚合订阅…")); err != nil {
@@ -195,24 +232,18 @@ func TestEnglishUIHasNoChinese(t *testing.T) {
 	click(t, tt, i18n.T("我的模板"))
 	c.frame("aggregate my templates", tt)
 	click(t, tt, i18n.T("关闭"))
-	for range 30 { // the dialog's exit
-		tt.Frame()
-	}
+	settleToast(tt) // the dialog's exit
 	click(t, tt, i18n.T("保存为模板"))
 	c.frame("aggregate save template", tt)
 	click(t, tt, i18n.T("取消"))
-	for range 30 {
-		tt.Frame()
-	}
+	settleToast(tt)
 	click(t, tt, i18n.T("高级模式"))
 	c.frame("aggregate editor (advanced)", tt)
 	for _, dlg := range []string{"自动处理", "批量编辑"} {
 		click(t, tt, i18n.T(dlg))
 		c.frame("aggregate "+dlg, tt)
 		click(t, tt, i18n.T("取消"))
-		for range 30 {
-			tt.Frame()
-		}
+		settleToast(tt)
 	}
 	click(t, tt, i18n.T("生成配置"))
 	c.frame("aggregate preview (empty source)", tt)
@@ -228,7 +259,7 @@ func TestEnglishUIHasNoChinese(t *testing.T) {
 	c.frame("rule form", tt)
 	click(t, tt, i18n.T("取消"))
 	tt.Frame()
-	click(t, tt, i18n.T("测试…"))
+	click(t, tt, i18n.T("测试地址"))
 	c.frame("rule test dialog", tt)
 
 	// Connections: the detail panel.
@@ -237,13 +268,56 @@ func TestEnglishUIHasNoChinese(t *testing.T) {
 	click(t, tt, "www.google.com:443")
 	c.frame("connection detail", tt)
 
-	// 检测: the leak results with their fix link, and the IP 纯净度 tab.
+	// 检测: before a check, then each state with every line opened.
 	s.navigate(env.Probe, "")
 	tt.Frame()
-	click(t, tt, i18n.T("开始检查"))
-	c.frame("leak check results", tt)
-	click(t, tt, i18n.T("IP 纯净度"))
-	c.frame("probe IP tab", tt)
+	c.frame("probe", tt)
+	c.data = append(c.data, "只能看到自制剧", "网络已变化，请重新检测", "另一个 TUN（utun4）正在接管本机流量。请先关闭那个软件的 TUN 再检测。", "由另一个 TUN 接管，未判断") // the sample's; the service's texts have their English
+	for _, state := range []fake.ProbeSample{fake.ProbeInProgress, fake.ProbeOneAddress, fake.ProbeTwoAddresses, fake.ProbeSourcesFailed, fake.ProbeMixed, fake.ProbeStale, fake.ProbeLeakNotice, fake.ProbeListsPending} {
+		api.ShowProbe("东京 03", state)
+		// The sample's WebRTC advice is shorter than the service's, whose
+		// texts have their English.
+		for _, it := range api.LeakCheck().Items {
+			if it.Name == model.LeakItemWebRTC {
+				c.data = append(c.data, it.Detail)
+			}
+		}
+		tt.Frame()
+		for _, a := range tt.AccessAll() {
+			if a.Role == ui.RoleDisclosure && !a.Expanded {
+				_ = tt.Click(a.Name)
+			}
+		}
+		untilStill(tt, 30, func() {
+			pass(tt, time.Second)
+			tt.Frame()
+		})
+		c.frame(fmt.Sprintf("probe state %d", state), tt)
+	}
+	click(t, tt, i18n.T("更多"))
+	for _, item := range tt.Menu() {
+		c.text("probe report menu", item)
+	}
+	tt.CloseMenu()
+	tt.Frame()
+	for _, m := range []moreSample{
+		allOn(fake.StabilityInProgress, fake.HistoryEmpty), allOn(fake.StabilityChanged, fake.HistoryChanged),
+		{on: true, probe: fake.ProbeTwoAddresses, reach: fake.ReachNoExit, stability: fake.StabilityFailed, history: fake.HistoryTwoNetworks},
+		{on: true, probe: fake.ProbeOneAddress, reach: fake.ReachInProgress, stability: fake.StabilityStopped, history: fake.HistoryFamilies, lists: listsOld},
+		{on: true, stability: fake.StabilityOneFailed, history: fake.HistorySteady, lists: listsNever},
+	} {
+		m.show(t, api, s)
+		untilStill(tt, 30, func() {
+			pass(tt, time.Second)
+			tt.Frame()
+		})
+		c.frame(fmt.Sprintf("probe more %+v", m), tt)
+		openCheckSettings(t, s, tt)
+		c.frame(fmt.Sprintf("check settings %+v", m), tt)
+		click(t, tt, i18n.T("关闭"))
+		tt.Frame()
+		s.env.API = api
+	}
 
 	// Network: the DNS tab and the add-site dialog on 连通性.
 	s.navigate(env.Net, "")
@@ -271,25 +345,29 @@ func TestEnglishUIHasNoChinese(t *testing.T) {
 	s.AskQuit(func() {})
 	c.frame("quit confirmation", tt)
 	click(t, tt, i18n.T("取消"))
-	s.run(func() error { return errors.New(i18n.T("下载订阅失败：%v")) }, "")
+	s.run(func() error {
+		return errors.New(i18n.Tf("下载失败：无法连接到 %s，请检查网络或链接", "a.example"))
+	}, "")
 	c.frame("error toast", tt)
 	click(t, tt, i18n.T("查看详情"))
 	c.frame("error detail", tt)
-	click(t, tt, i18n.T("好"))
+	click(t, tt, i18n.T("关闭"))
 	api.SetPendingRecovery(true)
 	s.recovery = true
 	c.frame("recovery dialog", tt)
-	click(t, tt, i18n.T("恢复为关闭"))
+	answer(t, tt, i18n.T("恢复为关闭"))
 	tt.Frame()
 
 	// Notices and system notifications.
-	var notified []string
-	s.notify = func(title, body string, _ func()) { notified = append(notified, title, body) }
-	s.hiddenOnce, s.hiddenFlag = false, ""
-	s.HiddenToTray()
-	queueNotice(s, app.Notice{Kind: "core-crash", Detail: "exit status 1"})
-	s.systemNotice(app.Notice{Kind: "core-crash", Detail: "exit status 1", System: true})
-	for _, n := range notified {
+	system := spySystem(s.sys)
+	s.hiddenFlag = ""
+	s.Closing(func() {})
+	c.frame("closing the window", tt)
+	answer(t, tt, i18n.T("继续运行"))
+	down := app.NewNotice(app.EvConnDown, i18n.T("连接已中断"), i18n.T("内核意外退出，重新启动失败。"))
+	queueNotice(s, down)
+	s.sys.tell(down)
+	for _, n := range system.told() {
 		c.text("notification", n)
 	}
 	c.frame("core crash toast", tt)
@@ -329,39 +407,42 @@ func TestLanguageSettingAppliesAtOnce(t *testing.T) {
 	if !tt.HasText("语言") || !tt.HasText("简体中文") {
 		t.Fatalf("language row missing: %q", tt.Texts())
 	}
-	set := api.Settings()
-	set.Language = "en"
-	if err := api.SaveSettings(set); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if i18n.Lang() != i18n.EN {
-		t.Fatalf("language not applied: %s", i18n.Lang())
-	}
-	if !tt.HasText("Language") || !tt.HasText("English") || tt.HasText("常规") {
-		t.Fatalf("settings page not in English: %q", tt.Texts())
-	}
-	s.navigate(env.Overview, "")
-	tt.Frame()
-	if !tt.HasText("Overview") || !tt.HasText("Current Exit") {
-		t.Fatalf("overview not in English: %q", tt.Texts())
-	}
-	// The selector names each language in itself.
-	if !tt.HasText("简体中文") {
-		t.Skip("selector only on the settings page")
+	for _, lang := range translations {
+		s.navigate(env.Settings, "general")
+		set := api.Settings()
+		set.Language = lang
+		if err := api.SaveSettings(set); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if i18n.Lang() != lang {
+			t.Fatalf("language not applied: %s, want %s", i18n.Lang(), lang)
+		}
+		// The selector names each language in itself.
+		if !tt.HasText(i18n.In(lang, "语言")) || !tt.HasText(i18n.Autonym(lang)) || tt.HasText("常规") {
+			t.Fatalf("settings page not in %s: %q", lang, tt.Texts())
+		}
+		s.navigate(env.Overview, "")
+		tt.Frame()
+		if !tt.HasText(i18n.In(lang, "概览")) || !tt.HasText(i18n.In(lang, "出口")) || tt.HasText("概览") {
+			t.Fatalf("overview not in %s: %q", lang, tt.Texts())
+		}
 	}
 }
 
-// scrollTo scrolls the panel under text until text is well inside the
-// window (a panel's footer covers its bottom).
+// scrollTo scrolls the panel under text until text is well inside the window
+// and shows whole (a panel's footer covers its bottom, more of it the higher
+// the font's lines are).
 func scrollTo(t *testing.T, tt *ui.Tester, text string) {
 	t.Helper()
+	_, end := windowSize(tt)
 	for range 12 {
 		r, ok := tt.Find(text)
 		if !ok {
 			t.Fatalf("find %q", text)
 		}
-		if r.Y >= 120 && r.Y+r.H <= float32(tt.Image().Bounds().Dy())-120 {
+		whole := slices.ContainsFunc(layoutOf(tt), func(e *laidOut) bool { return e.text == text && r.H >= e.box.H-0.5 })
+		if r.Y >= 120 && r.Y+r.H <= end-120 && whole {
 			return
 		}
 		dy := float32(200)

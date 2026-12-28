@@ -6,6 +6,7 @@
 #   <dest>/mihomo/LICENSE             Mihomo's license (GPL-3.0), as fetched and
 #                                     verified by fetch-core.sh
 #   <dest>/mihomo/SOURCE.txt          where the source of exactly this version is
+#   <dest>/circle-flags/LICENSE       the license (MIT) of the flags in the app
 #   <dest>/geodata/NOTICE.txt         origin and attribution of the geo databases,
 #                                     with the SHA-256 of the files packed
 #   <dest>/go/go/                     the Go distribution's LICENSE and PATENTS
@@ -70,42 +71,15 @@ Mihomo ${MIHOMO_VERSION}
 Lanflow 随包分发 Mihomo ${MIHOMO_VERSION} 的官方发布版，作为独立程序以子进程方式运行，
 未作修改（macOS 打包时可能为它附加 ad hoc 代码签名）。Mihomo 以 GNU 通用公共许可证
 第 3 版（GPL-3.0）发布，许可证全文见同目录的 LICENSE。与该版本完全对应的源代码见上面的
-链接。之后在澜流内安装的其他 Mihomo 版本来自同一仓库，源代码在同名 tag。
+链接。之后在 Lanflow 内安装的其他 Mihomo 版本来自同一仓库，源代码在同名 tag。
 EOF
+
+# --- flags ----------------------------------------------------------------
+mkdir -p "$DEST/circle-flags"
+cp internal/view/env/flags/LICENSE "$DEST/circle-flags/LICENSE"
 
 # --- geodata --------------------------------------------------------------
-{
-  cat <<'EOF'
-Geo databases shipped with Lanflow (the folder geo/)
-
-  geoip.metadb        IP to country and category
-  geosite.dat         domain categories
-  GeoLite2-ASN.mmdb   IP to autonomous system
-
-All three are downloaded, unmodified, from the "latest" release of
-https://github.com/MetaCubeX/meta-rules-dat (GPL-3.0). That repository
-compiles them from the projects named in its README, among them
-Loyalsoldier/geoip, v2fly/domain-list-community and
-Loyalsoldier/domain-list-custom; see there for the full list and the
-license of each source.
-
-GeoLite2-ASN.mmdb, and the MaxMind data that the IP databases build on:
-  This product includes GeoLite2 Data created by MaxMind, available from
-  https://www.maxmind.com.
-
-The map's land outline is made with Natural Earth (public domain),
-https://www.naturalearthdata.com.
-
-SHA-256 of the files packed with this build:
-EOF
-  for f in geoip.metadb geosite.dat GeoLite2-ASN.mmdb; do
-    if [ -f "resources/geo/$f" ]; then
-      printf '  %s  %s\n' "$(sha256 "resources/geo/$f")" "$f"
-    else
-      printf '  (not packed)  %s\n' "$f"
-    fi
-  done
-} > "$DEST/geodata/NOTICE.txt"
+scripts/geo-notice.sh > "$DEST/geodata/NOTICE.txt"
 
 # --- Go ---------------------------------------------------------------------
 # A license file is one of these names, in any case, with any extension.
@@ -181,12 +155,13 @@ Licenses of Lanflow and of what ships with it (${GOOS_T}/${GOARCH_T}).
   lanflow/                 Lanflow itself (MIT)
   mihomo/                  the Mihomo core (GPL-3.0): license text, and where
                            the source of this version is (SOURCE.txt)
+  circle-flags/            the flags (MIT)
   geodata/                 origin and attribution of the geo databases
   go/                      the Go distribution and the Go modules linked into
                            Lanflow and its helper, each under its module path
                            and version
 
-澜流及其随包组件的许可证。Mihomo 内核为 GPL-3.0，许可证全文与对应版本源代码的位置见 mihomo/。
+Lanflow 及其随包组件的许可证。Mihomo 内核为 GPL-3.0，许可证全文与对应版本源代码的位置见 mihomo/。
 EOF
 
 echo "licenses for ${GOOS_T}/${GOARCH_T}: Mihomo ${MIHOMO_VERSION}, ${modules} Go modules -> $DEST"

@@ -754,7 +754,7 @@ func TestAutoSwitchNotifiesOnlyWhenEnabled(t *testing.T) {
 				}
 				return
 			}
-			if len(ns) != 1 || !ns[0].System || !ns[0].NoToast || !strings.Contains(ns[0].Title, "东京 03") {
+			if len(ns) != 1 || !ns[0].System || ns[0].Event != EvAutoSwitched || ns[0].Form != FormNone || !strings.Contains(ns[0].Title, "东京 03") {
 				t.Fatalf("应只发一条系统通知：%+v", ns)
 			}
 		})
@@ -4496,7 +4496,7 @@ func TestAutoSwitchSuppressesPrematureFixedFallbackToast(t *testing.T) {
 		waitAutoRunIdle(t, h.s, "自动选择")
 
 		ns := h.s.TakeNotices()
-		if len(ns) != 1 || ns[0].Kind != "toast" || ns[0].System || !strings.Contains(ns[0].Title, "自动选择") {
+		if len(ns) != 1 || ns[0].Event != EvFixedSwitched || ns[0].System || !strings.Contains(ns[0].Title, "自动选择") {
 			t.Fatalf("备用节点全部失败无法自愈时应兜底补发 1 条回退警告 Toast，实际：%+v", ns)
 		}
 	})

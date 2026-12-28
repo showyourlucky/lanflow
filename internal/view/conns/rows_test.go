@@ -1,15 +1,22 @@
 package conns
 
 import (
+	"errors"
+	"io/fs"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"lanflow/internal/app"
 	"lanflow/internal/app/fake"
 	"lanflow/internal/i18n"
 	"lanflow/internal/model"
+	"lanflow/internal/view/env"
+	"lanflow/internal/view/env/envtest"
 )
 
 // TestIsIP: only addresses are IPs; names made of hex letters are names.
@@ -72,7 +79,7 @@ func ids(rows []model.Connection) string {
 func TestSortRows(t *testing.T) {
 	t0 := time.Now().Add(-time.Hour)
 	rows := []model.Connection{
-		{ID: "a", Host: "b.com", Process: "x", Rule: "DomainSuffix", Chains: []string{"n2", "g"}, DownSpeed: 5, UpSpeed: 1, Download: 10, Start: t0},
+		{ID: "a", Host: "b.com", Process: "x", Rule: "DomainSuffix", Chains: []string{"g", "n2"}, DownSpeed: 5, UpSpeed: 1, Download: 10, Start: t0},
 		{ID: "b", Host: "a.com", Process: "z", Rule: "Match", Chains: []string{"n1"}, DownSpeed: 5, UpSpeed: 3, Download: 30, Start: t0.Add(time.Minute)},
 		{ID: "c", Host: "c.com", Process: "y", Rule: "GeoIP", Chains: nil, DownSpeed: 9, UpSpeed: 2, Download: 20, Start: t0.Add(time.Minute)},
 		{ID: "d", Host: "d.com", Process: "w", Rule: "", DownSpeed: 0, UpSpeed: 0, Download: 0, Start: t0.Add(-time.Minute), ClosedAt: t0.Add(4 * time.Minute)},
@@ -84,8 +91,8 @@ func TestSortRows(t *testing.T) {
 	}{
 		{"host", false, "bacd"}, {"host", true, "dcab"},
 		{"process", false, "dacb"},
-		{"rule", false, "acbd"},  // DOMAIN-SUFFIX, GEO-IP, MATCH, —
-		{"chain", false, "bacd"}, // n1, n2 › g, then none: newest first
+		{"rule", false, "acbd"},  // DOMAIN-SUFFIX, GEOIP, MATCH, —
+		{"chain", false, "bacd"}, // n1, n2 (through g), then none: newest first
 		{"down", true, "cbad"},   // a and b are equal: b is newer
 		{"down", false, "dbac"},
 		{"up", true, "bcad"},
@@ -167,16 +174,10 @@ func TestPausedDropsConnTopic(t *testing.T) {
 	}
 }
 
-// TestPluralActiveConnections: English says "1 active connection".
-func TestPluralActiveConnections(t *testing.T) {
+// TestPluralConnections: English says "1 connection".
+func TestPluralConnections(t *testing.T) {
 	t.Cleanup(func() { i18n.SetLang(i18n.ZH) })
 	i18n.SetLang(i18n.EN)
-	if got := i18n.Tn(1, "%d 个活动连接", 1); got != "1 active connection" {
-		t.Errorf("one: %q", got)
-	}
-	if got := i18n.Tn(2, "%d 个活动连接", 2); got != "2 active connections" {
-		t.Errorf("two: %q", got)
-	}
 	if got := i18n.Tn(1, "断开全部 %d 个连接？", 1); got != "Close the 1 connection?" {
 		t.Errorf("close one: %q", got)
 	}
@@ -184,7 +185,53 @@ func TestPluralActiveConnections(t *testing.T) {
 		t.Errorf("topoStats: %q", got)
 	}
 	i18n.SetLang(i18n.ZH)
-	if got := i18n.Tn(1, "%d 个活动连接", 1); got != "1 个活动连接" {
+	if got := i18n.Tn(1, "断开全部 %d 个连接？", 1); got != "断开全部 1 个连接？" {
 		t.Errorf("Chinese: %q", got)
+	}
+}
+
+// TestRuleTypeSearch: a rule is found by the core's spelling and by the one
+// shown.
+func TestRuleTypeSearch(t *testing.T) {
+	for _, c := range []struct {
+		rule  string
+		words []string
+	}{
+		{"GeoSite", []string{"GeoSite", "geosite", "GEOSITE youtube"}},
+		{"DomainSuffix", []string{"DomainSuffix", "DOMAIN-SUFFIX youtube"}},
+		{"IPCIDR", []string{"IPCIDR", "ip-cidr"}},
+	} {
+		h := strings.ToLower(haystack(model.Connection{Rule: c.rule, RulePayload: "youtube"}))
+		for _, w := range c.words {
+			if !strings.Contains(h, strings.ToLower(w)) {
+				t.Errorf("%s: %q not found in %q", c.rule, w, h)
+			}
+		}
+	}
+}
+
+func TestCSVSaved(t *testing.T) {
+	f := fake.NewInstant()
+	e, _ := testEnv(f)
+	rows := f.Connections()
+	last := rows[len(rows)-1]
+	envtest.CheckExport(t, e, envtest.ExportCheck{Name: "lanflow-connections.csv", Has: []string{"\ufeffID,Host,", rows[0].ID + ",", last.ID + ","},
+		Run:  func() { New(e).saveCSV(rows) },
+		Note: func(string) string { return i18n.Tn(len(rows), "已导出 %d 条连接", len(rows)) }})
+}
+
+// A CSV that is not written says first that the export failed.
+func TestCSVNotSaved(t *testing.T) {
+	f := fake.NewInstant()
+	e, _ := testEnv(f)
+	path := filepath.Join(t.TempDir(), "no", "x.csv")
+	e.SaveDialog = func(mygo.SaveDialogOptions) (string, error) { return path, nil }
+	var err error
+	e.RunThen = func(job func() error, done func(error)) { err = job(); done(err) }
+	var said env.Note
+	e.Notify = func(n env.Note) { said = n }
+	New(e).saveCSV(f.Connections())
+	if !errors.Is(err, fs.ErrNotExist) || said.Title != "文件没有导出" || !strings.HasPrefix(said.Detail, "导出失败：open ") {
+		t.Errorf("%v, said %+v", err, said)
 	}
 }

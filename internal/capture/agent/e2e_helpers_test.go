@@ -32,6 +32,7 @@ import (
 	"lanflow/internal/capture/ca"
 	"lanflow/internal/controller"
 	"lanflow/internal/model"
+	"lanflow/internal/netx/netxtest"
 	"lanflow/internal/profile"
 )
 
@@ -210,15 +211,6 @@ func mihomoBin(t *testing.T) string {
 	return p
 }
 
-func freePort(t *testing.T) int {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port
-}
-
 type kernel struct {
 	t     *testing.T
 	bin   string
@@ -258,6 +250,10 @@ func startKernel(t *testing.T, cfg []byte, mixed int, host string) *kernel {
 		t.Fatal(err)
 	}
 	k.cmd = exec.Command(bin, "-d", dir, "-f", f, "-ext-ctl-unix", k.sock)
+	// The upstreams are on loopback here, so a connection of the agent may come
+	// from the port that one of the kernel has to another of them, and the kernel
+	// would take it for its own and reject it.
+	k.cmd.Env = append(os.Environ(), "DISABLE_LOOPBACK_DETECTOR=1")
 	k.cmd.Stdout = logWriter{k.logMu, k.log}
 	k.cmd.Stderr = logWriter{k.logMu, k.log}
 	if err := k.cmd.Start(); err != nil {
@@ -460,7 +456,7 @@ func newRig(t *testing.T, o rigOpts) *rig {
 		o.apps[i].Pass = randHex(16)
 		sels = append(sels, Selector{User: o.apps[i].User, Pass: o.apps[i].Pass, Kind: "app", Name: fmt.Sprintf("app%d", i), Outbound: o.apps[i].Outbound})
 	}
-	upPort := freePort(t)
+	upPort := netxtest.FreePort(t)
 	upPass := randHex(16)
 	ctrlDir, _ := os.MkdirTemp("", "lfspill")
 	t.Cleanup(func() { os.RemoveAll(ctrlDir) })
@@ -474,7 +470,7 @@ func newRig(t *testing.T, o rigOpts) *rig {
 	t.Cleanup(a.Close)
 	r.agent = a
 
-	r.mixed = freePort(t)
+	r.mixed = netxtest.FreePort(t)
 	hosts := "hosts:\n"
 	names := append([]string{"sel.test", "other.test", "bad.test", "ech.test", "public.test", "app.test", "raw.test", "lan.test"}, o.hostnames...)
 	for _, n := range names {
@@ -509,10 +505,12 @@ func newRig(t *testing.T, o rigOpts) *rig {
 
 func (r *rig) outbound() string { return r.in.Capture.Domain.Outbound }
 
-// compose returns the config with or without the capture layer.
+// compose returns the config with or without the capture layer, as the
+// service composes it for the core (SkipLines).
 func (r *rig) compose(capture bool) []byte {
 	r.t.Helper()
 	in := r.in
+	in.SkipLines = true
 	if !capture {
 		in.Capture = profile.Capture{}
 	}

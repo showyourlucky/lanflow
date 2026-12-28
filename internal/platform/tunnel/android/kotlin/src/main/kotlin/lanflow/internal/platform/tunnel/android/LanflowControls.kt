@@ -1,16 +1,19 @@
 package lanflow.internal.platform.tunnel.android
 
+import android.app.Activity
+import android.app.Application
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
-import android.net.VpnService
+import android.content.res.Resources
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.widget.RemoteViews
 import dev.mygo.HostImpl
@@ -36,6 +39,9 @@ internal object LanflowControls {
     private const val KEY_TITLE = "title"
     private const val KEY_TOGGLE_LABEL = "toggle_label"
     private const val KEY_IDLE_HINT = "idle_hint"
+
+    /** How long after a click the app may take to come to the screen. */
+    private const val OPEN_WAIT_MS = 60_000L
 
     private val lock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -65,8 +71,34 @@ internal object LanflowControls {
         commandChannel.trySend(action)
     }
 
+    /** Whether a start would lack the user's permission; for a click that starts the VPN. */
     fun needsVpnPermission(context: Context): Boolean {
-        return runCatching { VpnService.prepare(context) != null }.getOrDefault(false)
+        return runCatching { !VpnPermission.ready(context) }.getOrDefault(false)
+    }
+
+    private var waiting: WindowWatch? = null
+
+    /**
+     * Marks that the user clicked to connect and the VPN has yet to be
+     * allowed: "connect" goes to Go as the app comes to the screen, where the
+     * system can ask. The caller opens the app; when it does not come up
+     * soon, that click is over.
+     */
+    fun connectOnceOpen(context: Context) {
+        val app = context.applicationContext as? Application ?: return
+        mainHandler.post {
+            waiting?.let { app.unregisterActivityLifecycleCallbacks(it) }
+            val until = SystemClock.elapsedRealtime() + OPEN_WAIT_MS
+            val watch = object : WindowWatch() {
+                override fun onActivityResumed(a: Activity) {
+                    app.unregisterActivityLifecycleCallbacks(this)
+                    if (waiting === this) waiting = null
+                    if (SystemClock.elapsedRealtime() < until) commandChannel.trySend("connect")
+                }
+            }
+            waiting = watch
+            app.registerActivityLifecycleCallbacks(watch)
+        }
     }
 
     fun launchAppIntent(context: Context): Intent? {
@@ -87,8 +119,8 @@ internal object LanflowControls {
 
     /**
      * Executes a control action ("toggle", "start", "stop", "cycle_mode", "refresh_status")
-     * from a widget or Quick Settings tile. Returns true if the caller needed to
-     * open the app for first-time VPN permission.
+     * from a widget. A start that lacks the user's permission for the VPN only
+     * opens the app, which asks for it; returns true then.
      */
     fun requestAction(context: Context, action: String): Boolean {
         val appCtx = context.applicationContext
@@ -110,17 +142,16 @@ internal object LanflowControls {
         }
 
         if (resolved == "start" && needsVpnPermission(appCtx)) {
-            commandChannel.trySend("start")
+            connectOnceOpen(appCtx)
             launchAppIntent(appCtx)?.let { runCatching { appCtx.startActivity(it) } }
             return true
         }
 
         if (resolved == "start") {
-            val isZh = appCtx.resources.configuration.locales[0]?.language?.startsWith("zh") != false
             val next = cur.copy(
                 state = "starting",
-                statusLabel = if (isZh) "正在连接…" else "Connecting…",
-                toggleLabel = if (isZh) "断开 VPN" else "Disconnect VPN",
+                statusLabel = appCtx.getString(R.string.lanflow_widget_status_connecting),
+                toggleLabel = appCtx.getString(R.string.lanflow_widget_disconnect_vpn),
             )
             saveState(appCtx, next)
             refreshExternalUi(appCtx, next, force = true)
@@ -133,13 +164,12 @@ internal object LanflowControls {
     fun onVpnStopped(context: Context) {
         val appCtx = context.applicationContext
         val cur = currentState(appCtx)
-        val isZh = appCtx.resources.configuration.locales[0]?.language?.startsWith("zh") != false
         val next = cur.copy(
             state = "stopped",
-            statusLabel = if (isZh) "未连接" else "Disconnected",
+            statusLabel = appCtx.getString(R.string.lanflow_widget_default_status),
             upSpeed = "0 B/s",
             downSpeed = "0 B/s",
-            toggleLabel = if (isZh) "连接 VPN" else "Connect VPN",
+            toggleLabel = appCtx.getString(R.string.lanflow_widget_connect_vpn),
         )
         saveState(appCtx, next)
         refreshExternalUi(appCtx, next, force = true)
@@ -173,7 +203,7 @@ internal object LanflowControls {
         val defaultStatus = appCtx.getString(R.string.lanflow_widget_default_status)
         val defaultMode = appCtx.getString(R.string.lanflow_widget_default_mode)
         val defaultHint = appCtx.getString(R.string.lanflow_widget_default_node)
-        val isZh = appCtx.resources.configuration.locales[0]?.language?.startsWith("zh") != false
+        val defaultToggle = appCtx.getString(R.string.lanflow_widget_connect_vpn)
         val st = WidgetState(
             state = sp.getString(KEY_STATE, "stopped") ?: "stopped",
             statusLabel = sp.getString(KEY_STATUS_LABEL, defaultStatus) ?: defaultStatus,
@@ -184,8 +214,7 @@ internal object LanflowControls {
             downSpeed = sp.getString(KEY_DOWN, "0 B/s") ?: "0 B/s",
             appearance = sp.getString(KEY_APPEARANCE, "system") ?: "system",
             title = sp.getString(KEY_TITLE, defaultTitle) ?: defaultTitle,
-            toggleLabel = sp.getString(KEY_TOGGLE_LABEL, if (isZh) "连接 VPN" else "Connect VPN")
-                ?: if (isZh) "连接 VPN" else "Connect VPN",
+            toggleLabel = sp.getString(KEY_TOGGLE_LABEL, defaultToggle) ?: defaultToggle,
             idleHint = sp.getString(KEY_IDLE_HINT, defaultHint) ?: defaultHint,
         )
         synchronized(lock) { cachedState = st }
@@ -194,10 +223,9 @@ internal object LanflowControls {
 
     private fun reconcileWithService(context: Context, st: WidgetState): WidgetState {
         if (LanflowVpnService.isRunning() && st.state == "stopped") {
-            val isZh = context.resources.configuration.locales[0]?.language?.startsWith("zh") != false
             return st.copy(
                 state = "running",
-                statusLabel = if (isZh) "已连接" else "Connected",
+                statusLabel = context.getString(R.string.lanflow_widget_status_connected),
             )
         }
         return st
@@ -266,6 +294,19 @@ internal object LanflowControls {
         val cfg = Configuration(context.resources.configuration)
         cfg.uiMode = (cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or nightFlag
         return context.createConfigurationContext(cfg)
+    }
+
+    /**
+     * The appearance a widget update draws. Following the system on Android
+     * 10 and 11, whose RemoteViews cannot carry both looks for every color,
+     * it is the system's of this moment, "light" or "dark": the whole
+     * widget then keeps one look until the next update.
+     */
+    fun widgetAppearance(appearance: String): String {
+        if (appearance == "light" || appearance == "dark" || Build.VERSION.SDK_INT >= 31) return appearance
+        // Not the app's resources: MyGo gives them the look chosen in the app.
+        val night = Resources.getSystem().configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        return if (night == Configuration.UI_MODE_NIGHT_YES) "dark" else "light"
     }
 
     /** Picks a system-adaptive or forced light/dark drawable resource ID. */

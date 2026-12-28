@@ -2,6 +2,7 @@ package env
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"lanflow/internal/i18n"
@@ -97,15 +98,6 @@ func FmtDuration(d time.Duration) string {
 	return fmt.Sprintf("%d:%02d", m, sec)
 }
 
-// FmtUptime formats "2 小时 13 分" / "5 分钟".
-func FmtUptime(d time.Duration) string {
-	h, m := int(d.Hours()), int(d.Minutes())%60
-	if h > 0 {
-		return i18n.Tf("%d 小时 %d 分", h, m)
-	}
-	return i18n.Tf("%d 分钟", m)
-}
-
 // FmtAgo formats a past time: "刚刚", "5 分钟前", "今天 10:21", "昨天", "2026-11-01"; "—" for zero.
 func FmtAgo(t time.Time) string {
 	if t.IsZero() {
@@ -128,10 +120,16 @@ func FmtAgo(t time.Time) string {
 }
 
 // FmtDate formats a date in the language shown: "2026-11-01" in Chinese,
-// "Nov 1, 2026" in English.
+// "Nov 1, 2026" in English, "2026/11/01" in Japanese, "2026. 11. 1." in
+// Korean.
 func FmtDate(t time.Time) string {
-	if i18n.Lang() == i18n.EN {
+	switch i18n.Lang() {
+	case i18n.EN:
 		return t.Format("Jan 2, 2006")
+	case i18n.JA:
+		return t.Format("2006/01/02")
+	case i18n.KO:
+		return t.Format("2006. 1. 2.")
 	}
 	return t.Format("2006-01-02")
 }
@@ -186,6 +184,18 @@ func GroupTypeName(t model.GroupType) string {
 	default:
 		return string(t)
 	}
+}
+
+// ProtoName is how a node's type is written: the core says Vmess and Vless,
+// and a configuration has them in small letters. The model's own value stays.
+func ProtoName(typ string) string {
+	switch strings.ToLower(typ) {
+	case "vmess":
+		return "VMess"
+	case "vless":
+		return "VLESS"
+	}
+	return typ
 }
 
 // sameDay reports whether a and b fall on the same calendar day, so that

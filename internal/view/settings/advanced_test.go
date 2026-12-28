@@ -3,11 +3,13 @@ package settings
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
 	"lanflow/internal/app/fake"
 	"lanflow/internal/model"
+	"lanflow/internal/view/env"
 )
 
 func TestAdvancedFormRoundTrip(t *testing.T) {
@@ -60,9 +62,11 @@ func TestAdvancedFormValidation(t *testing.T) {
 func TestAdvancedTabApplies(t *testing.T) {
 	f := fake.NewInstant()
 	e, r := testEnv(f)
+	var notes []env.Note
+	e.Notify = func(n env.Note) { notes = append(notes, n) }
 	p := New(e)
-	// Two columns (≥1100 pt) keep every control of the tab within reach.
-	tt := ui.NewTester(p.View, 1400, 900)
+	// Tall enough for every control of the tab to be within reach.
+	tt := ui.NewTester(p.View, 1000, 4000)
 	if err := tt.Click("高级"); err != nil {
 		t.Fatal(err)
 	}
@@ -85,8 +89,8 @@ func TestAdvancedTabApplies(t *testing.T) {
 	if err := tt.Click("应用"); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.toasts) == 0 || !strings.Contains(r.toasts[len(r.toasts)-1], "不能与代理端口 7890 相同") {
-		t.Fatalf("invalid port should toast: %q", r.toasts)
+	if len(notes) != 1 || notes[0].Title != "高级设置没有保存" || !strings.Contains(notes[0].Detail, "不能与代理端口 7890 相同") || notes[0].Raw != "" {
+		t.Fatalf("invalid port should be told: %+v", notes)
 	}
 	if f.Settings().Advanced.UnifiedDelay || p.adv.httpPort != "7890" {
 		t.Fatal("nothing may be saved while the form is invalid, and the input stays")
@@ -105,9 +109,6 @@ func TestAdvancedTabApplies(t *testing.T) {
 	tt.Frame()
 	if p.advDirty() || tt.HasText("有未应用的更改") {
 		t.Fatal("apply bar should go after applying")
-	}
-	if r.toasts[len(r.toasts)-1] != "高级设置已应用" {
-		t.Fatalf("toasts: %q", r.toasts)
 	}
 
 	// 放弃 reverts, switching tabs with edits asks first.
@@ -149,6 +150,7 @@ func TestAllowLANWarnsWithoutAuth(t *testing.T) {
 	if !tt.HasText("没有设置代理认证") {
 		t.Fatalf("warning missing: %q", tt.Texts())
 	}
+	tt.Advance(time.Second) // the banner opens
 	if err := tt.Click("设置认证…"); err != nil {
 		t.Fatal(err)
 	}
@@ -165,5 +167,39 @@ func TestAllowLANWarnsWithoutAuth(t *testing.T) {
 	}
 	if tt.HasText("没有设置代理认证") {
 		t.Fatal("warning should go once authentication is set")
+	}
+}
+
+// lockedAuthAPI shares the proxy with the network and has an authentication
+// that cannot be read.
+type lockedAuthAPI struct{ *fake.Fake }
+
+func (a lockedAuthAPI) Settings() model.Settings {
+	set := a.Fake.Settings()
+	set.AllowLAN, set.Advanced.Authentication = true, nil
+	return set
+}
+
+func (a lockedAuthAPI) Status() model.Status {
+	st := a.Fake.Status()
+	st.AllowLAN, st.AuthLocked = true, true
+	return st
+}
+
+// TestAuthLockedBanner: while the stored authentication cannot be read, both
+// tabs say so, not that every device may use the proxy.
+func TestAuthLockedBanner(t *testing.T) {
+	e, _ := testEnv(fake.NewInstant())
+	e.API = lockedAuthAPI{fake.NewInstant()}
+	tt := ui.NewTester(New(e).View, 1000, 4000)
+	for _, tab := range []string{"代理", "高级"} {
+		if err := tt.Click(tab); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		all := strings.Join(tt.Texts(), "\n")
+		if !strings.Contains(all, "已保存的代理认证读不到") || strings.Contains(all, "同一网络里的任何设备") {
+			t.Errorf("%s: %s", tab, all)
+		}
 	}
 }

@@ -377,6 +377,25 @@ func autoCandidateReqTimeout(cfg model.AutoSwitchSettings) time.Duration {
 }
 
 // autoResponse 区分业务请求失败与本地控制器、探测通道故障。
+// exitClient selects the candidate in the dedicated probe group and returns the local client routed through it.
+func (s *Service) exitClient(ctx context.Context, member string, timeout time.Duration) (*http.Client, error) {
+	ping, cancel := context.WithTimeout(ctx, ctrlTimeout)
+	_, err := s.d.ctrl.Version(ping)
+	cancel()
+	if err != nil {
+		return nil, fmt.Errorf(i18n.T("控制器不可用，暂不判断节点状态：%w"), err)
+	}
+	s.mu.RLock()
+	port := s.state.probePort
+	s.mu.RUnlock()
+	if port == 0 {
+		return nil, errProbePort
+	}
+	if err := s.d.ctrl.SelectProxy(ctx, probeGroup, member); err != nil {
+		return nil, fmt.Errorf(i18n.T("切换探测节点「%s」失败：%v"), member, err)
+	}
+	return s.d.httpVia(port, timeout), nil
+}
 func (s *Service) autoResponse(ctx context.Context, node string, cfg model.AutoSwitchSettings) (int, error) {
 	return s.autoResponseWithTimeout(ctx, node, cfg, 5*time.Second)
 }
@@ -1303,11 +1322,6 @@ func (s *Service) autoNotify(group, node, reason string) {
 	if !on {
 		return
 	}
-	s.notify(Notice{
-		Kind:    "toast", // 级别仍按消息处理，但 NoToast 让窗口不再重复弹提示条。
-		Title:   i18n.Tf("分组「%s」已自动切换到 %s", group, node),
-		Detail:  reason,
-		System:  true,
-		NoToast: true,
-	})
+	s.Raise(NewNotice(EvAutoSwitched,
+		i18n.Tf("分组「%s」已自动切换到 %s", group, node), reason).About(group))
 }

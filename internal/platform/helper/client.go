@@ -9,12 +9,14 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"lanflow/internal/core"
+	"lanflow/internal/i18n"
 	"lanflow/internal/platform/helper/protocol"
 )
 
@@ -43,13 +45,19 @@ var (
 // Errors returned by Check and Install.
 var (
 	// ErrNotRunning: nothing answers on the helper endpoint.
-	ErrNotRunning = errors.New("权限组件未安装或未运行")
+	ErrNotRunning = i18n.Error("权限组件未安装或未运行")
 	// ErrProtocolMismatch: the helper speaks another protocol version.
-	ErrProtocolMismatch = errors.New("权限组件协议版本与应用不一致，请重新安装权限组件")
+	ErrProtocolMismatch = i18n.Error("权限组件协议版本与应用不一致，请重新安装权限组件")
 	// ErrVersionMismatch: the helper is another release than the app ships.
-	ErrVersionMismatch = errors.New("权限组件版本与应用不一致，请重新安装权限组件")
+	ErrVersionMismatch = i18n.Error("权限组件版本与应用不一致，请重新安装权限组件")
+	// ErrCoreMismatch: the helper runs another core than the app's, which an
+	// update of the app or of its core file replaced.
+	ErrCoreMismatch = i18n.Error("权限组件登记的 Mihomo 内核与当前内核不一致，请重新安装权限组件")
 	// ErrDowngrade: Install would replace a newer helper with an older one.
-	ErrDowngrade = errors.New("已安装的权限组件比应用自带的版本更新，拒绝降级")
+	ErrDowngrade = i18n.Error("已安装的权限组件比 Lanflow 自带的新，请更新 Lanflow，或先卸载权限组件再重新安装")
+	// ErrCannotRegister: the helper that runs takes no further core; Install
+	// replaces it.
+	ErrCannotRegister = i18n.Error("要重新安装权限组件，才能在 TUN 模式中使用这个内核")
 )
 
 // VersionError carries both versions; it matches ErrVersionMismatch or
@@ -61,7 +69,7 @@ type VersionError struct {
 }
 
 func (e *VersionError) Error() string {
-	return fmt.Sprintf("%v（已安装 %s，应用自带 %s）", e.Kind, e.Installed, e.Bundled)
+	return i18n.Tf("%v（已安装 %s，应用自带 %s）", e.Kind, e.Installed, e.Bundled)
 }
 
 func (e *VersionError) Unwrap() error { return e.Kind }
@@ -89,7 +97,7 @@ var helperVersionOf = func(ctx context.Context, bin string) (string, error) {
 	}
 	v, ok := protocol.ParseVersionLine(string(out))
 	if !ok {
-		return "", fmt.Errorf("无法识别权限组件版本: %q", strings.TrimSpace(string(out)))
+		return "", fmt.Errorf(i18n.T("无法识别权限组件版本: %q"), strings.TrimSpace(string(out)))
 	}
 	return v, nil
 }
@@ -124,23 +132,29 @@ func ping(ctx context.Context) (protocol.Response, error) {
 // check reports whether the helper answers with this app's protocol and
 // (when known and comparable) its version.
 func check(ctx context.Context) error {
+	_, err := identify(ctx)
+	return err
+}
+
+// identify is check with what the helper says of itself.
+func identify(ctx context.Context) (protocol.Response, error) {
 	resp, err := ping(ctx)
 	if err != nil {
 		if isTransport(err) {
-			return fmt.Errorf("%w: %w", ErrNotRunning, err) // keeps a timeout visible (errors.As net.Error)
+			return resp, fmt.Errorf("%w: %w", ErrNotRunning, err) // keeps a timeout visible (errors.As net.Error)
 		}
 		// An old helper refuses our request version with an error
 		// response.
-		return fmt.Errorf("%w: %v", ErrProtocolMismatch, err)
+		return resp, fmt.Errorf("%w: %v", ErrProtocolMismatch, i18n.Foreign(err))
 	}
 	if resp.Protocol != protocol.Version {
-		return fmt.Errorf("%w（权限组件协议 %d，应用协议 %d）", ErrProtocolMismatch, resp.Protocol, protocol.Version)
+		return resp, fmt.Errorf(i18n.T("%w（权限组件协议 %d，应用协议 %d）"), ErrProtocolMismatch, resp.Protocol, protocol.Version)
 	}
 	want := expectedVersion()
 	if c, ok := protocol.CompareVersions(resp.Version, want); ok && c < 0 {
-		return &VersionError{Kind: ErrVersionMismatch, Installed: resp.Version, Bundled: want}
+		return resp, &VersionError{Kind: ErrVersionMismatch, Installed: resp.Version, Bundled: want}
 	}
-	return nil
+	return resp, nil
 }
 
 func installed(ctx context.Context) bool { return check(ctx) == nil }
@@ -154,14 +168,14 @@ func reachable(ctx context.Context) bool {
 // checkDowngrade learns the bundled helper's version and refuses to
 // replace a running helper that is newer.
 func checkDowngrade(ctx context.Context, helperBin string) error {
-	bundled, err := learnBundledVersion(ctx, helperBin)
-	if err != nil {
-		// Unknown bundled version: nothing to compare; the root
-		// installer still checks the recorded version.
-		return nil
-	}
+	bundled, verr := learnBundledVersion(ctx, helperBin)
 	resp, err := ping(ctx)
-	if err != nil {
+	if err != nil && resp.Protocol > protocol.Version {
+		return ErrDowngrade // it refuses the request, and names no version of its own
+	}
+	if verr != nil || err != nil {
+		// Nothing to compare; the root installer still checks the recorded
+		// version.
 		return nil
 	}
 	if c, ok := protocol.CompareVersions(resp.Version, bundled); ok && c > 0 {
@@ -171,35 +185,36 @@ func checkDowngrade(ctx context.Context, helperBin string) error {
 }
 
 // waitInstalled polls ping until it answers or d elapses.
+//
+// Like waitUninstalled it does not end with ctx: the user has agreed and it is
+// done, whatever has become of who asked.
 func waitInstalled(ctx context.Context, d time.Duration) error {
+	ctx = context.WithoutCancel(ctx)
 	deadline := time.Now().Add(d)
 	for {
 		if installed(ctx) {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return errors.New("权限组件已安装但没有响应，请稍后重试或重新安装")
+			return errors.New(i18n.T("权限组件已安装但没有响应，请稍后重试或重新安装"))
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(300 * time.Millisecond):
-		}
+		time.Sleep(300 * time.Millisecond)
 	}
 }
 
+// uninstallWait is for a helper that still answers after its uninstall: as
+// long as one gets to end (service, exitWait and what follows).
+const uninstallWait = 30 * time.Second
+
 // waitUninstalled polls until ping stops answering.
 func waitUninstalled(ctx context.Context, d time.Duration) error {
+	ctx = context.WithoutCancel(ctx)
 	deadline := time.Now().Add(d)
 	for reachable(ctx) {
 		if time.Now().After(deadline) {
-			return errors.New("权限组件仍在运行，移除可能未完成")
+			return errors.New(i18n.T("权限组件仍在运行，移除可能未完成"))
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(300 * time.Millisecond):
-		}
+		time.Sleep(300 * time.Millisecond)
 	}
 	return nil
 }
@@ -241,6 +256,11 @@ func (r *runner) Start(ctx context.Context, spec core.Spec) error {
 	r.stopPollingLocked()
 	cctx, cancel := r.withTimeout(ctx)
 	defer cancel()
+	// The same core at another path (the app was moved): the helper knows its
+	// own copy by its path.
+	if copied := registeredCore(cctx, r.c, spec.Bin); copied != "" {
+		spec.Bin = copied
+	}
 	if _, err := r.c.Call(cctx, protocol.Request{Op: protocol.OpStart, Spec: toWire(spec)}); err != nil {
 		return wrapTransport(err)
 	}
@@ -261,12 +281,12 @@ func (r *runner) StageConfig(ctx context.Context, spec core.Spec) (string, error
 	resp, err := r.c.Call(cctx, protocol.Request{Op: protocol.OpStage, Spec: toWire(spec)})
 	if err != nil {
 		if !isTransport(err) && strings.Contains(err.Error(), unknownOpText) {
-			return "", fmt.Errorf("%w: %v", core.ErrStageUnsupported, err)
+			return "", fmt.Errorf("%w: %v", core.ErrStageUnsupported, i18n.Foreign(err))
 		}
 		return "", wrapTransport(err)
 	}
 	if resp.ConfigPath == "" {
-		return "", errors.New("权限组件没有返回配置路径，请重新安装权限组件")
+		return "", errors.New(i18n.T("权限组件没有返回配置路径，请重新安装权限组件"))
 	}
 	return resp.ConfigPath, nil
 }
@@ -504,9 +524,9 @@ func (r *runner) poll(ctx context.Context, ch chan error) {
 
 		var exit error
 		if resp.ExitError != "" {
-			exit = errors.New(resp.ExitError)
+			exit = i18n.Foreign(errors.New(resp.ExitError))
 		} else {
-			exit = errors.New("Mihomo 已退出")
+			exit = errors.New(i18n.T("Mihomo 已退出"))
 		}
 		r.reportExit(ctx, ch, exit)
 		return
@@ -519,7 +539,7 @@ func (r *runner) recordPollError(failures *int, lastOK time.Time, err error, ctx
 	if stalled && time.Since(lastOK) < r.stallLimit() || !stalled && *failures < 3 {
 		return true
 	}
-	exit := fmt.Errorf("权限组件无响应，%w: %w", core.ErrStateUnknown, err)
+	exit := fmt.Errorf(i18n.T("权限组件无响应，%w: %w"), core.ErrStateUnknown, i18n.Foreign(err))
 	r.reportExit(ctx, ch, exit)
 	return false
 }
@@ -558,12 +578,12 @@ func (r *runner) waitDuration() time.Duration {
 }
 
 // wrapTransport turns a connection failure into a user-facing message;
-// application errors from the helper are already in Chinese.
+// application errors, which the helper words in Chinese, are translated.
 func wrapTransport(err error) error {
 	if isTransport(err) {
-		return fmt.Errorf("无法连接权限组件，请重新安装权限组件后再启用 TUN 模式（%v）", err)
+		return fmt.Errorf(i18n.T("无法连接权限组件，请重新安装权限组件后再启用 TUN 模式（%v）"), err)
 	}
-	return err
+	return i18n.Foreign(err)
 }
 
 func isTransport(err error) bool {
@@ -590,3 +610,22 @@ func isTimeoutErr(err error) bool {
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
 }
+
+// helperOutput is why an elevated command failed. The helper prints its log
+// and then "lanflow-helper: <Chinese text>", which is translated; osascript
+// puts its own words before all of that and the exit status, " (1)", after it.
+// Without that line it is the last one.
+func helperOutput(out string) string {
+	out = strings.TrimSpace(strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(out)) // osascript ends lines with \r
+	if at := helperErrorRe.FindAllStringIndex(out, -1); at != nil {
+		return i18n.Message(exitStatusRe.ReplaceAllString(out[at[len(at)-1][1]:], ""))
+	}
+	return strings.TrimSpace(out[strings.LastIndex(out, "\n")+1:])
+}
+
+var (
+	// helperErrorRe is the begin of that line. The log of the service, quoted in
+	// one, may contain the same words.
+	helperErrorRe = regexp.MustCompile(`(?m)^(?:\d+:\d+: .*?: )?lanflow-helper: `)
+	exitStatusRe  = regexp.MustCompile(` \(-?\d+\)$`)
+)

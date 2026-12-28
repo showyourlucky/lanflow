@@ -2,19 +2,23 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"lanflow/internal/controller"
 	"lanflow/internal/core"
+	"lanflow/internal/i18n"
 	"lanflow/internal/locate"
 	"lanflow/internal/model"
 	"lanflow/internal/netx"
 	"lanflow/internal/platform/atrust"
 	"lanflow/internal/platform/helper"
 	"lanflow/internal/platform/netinfo"
+	"lanflow/internal/platform/perm"
 	"lanflow/internal/platform/procicon"
 	"lanflow/internal/platform/sysdns"
 	"lanflow/internal/platform/sysproxy"
@@ -104,10 +108,17 @@ type helperAPI interface {
 	// version; else it matches helper.ErrNotRunning, ErrProtocolMismatch
 	// or ErrVersionMismatch.
 	Check(ctx context.Context) error
+	// CheckCore is helper.ErrCoreMismatch when the helper would refuse to
+	// run bin because it was installed with another core.
+	CheckCore(ctx context.Context, bin string) error
 	// SetBundled records the helper shipped with the app as the version
 	// Check requires.
 	SetBundled(ctx context.Context, path string) error
 	Install(ctx context.Context, o helper.InstallOptions) error
+	// Register has the installed helper accept another core beside the one it
+	// runs; helper.ErrCannotRegister, before any prompt, when only Install will
+	// do.
+	Register(ctx context.Context, o helper.InstallOptions) error
 	Uninstall(ctx context.Context) error
 }
 
@@ -118,6 +129,9 @@ type locator interface {
 	Direct(ctx context.Context) (model.EndpointInfo, error)
 	Analyze(info *model.ExitInfo, entryIP string, chainHops int)
 	Lookup(ip string) model.EndpointInfo
+	// Record caches an exit measured with locate.Trace; an error means only
+	// that the cache file was not written.
+	Record(node string, tr locate.TraceResult, measuredAt time.Time, rtt time.Duration) (model.ExitInfo, error)
 }
 
 // profileStore is the subset of *profile.Store the service uses.
@@ -189,9 +203,20 @@ type deps struct {
 	httpVia    func(port int, timeout time.Duration) *http.Client
 	// autoTargetProbe 用于单元测试注入目标级只读建连探测（nil 时生产环境使用 probeTargetVia）。
 	autoTargetProbe func(ctx context.Context, port int, target string) (int, error)
-	freePort        func() (int, error)
-	portInUse  func(port int, lan bool) bool
-	// waitPortFree waits up to timeout for closed TCP sockets that still
+	// dial connects from this machine, past the core; nil = net.Dialer.
+	dial func(ctx context.Context, network, address string) (net.Conn, error)
+	// directProbe returns the client that checks the direct exit: its
+	// requests leave from this machine's own public address even while a
+	// TUN holds the default route. When it cannot have one it says why; the
+	// caller must not fall back to httpDirect, which would measure the
+	// proxy's exit.
+	directProbe func(ctx context.Context, timeout time.Duration) (*http.Client, error)
+	// directNet identifies the network directProbe's requests leave through,
+	// by its adapter and gateway: "" when either is not known (nil = never
+	// known). For comparing only.
+	directNet func(ctx context.Context) string
+	freePort  func() (int, error)
+	portInUse func(port int, lan bool) bool // waitPortFree waits up to timeout for closed TCP sockets that still
 	// prevent binding after a privileged core exits. nil = report a busy
 	// port immediately.
 	waitPortFree func(ctx context.Context, port int, lan bool, timeout time.Duration) error
@@ -207,6 +232,12 @@ type deps struct {
 	// v6Route reads where the IPv6 default route points (the IPv6 leak
 	// check, leak.go); nil = unknown.
 	v6Route func(ctx context.Context) netinfo.V6Route
+	// routeTo asks the routing table which interface leads to an address
+	// (the leak check); nil = unknown.
+	routeTo func(ctx context.Context, addr netip.Addr) (netinfo.Route, error)
+	// localAddrs lists the public addresses of this machine's interfaces
+	// (the leak check); nil = none known.
+	localAddrs func() []netip.Addr
 	// vpnDetect looks for Sangfor aTrust (coexist.go); nil = never found.
 	vpnDetect func(ctx context.Context, own func(iface string) bool) atrust.Info
 	// tsDetect looks for Tailscale (tailscale.go); nil = never found.
@@ -227,8 +258,13 @@ type deps struct {
 	traceURL    string
 	httpDirect6 func(timeout time.Duration) *http.Client
 	// stun returns the public address a STUN server sees for a direct UDP
-	// socket (the WebRTC check); nil = netx.STUNPublicIP on netx.STUNServers.
-	stun func(ctx context.Context) (string, error)
+	// socket over IPv4 (the WebRTC check); nil = netx.STUNPublicIPOver on
+	// netx.STUNServers. stun6 is the same over IPv6; nil = not asked.
+	stun  func(ctx context.Context) (string, error)
+	stun6 func(ctx context.Context) (string, error)
+	// physicalDNS resolves name's A records at server past any TUN, over
+	// the physical interface; nil = no such way.
+	physicalDNS func(ctx context.Context, server, name string) ([]string, error)
 
 	// coreDL holds the progress of DownloadCore (coredl.go). It is
 	// allocated lazily under Service.mu so no constructor needs changing.
@@ -242,9 +278,32 @@ type deps struct {
 	// notification updates, battery management); nil elsewhere.
 	android tunnel.AndroidHost
 
+	// vpn is what the user has to allow of a phone's VPN (autostart.go); nil =
+	// nothing. perms has it too, for asking. vpnUp reports whether the VPN is
+	// up, whoever started it (tunnel.SystemStatus); nil = never known.
+	vpn   tunnel.Permission
+	vpnUp func(ctx context.Context) (bool, error)
+	// vpnEnd is tunnel.LastEnd's; nil where the tunnel does not keep it.
+	vpnEnd func() error
+	// vpnNotices is tunnel.EndNotices'; nil where only the app notifies.
+	vpnNotices func(on bool)
+
 	// proxyGuard arms an out-of-process Windows system-proxy cleanup guard
 	// while Lanflow owns the system proxy; nil elsewhere or in tests.
 	proxyGuard proxyGuard
+
+	// perms are the system's permissions (perms.go); nil = none are needed.
+	perms perm.Items
+	// permOps are the operations the system prompts for each time.
+	permOps map[PermissionOp]permOp
+	// permGiven are what follows when a permission that was missing is there
+	// (permafter.go).
+	permGiven map[Permission]permAfter
+	// wifi reads the name of the Wi-Fi network (netinfo.WiFiName; nil = there
+	// is none); only wifi.go calls it. wifiNeedsVPN (nil = no) is
+	// netinfo.WiFiNeedsVPN.
+	wifi         func(ctx context.Context) (string, error)
+	wifiNeedsVPN func(ctx context.Context) bool
 }
 
 // ---- real adapters ----
@@ -304,11 +363,17 @@ func (realSysDNS) Restore(s sysdns.Saved, ours []string) error {
 type realHelper struct{}
 
 func (realHelper) Check(ctx context.Context) error { return helper.Check(ctx) }
+func (realHelper) CheckCore(ctx context.Context, bin string) error {
+	return helper.CheckCore(ctx, bin)
+}
 func (realHelper) SetBundled(ctx context.Context, path string) error {
 	return helper.SetBundledHelper(ctx, path)
 }
 func (realHelper) Install(ctx context.Context, o helper.InstallOptions) error {
 	return helper.Install(ctx, o)
+}
+func (realHelper) Register(ctx context.Context, o helper.InstallOptions) error {
+	return helper.Register(ctx, o)
 }
 func (realHelper) Uninstall(ctx context.Context) error { return helper.Uninstall(ctx) }
 
@@ -323,6 +388,28 @@ func (realProfile) FetchRaw(ctx context.Context, client *http.Client, url, userA
 	return profile.FetchRaw(ctx, client, url, userAgent)
 }
 func (realProfile) CheckYAML(data []byte) error { return profile.CheckYAML(data) }
+
+// physicalProbe is deps.directProbe on a desktop: a client bound to the
+// physical interface.
+func physicalProbe(ctx context.Context, timeout time.Duration) (*http.Client, error) {
+	c, _, err := netx.PhysicalDirect(ctx, timeout)
+	if errors.Is(err, netinfo.ErrNoPhysical) {
+		return nil, errors.New(i18n.T("找不到物理网卡，无法实测本机出口"))
+	}
+	if err != nil {
+		return nil, fmt.Errorf(i18n.T("找不到物理网卡，无法实测本机出口：%v"), err)
+	}
+	return c, nil
+}
+
+// physicalNetwork is deps.directNet on a desktop.
+func physicalNetwork(ctx context.Context) string {
+	ifc, err := netinfo.PhysicalInterface(ctx)
+	if err != nil || ifc.Name == "" || !ifc.Gateway.IsValid() {
+		return ""
+	}
+	return ifc.Name + "|" + ifc.Gateway.String()
+}
 
 // freeTCPPort asks the kernel for an unused loopback port.
 // tcpPortInUse reports whether another program already listens on port
@@ -367,8 +454,12 @@ func realDeps(ctrl *controller.Client, mgr *core.Manager, store *profile.Store, 
 		store:         store,
 		prof:          realProfile{},
 		netinfo:       netinfo.Get,
+		wifi:          netinfo.WiFiName,
+		wifiNeedsVPN:  netinfo.WiFiNeedsVPN,
 		httpDirect:    netx.Direct,
 		httpVia:       netx.ViaPort,
+		directProbe:   physicalProbe,
+		directNet:     physicalNetwork,
 		freePort:      freeTCPPort,
 		portInUse:     tcpPortInUse,
 		waitPortFree:  waitTCPPortFree,
@@ -377,10 +468,15 @@ func realDeps(ctrl *controller.Client, mgr *core.Manager, store *profile.Store, 
 		stray:         realStray{},
 		portOwner:     portOwner,
 		v6Route:       netinfo.IPv6Route,
+		routeTo:       netinfo.RouteTo,
+		localAddrs:    netinfo.PublicAddrs,
+		stun6:         func(ctx context.Context) (string, error) { return realSTUN(ctx, "udp6") },
+		physicalDNS:   netx.PhysicalLookup,
 		vpnDetect:     atrust.Detect,
 		tsDetect:      tailscale.Detect,
 		now:           time.Now,
 		fileIcon:      procicon.Load,
 		proxyGuard:    newProxyGuard(),
+		perms:         perm.System(),
 	}
 }

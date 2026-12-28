@@ -7,29 +7,27 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"lanflow/internal/i18n"
 )
 
 // execCommand runs a command and returns its combined output; tests
 // replace it.
-var execCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
-}
+var execCommand = runAsked
 
 // currentUID returns the uid passed to the helper; tests replace it.
 var currentUID = os.Getuid
 
 const (
-	installPrompt   = "澜流需要安装权限组件以启用 TUN 模式"
-	uninstallPrompt = "澜流需要管理员权限以移除权限组件"
+	installPrompt   = "Lanflow 需要安装权限组件以启用 TUN 模式"
+	uninstallPrompt = "Lanflow 需要管理员权限以移除权限组件"
+	registerPrompt  = "Lanflow 需要管理员权限以切换内核"
 )
-
-// errCanceled is returned when the user dismisses the authorization dialog.
-var errCanceled = errors.New("已取消授权")
 
 func install(ctx context.Context, o InstallOptions) error {
 	if err := checkOptions(o); err != nil {
@@ -42,22 +40,21 @@ func install(ctx context.Context, o InstallOptions) error {
 	if err != nil {
 		return err
 	}
-	// The installer does not follow a link in the last component of
-	// --core, so a linked core (Homebrew's bin/mihomo) is named by its
-	// target; that path is also the one the helper records.
-	core := o.CoreBin
-	if real, err := filepath.EvalSymlinks(core); err == nil {
-		core = real
-	}
-	coreSum, err := coreDigest(core, o.CoreSHA256)
+	args, err := coreArgs("install", o)
 	if err != nil {
 		return err
 	}
-	args := []string{"install", "--core", core, "--core-sha256", coreSum, "--data-dir", o.DataDir, "--uid", strconv.Itoa(currentUID())}
-	if err := runPrivilegedShell(ctx, verifiedExec(o.HelperBin, sum, args), installPrompt); err != nil {
+	if err := runPrivilegedShell(ctx, verifiedExec(o.HelperBin, sum, args), i18n.T(installPrompt)); err != nil {
 		return err
 	}
 	return waitInstalled(ctx, 10*time.Second)
+}
+
+func userID() (string, error) { return strconv.Itoa(currentUID()), nil }
+
+// runInstalledHelper runs the installed helper as root.
+func runInstalledHelper(ctx context.Context, args []string) error {
+	return runPrivilegedShell(ctx, shellCommand(append([]string{installedHelperBin}, args...)), i18n.T(registerPrompt))
 }
 
 func uninstall(ctx context.Context) error {
@@ -74,26 +71,26 @@ func uninstall(ctx context.Context) error {
 		}
 		shell = verifiedExec(bin, sum, []string{"uninstall"})
 	}
-	if err := runPrivilegedShell(ctx, shell, uninstallPrompt); err != nil {
+	if err := runPrivilegedShell(ctx, shell, i18n.T(uninstallPrompt)); err != nil {
 		return err
 	}
-	return waitUninstalled(ctx, 5*time.Second)
+	return waitUninstalled(ctx, uninstallWait)
 }
 
 func checkOptions(o InstallOptions) error {
-	for _, p := range []struct{ name, path string }{{"权限组件", o.HelperBin}, {"Mihomo 内核", o.CoreBin}, {"数据目录", o.DataDir}} {
+	for _, p := range []struct{ name, path string }{{i18n.T("权限组件"), o.HelperBin}, {i18n.T("Mihomo 内核"), o.CoreBin}, {i18n.T("数据目录"), o.DataDir}} {
 		if p.path == "" || !filepath.IsAbs(p.path) {
-			return fmt.Errorf("%s路径必须是绝对路径: %q", p.name, p.path)
+			return fmt.Errorf(i18n.T("%s路径必须是绝对路径: %q"), p.name, p.path)
 		}
 	}
 	if fi, err := os.Stat(o.HelperBin); err != nil || !fi.Mode().IsRegular() {
-		return fmt.Errorf("找不到权限组件程序: %s", o.HelperBin)
+		return fmt.Errorf(i18n.T("找不到权限组件程序: %s"), o.HelperBin)
 	}
 	if fi, err := os.Stat(o.CoreBin); err != nil || !fi.Mode().IsRegular() {
-		return fmt.Errorf("找不到 Mihomo 内核: %s", o.CoreBin)
+		return fmt.Errorf(i18n.T("找不到 Mihomo 内核: %s"), o.CoreBin)
 	}
 	if fi, err := os.Stat(o.DataDir); err != nil || !fi.IsDir() {
-		return fmt.Errorf("数据目录不存在: %s", o.DataDir)
+		return fmt.Errorf(i18n.T("数据目录不存在: %s"), o.DataDir)
 	}
 	return nil
 }
@@ -117,7 +114,7 @@ func helperBinary() (string, error) {
 			return filepath.Clean(c), nil
 		}
 	}
-	return "", errors.New("找不到权限组件程序，无法移除")
+	return "", errors.New(i18n.T("找不到权限组件程序，无法移除"))
 }
 
 // installedHelperBin is the root-owned copy the LaunchDaemon runs.
@@ -146,24 +143,37 @@ func verifiedExec(src, sum string, args []string) string {
 		`/bin/cp ` + shellQuote(src) + ` "$d/lanflow-helper"`,
 		`/bin/chmod 0700 "$d/lanflow-helper"`,
 		`s=$(/usr/bin/shasum -a 256 "$d/lanflow-helper" | /usr/bin/awk '{print $1}')`,
-		`if [ "$s" != ` + shellQuote(sum) + ` ]; then echo ` + shellQuote(verifyFailed) + ` >&2; exit 1; fi`,
+		`if [ "$s" != ` + shellQuote(sum) + ` ]; then echo ` + shellQuote(i18n.T(verifyFailed)) + ` >&2; exit 1; fi`,
 		`"$d/lanflow-helper" ` + strings.Join(run, " "),
 	}, "; ")
 }
 
+// commandStatus is how osascript ends with the exit status of the command. Its
+// own errors, that the user could not authorize say, are negative.
+var commandStatus = regexp.MustCompile(`\([1-9]\d*\)$`)
+
 // runPrivilegedShell runs a /bin/sh command line as root through
-// osascript's "do shell script … with administrator privileges".
+// osascript's "do shell script … with administrator privileges". When ctx ends
+// it returns once that is over: see afterKill.
 func runPrivilegedShell(ctx context.Context, shell string, prompt string) error {
+	since := time.Now()
 	out, err := execCommand(ctx, "/usr/bin/osascript", "-e", appleScript(shell, prompt))
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if isUserCanceled(msg) {
-			return errCanceled
+			return ErrCanceled
+		}
+		if killed(ctx, err) {
+			return afterKill(ctx, since, strings.HasPrefix(shell, shellQuote(installedHelperBin)))
 		}
 		if msg == "" {
 			msg = err.Error()
 		}
-		return fmt.Errorf("权限组件操作失败: %s", lastLine(msg))
+		err = fmt.Errorf(i18n.T("权限组件操作失败: %s"), helperOutput(msg))
+		if commandStatus.MatchString(msg) {
+			err = commandFailed{err}
+		}
+		return err
 	}
 	return nil
 }
@@ -197,9 +207,4 @@ func appleQuote(s string) string {
 // isUserCanceled recognizes osascript's cancellation error (-128).
 func isUserCanceled(out string) bool {
 	return strings.Contains(out, "(-128)") || strings.Contains(out, "User canceled") || strings.Contains(out, "用户已取消")
-}
-
-func lastLine(s string) string {
-	lines := strings.Split(strings.TrimSpace(s), "\n")
-	return strings.TrimSpace(lines[len(lines)-1])
 }

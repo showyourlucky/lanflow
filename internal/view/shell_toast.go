@@ -1,248 +1,530 @@
 package view
 
 import (
-	"strconv"
-	"time"
+	"slices"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/mobile"
 
+	"lanflow/internal/app"
 	"lanflow/internal/i18n"
 	"lanflow/internal/view/env"
 )
 
-// Toast types beyond mygo's "error": what the icon of a toast tells.
-const (
-	toastSuccess = "success"
-	toastInfo    = "info"
-)
+const noteGap = 8 // between two notifications
 
-// toastWidth is the widest a desktop toast gets; the page bounds it too.
-const toastWidth = 480
-
-// noteLook is what a toast's look needs beyond ui.Toast (its Data): the
-// level of the notification and how many times it came while showing.
-type noteLook struct {
-	level env.Level
-	count int
+// notePlace is how much room a notification has in a window.
+type notePlace struct {
+	width   float32 // of a card, and of a pill at most
+	compact bool    // a card is one row high: there is little height
+	lines   int     // of a compact card's explanation
 }
 
-// toastTitle is the toast's line, with ×N once the same notification came
-// again while it showed (env.Note.Key).
-func toastTitle(tt ui.Toast) string {
-	if l, ok := tt.Data.(noteLook); ok && l.count > 1 {
-		return tt.Title + " ×" + strconv.Itoa(l.count)
+// notePlaceOf has cards be one row high on a phone that lies on its side or has
+// its keyboard up, and on a tablet that does both while a dialog shows: a higher
+// one would be over what is typed there.
+func (s *Shell) notePlaceOf(c *ui.Context, dialog bool) notePlace {
+	z := env.Sizes(c)
+	w, h := c.Size()
+	if !env.PhoneUI || !s.env.Phone {
+		return notePlace{width: z.NoteWidth, compact: env.PhoneUI && s.env.Touch && dialog && w > h && phoneKeyboard(c), lines: 2}
 	}
-	return tt.Title
+	_, right, _, left := c.SafeArea()
+	if w > h {
+		// Centered in the whole screen: they stay where they are as the phone
+		// is turned about.
+		return notePlace{width: min(z.NoteWidth, w-2*max(left, right)-2*z.PagePad), compact: true, lines: 1}
+	}
+	return notePlace{width: w - left - right - 2*z.PagePad, compact: phoneKeyboard(c), lines: 2}
 }
 
-// toastView builds the window's toasts (docs/notifications.md): the same
-// levels everywhere, placed as each system places them. On the desktop
-// they rise in the bottom left corner of the page area; on iOS they come
-// down under the status bar; on Android they are snackbars over the tab
-// bar.
+// toastView builds the window's notifications (shell_notes.go): in the bottom
+// left corner of the page on a computer and a tablet, in line with what the
+// page shows, and in the middle of a phone's screen above its bar of tabs,
+// where the thumb reaches 撤销, or above the keyboard. On both but the computer
+// they stay clear of the dialog that shows. Build it last: it is over
+// everything else.
 func (s *Shell) toastView(c *ui.Context) {
+	q := &s.notes
+	q.saidOn(s.noticePlace(), s.saidHere) // the page has drawn: it knows where it is
+	phone, touch := env.PhoneUI && s.env.Phone, env.PhoneUI && s.env.Touch
+	// Text being typed keeps ⌘Z for itself.
+	if s.env.CanUndo() && !c.FocusTakesText() && c.Shortcut(ui.Cmd, ui.KeyZ) {
+		s.env.UndoLast()
+		env.Haptic(env.HapticLight)
+	}
+	dialog := env.DialogShows(c)
+	q.count(c)
+	q.under(touch && !phone && dialog)
+	list, more := q.showing(touch && dialog)
+	q.uncover(c, list)
+	list = q.fits(c, list)
+	q.putBack(list)
+	place, room, z := s.notePlaceOf(c, dialog), env.NoteRoom(c), env.Sizes(c)
+	var bar ui.Element // whose look the shadows leave alone
+	if phone && !dialog {
+		bar = c.Resolve(s.phoneBar)
+	}
+	ui.Overlay(c, func() {
+		first := s.noteFocus(c, list)
+		// Escape is also a phone's way back, which leads out of the page.
+		if (!s.opts.Mobile || q.keys.held) && len(list) > 0 && !c.FocusTakesText() && c.Shortcut(0, ui.KeyEscape) {
+			i := max(0, slices.IndexFunc(list, func(m *shownNote) bool { return m.id == q.keys.in }))
+			s.dismiss(list[i])
+			list = slices.Delete(list, i, i+1)
+			c.Invalidate() // for the card under it
+		}
+		q.keys.in = 0
+
+		box := ui.Column(c.Key("notes")).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().Justify(ui.End).Gap(noteGap)
+		hold, held := box.Hovered(), false // held: by the keyboard
+		high := float32(-noteGap)          // of all of them
+		wide := float32(0)                 // of the widest
+		box.Children(func() {
+			for i, m := range list {
+				behind := 0
+				if i == 0 && !m.pill() {
+					behind = more
+				}
+				outer, root := s.noteBox(c, m, place, behind, bar)
+				noteFocused(c, m, root, i == 0 && first)
+				if root.FocusWithin() {
+					q.keys.in = m.id
+				}
+				hold, held = hold || root.Pressed(), held || root.Focused() // which only F6 brings
+				high += max(outer.LayoutBounds().H, z.NotePill) + noteGap
+				if wide = max(wide, outer.LayoutBounds().W); !m.pill() {
+					wide = place.width
+				}
+				s.noteTold(c, m)
+			}
+		})
+		held = env.NoteKeyed(c) || held
+		q.keys.held = held
+		top, right, bottom, left := c.SafeArea()
+		_, window := c.Size()
+		if phone {
+			if !phoneKeyboard(c) { // which covers the bar
+				bottom += phoneBarHeight(bottom)
+			}
+			if w, h := c.Size(); w > h {
+				left, right = 0, 0
+			}
+			bottom = room(bottom+z.NoteBottom, high, left, 0)
+			if !dialog {
+				bottom = env.NoteOver(c, bottom, high, left, 0)
+			}
+			box.AlignItems(ui.Center).Padding(0, right, bottom, left)
+		} else {
+			left = env.NavWidth(c) + z.PagePad
+			bottom += z.NoteBottom
+			if touch && dialog {
+				bottom = room(bottom, high, left, wide)
+			} else {
+				bottom = env.NoteOver(c, bottom, high, left, wide)
+			}
+			box.AlignItems(ui.Start).Padding(0, z.PagePad, bottom, left)
+		}
+		if high > window-top-bottom {
+			q.squeeze(c)
+		}
+		q.run(c, list, hold || held, c.WindowActive())
+	})
+}
+
+// phoneBarHeight is how high the bar of tabs is above the system's, which is
+// bottom high.
+func phoneBarHeight(bottom float32) float32 {
+	if env.Material() {
+		return phoneTabHigh + 16
+	}
+	return phoneBarBottom + phoneBarHigh - bottom
+}
+
+// noteFocus has F6 bring the keyboard's focus to the top one of list, which it
+// reports, and back to where it was. An element over the window, without a
+// look, remembers that place: MyGo gives the focus back as such an element goes
+// with the focus gone, be it to that element itself or with the notification
+// that had it.
+func (s *Shell) noteFocus(c *ui.Context, list []*shownNote) (first bool) {
+	k := &s.notes.keys
+	back := false
+	if len(list) > 0 && c.Shortcut(0, ui.KeyF6) {
+		if back = k.on && k.in != 0; !back {
+			k.on, first = true, true
+			k.mark++
+		}
+	}
+	shows := slices.ContainsFunc(list, func(m *shownNote) bool { return m.id == k.in })
+	if !k.on || !first && !shows { // or it went elsewhere, or its notification did
+		k.on = false
+		return first
+	}
+	mark := ui.Box(c.Key(noteMark(k.mark))).Absolute().Left(0).Top(0).Size(0, 0).PassThrough().AccessHidden(true)
+	if back {
+		mark.Focus()
+		k.on = false
+		c.Invalidate()
+	}
+	return first
+}
+
+// noteMark is the key of noteFocus's element.
+type noteMark uint64
+
+// noteFocused has root, m's, take the focus that F6 brings, and shows and says
+// that it has it. The keyboard's Tab leads into it from there.
+func noteFocused(c *ui.Context, m *shownNote, root ui.Element, now bool) {
 	switch {
-	case !env.PhoneUI || !s.opts.Phone:
-		s.desktopToasts(c)
-	case mobile.Current() == mobile.Material:
-		s.snackbars(c)
+	case now:
+		root.Focus()
+	case root.Focused():
+		root.Focusable()
 	default:
-		s.phoneToasts(c)
+		return // what it holds is read by itself
+	}
+	root.Label(m.words()).FocusRing(false)
+	radius, front := env.Sizes(c).CardRadius, c.WindowActive()
+	if m.pill() {
+		radius = env.Sizes(c).NotePill / 2
+	}
+	root.DrawOver(func(p *ui.Painter, r ui.Rect) {
+		if front && root.Valid() && root.Focused() {
+			radius := min(radius, r.H/2)
+			p.FocusRing(r, [4]float32{radius, radius, radius, radius})
+		}
+	})
+}
+
+// words is what a screen reader says of m.
+func (m *shownNote) words() string {
+	said := []string{env.LevelWord(m.Level), m.Title}
+	if m.Level == env.Deleted {
+		said = said[1:]
+	}
+	if d := m.says(); d != "" {
+		said = append(said, d)
+	}
+	return strings.Join(said, i18n.T("，"))
+}
+
+// says is m's explanation as it is now.
+func (m *shownNote) says() string {
+	if m.Says != nil {
+		if now := m.Says(); now != "" {
+			return now
+		}
+	}
+	return m.Detail
+}
+
+// noteTold has a notification that has just come up read out and felt. What
+// failed and what needs the user interrupts what is being read, as an alert
+// (noteText); the rest waits for its end.
+func (s *Shell) noteTold(c *ui.Context, m *shownNote) {
+	m.seen = true
+	if m.notice != nil && m.notice.Event == app.EvAgentAsks {
+		s.sawAsk(m.notice.Subject)
+	}
+	if m.tell && !m.alert() {
+		c.Announce(m.words())
+	}
+	if m.buzz && m.alert() {
+		env.Haptic(env.HapticWarning)
+	}
+	m.tell, m.buzz = false, false
+	if m.fresh {
+		m.fresh = false
+		c.Invalidate() // it knows how high it is, and whether its text is cut
 	}
 }
 
-// toastIcon is the icon and its color for a toast's type.
-func toastIcon(t *ui.Theme, typ string) (string, ui.Color) {
-	switch typ {
-	case "error":
-		return "warn", t.Danger
-	case toastInfo:
-		return "info", t.Accent
-	}
-	return "check", t.Success
-}
+func (m *shownNote) alert() bool { return rank(m.Level) > 0 }
+func (m *shownNote) pill() bool  { return m.Level == env.Deleted || isPill(m.Note) }
 
-// newestFirst returns toasts with the newest first: toasts that come down
-// from the top push the older ones below them.
-func newestFirst(toasts []ui.Toast) []ui.Toast {
-	out := make([]ui.Toast, len(toasts))
-	for i, tt := range toasts {
-		out[len(toasts)-1-i] = tt
+// noteBox builds a notification: outer is all of it, with the edge of the
+// cards under it, of which there are behind, and root the notification itself.
+func (s *Shell) noteBox(c *ui.Context, m *shownNote, place notePlace, behind int, bar ui.Element) (outer, root ui.Element) {
+	z := env.Sizes(c)
+	outer = ui.Column(c.Key(m.id)).Shrink(0).MaxWidth(place.width).PassThrough().
+		Transition(ui.ElementTransition{
+			Duration: env.MotionToast.Duration, Ease: env.MotionToast.Ease, ExitDuration: env.MotionToastOut.Duration, Position: true,
+			Enter: &ui.Motion{Y: 16}, Exit: &ui.Motion{Y: 8},
+		})
+	if !m.pill() {
+		outer.Width(place.width)
 	}
-	return out
-}
-
-func (s *Shell) desktopToasts(c *ui.Context) {
-	t := c.Theme()
-	fill, shadow := t.Background, ui.RGBA(0, 0, 0, 0.14) // design-ok: 浮层投影，只用半透明黑
-	if t.Dark {
-		// The page is Background: a card of it would only show by its border.
-		fill, shadow = t.SurfaceHover, ui.RGBA(0, 0, 0, 0.45) // design-ok: 浮层投影，只用半透明黑
+	if behind > 0 {
+		outer.Padding(env.NotePeek, 0, 0, 0)
 	}
-	ui.ToastViewportBase(c, func(viewport ui.Element, toasts []ui.Toast) {
-		// In the bottom left corner of the page area, the one place pages
-		// keep free: the top of every page is its header (title, 代理's
-		// search field, tools) and then the controls toasts mostly answer
-		// (概览's switches); the map's controls are at the bottom center,
-		// 「复制」 of 终端代理 and the tables' last columns at the bottom
-		// right, 「回到底部」 at the bottom center of 日志.
-		viewport.Justify(ui.End).AlignItems(ui.Start).Gap(8).Padding(0, 16, 16, SidebarWidth+1+16)
-		for _, tt := range toasts {
-			p := ui.ToastBase(c, tt)
-			opacity, dy := toastFade(c, tt, p.Left())
-			box := p.Root.Row().AlignItems(ui.Center).Gap(10).Padding(8, 8, 8, 12).Radius(10).MaxWidth(toastWidth).
-				Background(fill).Border(1, t.Border).TextColor(t.Text).
-				Shadow(0, 8, 24, 0, shadow).Opacity(opacity).Translate(0, dy)
-			box.Children(func() {
-				icon, col := toastIcon(t, tt.Type)
-				ui.Box(c).TextColor(col).Shrink(0).Children(func() { s.env.Kit.Icon(c, icon, 16) })
-				s.toastText(c, tt, t.TextMuted)
-				if tt.Action != "" {
-					b := p.ActionButton().Padding(4, 8).Radius(t.Radius).Shrink(0).TextColor(t.Accent).FontWeight(600)
-					if b.Hovered() {
-						b.Background(t.Accent.Alpha(0.12))
-					}
-					b.Children(func() { ui.Text(c, tt.Action) })
+	outer.Children(func() {
+		if behind > 0 {
+			env.NoteBehind(c)
+		}
+		root = ui.Column(c.Key("note")).Role(ui.RoleGroup).FillWidth()
+		if env.PhoneUI && s.env.Touch {
+			s.swipeNote(c, root, m)
+		}
+		radius := z.CardRadius
+		if m.pill() {
+			radius = z.NotePill / 2
+		}
+		barRadius := float32(0)
+		if !env.Material() {
+			barRadius = phoneBarHigh / 2
+		}
+		env.NoteGround(c, root, radius, bar, barRadius, func() {
+			// Another level under the same key, as what went on being done,
+			// changes what the notification holds; the notification stays.
+			face := ui.Column(c.Key(m.face)).FillWidth()
+			if m.face > 0 {
+				face.Transition(ui.ElementTransition{Duration: env.MotionNoteSwap.Duration, Colors: true, Enter: &ui.Motion{}})
+			}
+			face.Children(func() {
+				if m.pill() {
+					s.notePill(c, m, place)
+				} else {
+					s.noteCard(c, m, place, behind)
 				}
-				x := p.CloseButton().Label(i18n.T("关闭")).Padding(4).Radius(t.Radius).Shrink(0).TextColor(t.TextMuted)
-				if x.Hovered() {
-					x.Background(t.Text.Alpha(0.08)).TextColor(t.Text)
-				}
-				x.Children(func() { s.env.Kit.Icon(c, "close", 12) })
 			})
-		}
+		})
 	})
+	return outer, root
 }
 
-// toastText is a toast's line and, when it has one, the smaller line
-// under it.
-func (s *Shell) toastText(c *ui.Context, tt ui.Toast, muted ui.Color) {
-	ui.Column(c).Shrink(1).Grow(1).Gap(2).Children(func() {
-		title := ui.Text(c, toastTitle(tt))
-		if tt.Description != "" {
-			title.FontWeight(600)
-			ui.Text(c, tt.Description).FontSize(12).TextColor(muted)
-		}
-	})
-}
-
-// phoneToasts are iOS's: cards across the screen under the status bar,
-// coming down from it, which a swipe up puts away (no close button: there
-// is no pointer to aim it).
-func (s *Shell) phoneToasts(c *ui.Context) {
-	t := c.Theme()
-	top, _, _, _ := c.SafeArea()
-	fill, shadow := t.Background, ui.RGBA(0, 0, 0, 0.16) // design-ok: 浮层投影，只用半透明黑
-	if t.Dark {
-		fill, shadow = t.SurfaceHover, ui.RGBA(0, 0, 0, 0.5) // design-ok: 浮层投影，只用半透明黑
+func (s *Shell) notePill(c *ui.Context, m *shownNote, place notePlace) {
+	z := env.Sizes(c)
+	btn := s.noteButtons(c, m)
+	row := ui.Row(c).AlignItems(ui.Center).Gap(env.NoteGap).MinHeight(z.NotePill).Padding(4, 20, 4, 6)
+	if len(btn) > 0 {
+		row.Padding(4, 4, 4, 6)
 	}
-	ui.ToastViewportBase(c, func(viewport ui.Element, toasts []ui.Toast) {
-		viewport.Justify(ui.Start).AlignItems(ui.Stretch).Gap(8).Padding(top+8, 12, 0, 12)
-		for _, tt := range newestFirst(toasts) {
-			p := ui.ToastBase(c, tt)
-			opacity, dy := toastFade(c, tt, p.Left())
-			off := s.swipeToast(c, p.Root, tt.ID, false)
-			box := p.Root.Row().AlignItems(ui.Center).Gap(10).Padding(12, 12, 12, 12).Radius(12).MinHeight(env.TouchSize).
-				Background(fill).TextColor(t.Text).Shadow(0, 8, 24, 0, shadow).
-				Opacity(opacity).Translate(0, min(0, off)-3*dy)
-			box.Children(func() {
-				icon, col := toastIcon(t, tt.Type)
-				ui.Box(c).TextColor(col).Shrink(0).Children(func() { s.env.Kit.Icon(c, icon, 18) })
-				s.toastText(c, tt, t.TextMuted)
-				if tt.Action != "" {
-					p.ActionButton().Height(env.TouchSize).PaddingX(8).Shrink(0).TextColor(t.Accent).FontWeight(600).
-						Children(func() { ui.Text(c, tt.Action) })
-				}
-			})
+	row.Children(func() {
+		s.noteText(c, m, 2, 0) // one, where it has the room
+		for _, b := range btn {
+			env.NoteButton(c, b).Shrink(0)
 		}
 	})
 }
 
-// snackbars are Android's: dark bars over the tab bar (light in the dark
-// appearance), with the action in the bar, which a swipe to the side puts
+func (s *Shell) noteCard(c *ui.Context, m *shownNote, place notePlace, behind int) {
+	z := env.Sizes(c)
+	btns := s.noteButtons(c, m)
+	closer := func() {
+		env.NoteCloser(c, func() {
+			if !m.covered(c) {
+				s.dismiss(m)
+				c.Invalidate()
+			}
+		})
+	}
+	less := s.notes.fit.level
+	if place.compact {
+		s.noteLow(c, m, place, btns, closer)
+		return
+	}
+	lines := 2
+	if env.NoteStacks(c) {
+		lines = 3
+	}
+	detail, tight := lines, tightFor{}
+	if less > 0 {
+		detail = 1
+	}
+	if env.PhoneUI && s.env.Phone { // no card is higher than half the screen, if one line will do
+		if tight = tightOf(c); m.tight == tight {
+			detail = 1
+		}
+	}
+	card := ui.Column(c).Padding(z.NotePad).Gap(env.NoteActionGap).Children(func() {
+		ui.Row(c).AlignItems(ui.Start).Gap(env.NoteGap).Children(func() {
+			s.noteText(c, m, lines, detail)
+			closer()
+		})
+		if len(btns) == 0 && behind == 0 {
+			return
+		}
+		more := ""
+		if behind > 0 {
+			more = i18n.Tf("另有 %d 条", behind)
+		}
+		env.NoteButtons(c, place.width-2*z.NotePad, more, s.openMessages, btns...)
+	})
+	if tight.high > 0 && detail > 1 && card.LayoutBounds().H > tight.high/2 {
+		m.tight = tight
+		c.Invalidate()
+	}
+}
+
+// noteLow is a card where there is little height: one row, with the main one
+// of btns. Text so large that its title does not fit in there has the button
+// in a row of its own.
+func (s *Shell) noteLow(c *ui.Context, m *shownNote, place notePlace, btns []env.Btn, closer func()) {
+	const padX, padY = 14, 10
+	less, detail := s.notes.fit.level, place.lines
+	if less > 0 {
+		detail = 0
+	}
+	btns = btns[max(0, len(btns)-1):]
+	at, scale := tightOf(c), env.TextScale(c)
+	if len(btns) > 0 && (env.NoteStacks(c) || scale > 1 && m.split == at) {
+		title := 2
+		if less > 2 {
+			title = 1
+		}
+		ui.Column(c).Gap(noteGap).Padding(padY, padX).Children(func() {
+			ui.Row(c).AlignItems(ui.Start).Gap(env.NoteGap).Children(func() {
+				s.noteText(c, m, title, detail)
+				closer()
+			})
+			env.NoteButtons(c, place.width-2*padX, "", nil, btns...)
+		})
+		return
+	}
+	ui.Row(c).AlignItems(ui.Center).Gap(env.NoteGap).Padding(padY, padX).Children(func() {
+		s.noteText(c, m, 1, detail)
+		for _, b := range btns {
+			env.NoteButton(c, b).Shrink(0)
+		}
+		closer()
+	})
+	if m.cutTitle && m.split != at {
+		m.split = at
+		c.Invalidate()
+	}
+}
+
+// noteText is the icon and the texts of m, a title of so many lines at most
+// and an explanation of so many.
+func (s *Shell) noteText(c *ui.Context, m *shownNote, titleLines, detailLines int) {
+	count := env.Countdown{Runs: func() bool { return s.notes.runs(m) }}
+	switch {
+	case m.Left != nil:
+		count.Left, count.All = m.Left()
+		if count.Runs = m.Runs; m.Runs == nil {
+			count.Runs = func() bool { return true }
+		}
+	case m.Level == env.Deleted:
+		count.Left, count.All = m.Timeout()-m.spent, m.Timeout()
+	}
+	row := ui.Row(c).AlignItems(ui.Start).Gap(env.NoteGap).Grow(1).Shrink(1).MinWidth(0)
+	if m.alert() {
+		row.Role(ui.RoleAlert)
+	}
+	if m.pill() || titleLines == 1 {
+		row.AlignItems(ui.Center)
+	}
+	row.Children(func() {
+		env.LevelBadge(c, m.Level, count)
+		text := ui.Row(c).Grow(1).Shrink(1).MinWidth(0)
+		if !m.pill() && titleLines > 1 {
+			text.Margin(max(0, env.NoteTitleTop(c, env.LevelTileSize(c))), 0, 0, 0)
+		}
+		w := env.NoteWords{Title: m.Title, Count: m.count, TitleLines: titleLines, DetailLines: detailLines}
+		if detailLines > 0 {
+			w.Detail = m.says()
+		}
+		text.Children(func() {
+			cut, cutTitle := env.NoteText(c, w)
+			if m.cut != cut || m.cutTitle != cutTitle {
+				m.cut, m.cutTitle = cut, cutTitle
+				c.Invalidate() // for 「查看详情」
+			}
+		})
+	})
+}
+
+// dismiss puts m away for the user, who has seen it. What needs them is still
+// in 消息; the crash is not asked about again.
+func (s *Shell) dismiss(m *shownNote) {
+	s.notes.close(m)
+	if m.notice != nil && m.notice.Event == app.EvCrashReport {
+		s.forgetCrash()
+	}
+}
+
+// noteButtons are m's buttons, the main one last: its own, and 「查看详情」 for
+// what it does not show, in place of the lesser one when it has two.
+func (s *Shell) noteButtons(c *ui.Context, m *shownNote) []env.Btn {
+	btn := func(label string, do func()) env.Btn {
+		return env.Btn{Kind: env.Secondary, OnCard: true, Label: label, OnClick: func() {
+			if m.covered(c) {
+				return
+			}
+			do()
+			s.notes.close(m)
+			c.Invalidate()
+		}}
+	}
+	details := func() { s.showDetail(m.Title, m.about()) }
+	var btns []env.Btn
+	opens := false // a button of its own shows the details
+	if m.Second != "" && m.OnSecond != nil {
+		btns = append(btns, btn(m.Second, m.OnSecond))
+	}
+	if m.Action != "" {
+		do := m.OnAction
+		if do == nil {
+			do = details
+		}
+		opens = m.OnAction == nil || m.Action == i18n.T("查看详情")
+		btns = append(btns, btn(m.Action, do))
+	}
+	if !m.pill() && !opens && (m.cut || m.Raw != "" && m.Raw != m.Detail && len(btns) < 2) {
+		more := btn(i18n.T("查看详情"), details)
+		if len(btns) == 2 {
+			btns[0] = more
+		} else {
+			btns = slices.Insert(btns, 0, more)
+		}
+	}
+	return btns
+}
+
+// about is all there is to read about m under its title.
+func (m *shownNote) about() string {
+	var lines []string
+	for _, l := range []string{m.Detail, m.Raw} {
+		if l != "" && l != m.Title && !slices.Contains(lines, l) {
+			lines = append(lines, l)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// swipeDismiss is how far a notification is swiped before letting go puts it
 // away.
-func (s *Shell) snackbars(c *ui.Context) {
-	t := c.Theme()
-	_, _, bottom, _ := c.SafeArea()
-	// Over the tab bar (80 pt in Material), or over the keyboard, which
-	// hides the bar.
-	if bottom < 100 {
-		bottom += 80
-	}
-	fill, text, action := t.Text.Mix(t.Background, 0.1), t.Background, t.Accent.Mix(t.Background, 0.45)
-	ui.ToastViewportBase(c, func(viewport ui.Element, toasts []ui.Toast) {
-		viewport.Justify(ui.End).AlignItems(ui.Stretch).Gap(8).Padding(0, 12, bottom+12, 12)
-		for _, tt := range toasts {
-			p := ui.ToastBase(c, tt)
-			opacity, dy := toastFade(c, tt, p.Left())
-			off := s.swipeToast(c, p.Root, tt.ID, true)
-			box := p.Root.Row().AlignItems(ui.Center).Gap(8).Padding(6, 8, 6, 16).Radius(4).MinHeight(48).
-				Background(fill).TextColor(text).Shadow(0, 4, 12, 0, ui.RGBA(0, 0, 0, 0.25)). // design-ok: 浮层投影，只用半透明黑
-				Opacity(opacity).Translate(off, dy)
-			box.Children(func() {
-				if tt.Type == "error" {
-					ui.Box(c).TextColor(t.Danger.Mix(t.Background, 0.35)).Shrink(0).Children(func() { s.env.Kit.Icon(c, "warn", 16) })
-				}
-				s.toastText(c, tt, text.Alpha(0.75))
-				if tt.Action != "" {
-					p.ActionButton().Height(env.TouchSize).PaddingX(8).Shrink(0).TextColor(action).FontWeight(600).
-						Children(func() { ui.Text(c, tt.Action) })
-				}
-			})
-		}
-	})
-}
-
-// swipeDismiss is how far a toast is swiped before letting go puts it away.
 const swipeDismiss = 40
 
-// swipeToast follows a finger dragging the toast root along one axis (side
-// to side, or up only) and returns how far it is moved. Let go past
-// swipeDismiss it closes the toast; short of it the toast goes back.
-func (s *Shell) swipeToast(c *ui.Context, root ui.Element, id string, sideways bool) float32 {
-	if s.toastSwipe == nil {
-		s.toastSwipe = map[string]float32{}
+// swipeNote has a finger drag root, m's, to the side or down, from its buttons
+// as well, which a drag does not click. Let go past swipeDismiss it goes; short
+// of it, or as the system takes the finger, back to its place.
+func (s *Shell) swipeNote(c *ui.Context, root ui.Element, m *shownNote) {
+	abs := func(v float32) float32 { return max(v, -v) }
+	if !root.Pressed() && !m.gone {
+		m.way = 0
 	}
-	off := s.toastSwipe[id]
-	if dx, dy, ok := root.Dragged(); ok {
-		if sideways {
-			off += dx
-		} else {
-			off = min(0, off+dy)
+	const far = 4096 // than any window is wide
+	root.Draggable(&m.off, ui.DraggableOptions{
+		Axis: m.way, Bounds: &ui.Rect{X: -far, W: 2 * far, H: far}, Rigid: true, Animation: env.MotionToastOut,
+		Snap: func(ui.Point) ui.Point {
+			// Not PressCanceled: MyGo has no word of it for a finger.
+			if _, _, up := root.DragEnded(); up && max(abs(m.off.X), m.off.Y) > swipeDismiss {
+				m.gone = true
+				return m.off // it fades where it was let go
+			}
+			return ui.Point{}
+		},
+	})
+	root.DragOffset() // NoteGround draws anew as it moves
+	if m.way == 0 && m.off != (ui.Point{}) && root.Dragging() {
+		m.way = ui.Vertical // and stays so until the finger lets go
+		if abs(m.off.X) > abs(m.off.Y) {
+			m.way = ui.Horizontal
 		}
-		s.toastSwipe[id] = off
-		return off
 	}
-	if off != 0 && !root.Pressed() {
-		delete(s.toastSwipe, id)
-		if off >= swipeDismiss || off <= -swipeDismiss {
-			c.CloseToast(id)
-		}
-		return 0
-	}
-	return off
-}
-
-// toastFade returns the opacity of a toast and how far from its place it
-// is drawn: it slides in as it shows and fades at the end of its time.
-// left is what ToastParts.Left gives, which stands still while the user
-// holds the toasts.
-func toastFade(c *ui.Context, tt ui.Toast, left time.Duration) (opacity, dy float32) {
-	const fade = 180 * time.Millisecond
-	if tt.Timeout <= 0 || left <= 0 {
-		return 1, 0
-	}
-	switch age := tt.Timeout - left; {
-	case age < fade:
-		f := float32(age) / float32(fade)
-		c.AnimationFrame()
-		return f, 8 * (1 - f)
-	case left < fade:
-		c.AnimationFrame()
-		return float32(left) / float32(fade), 0
-	default:
-		c.After(left - fade)
-		return 1, 0
+	if m.gone {
+		s.dismiss(m)
+		c.Invalidate()
 	}
 }

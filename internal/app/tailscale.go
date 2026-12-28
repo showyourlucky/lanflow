@@ -82,6 +82,7 @@ func (s *Service) detectTailscale() bool {
 // row. A changed address alone refreshes the status. Never call with mu
 // held.
 func (s *Service) storeTailscale(info tailscale.Info, settle bool) bool {
+	ran := s.ranLayers()
 	s.mu.Lock()
 	set := s.state.settings
 	watched := tailscaleWatched(set)
@@ -96,28 +97,38 @@ func (s *Service) storeTailscale(info tailscale.Info, settle bool) bool {
 			return false
 		}
 	}
-	s.state.tsMisses = 0
+	if info.Running() || prev.Running() {
+		s.state.tsMisses = 0
+	} else {
+		s.state.tsMisses++
+	}
 	if info.Key() == prev.Key() {
+		// The conflict the previous run told of may be over: there is no exit
+		// node, or no Tailscale, which may come up only after Lanflow.
+		over := !info.ExitNode && (info.Running() || s.state.tsMisses >= tailscaleGrace)
 		addrs := !slices.Equal(info.Addrs, prev.Addrs)
 		s.state.tailscale = info
 		if addrs {
-			s.setTailscaleStatusLocked(info, tailscaleInput(info, set, s.state.net.DNS))
+			s.setTailscaleStatusLocked(info, tailscaleInput(info, set, s.state.net.DNS), ran)
 		}
 		s.mu.Unlock()
 		if addrs {
 			s.em.emit(TopicStatus)
 		}
+		if over {
+			s.Settle(UntilExitNodeClear)
+		}
 		return false
 	}
 	s.state.tailscale = info
 	ts := tailscaleInput(info, set, s.state.net.DNS)
-	s.setTailscaleStatusLocked(info, ts)
+	is := s.setTailscaleStatusLocked(info, ts, ran)
 	tunOn := set.TUN
-	first := info.Running() && set.TailscaleCompat && !s.state.tsNotified
+	first := is && info.Running() && set.TailscaleCompat && !s.state.tsNotified
 	if first {
 		s.state.tsNotified = true
 	}
-	paused := set.TailscaleBuiltin.Enabled && info.Running() != prev.Running()
+	paused := is && set.TailscaleBuiltin.Enabled && info.Running() != prev.Running()
 	s.mu.Unlock()
 	if info.Running() {
 		s.alog.Infof("Tailscale: interface %s, suffix %q, MagicDNS %v, exit node %v, routes %v, resolvers %d", info.Iface, info.Suffix, info.MagicDNS, info.ExitNode, info.Routes, len(info.Resolvers))
@@ -127,19 +138,18 @@ func (s *Service) storeTailscale(info tailscale.Info, settle bool) bool {
 	s.em.emit(TopicStatus)
 	switch {
 	case paused && info.Running():
-		s.notify(Notice{Kind: "toast", Title: i18n.T("检测到 Tailscale App，内置 Tailscale 已暂停"),
-			Detail: i18n.T("Tailscale App 和内置 Tailscale 只能用一个。退出 Tailscale App 后内置节点会自动启用；也可以关闭内置 Tailscale。")})
+		s.Raise(NewNotice(EvCoexist, i18n.T("检测到 Tailscale App，内置 Tailscale 已暂停"), ""))
 	case paused:
-		s.notify(Notice{Kind: "toast", Title: i18n.T("Tailscale App 已退出，内置 Tailscale 已启用"),
-			Detail: i18n.T("经过澜流的流量改由内置节点访问 tailnet。")})
+		s.Raise(NewNotice(EvCoexist, i18n.T("Tailscale App 已退出，内置 Tailscale 已启用"), ""))
 	}
 	if first {
-		s.notify(Notice{Kind: "toast", Title: i18n.T("检测到 Tailscale，已启用兼容模式"),
-			Detail: i18n.T("tailnet 地址和 MagicDNS 域名将直接经 Tailscale 访问，不经过澜流的节点和 TUN。")})
+		s.Raise(NewNotice(EvCoexist, i18n.T("检测到 Tailscale，已启用兼容模式"), ""))
 	}
-	if info.ExitNode && !prev.ExitNode && tunOn {
-		s.notify(Notice{Kind: "error", Title: i18n.T("Tailscale 正在使用出口节点"),
-			Detail: i18n.T("出口节点和澜流的 TUN 都会接管全部流量，同时开启会互相冲突。请在 Tailscale 中关闭出口节点，或关闭澜流的 TUN 只用系统代理。")})
+	switch {
+	case !info.ExitNode:
+		s.Settle(UntilExitNodeClear)
+	case !prev.ExitNode && tunOn:
+		s.Raise(NewNotice(EvExitNode, i18n.T("Tailscale 出口节点和 TUN 冲突"), i18n.T("两边都在接管全部流量，关掉其中一个。")))
 	}
 	return true
 }
@@ -302,20 +312,21 @@ func (s *Service) tailscaleOwn() func(string) bool {
 }
 
 // tailscaleSettingsChanged reports whether going from old to in (already
-// stored) changes the layer, and refreshes Status.Tailscale when it does.
-// Never call with mu held.
+// stored) changes the layer, and refreshes Status.Tailscale when it does: as
+// coexistSettingsChanged. Never call with mu held.
 func (s *Service) tailscaleSettingsChanged(old, in model.Settings) bool {
 	if reflect.DeepEqual(old.Tailscale, in.Tailscale) && old.TailscaleCompat == in.TailscaleCompat && old.TailscaleBuiltin == in.TailscaleBuiltin {
 		return false
 	}
+	ran := s.ranLayers()
 	s.mu.Lock()
 	info, sysDNS := s.state.tailscale, s.state.net.DNS
 	before, after := tailscaleInput(info, old, sysDNS), tailscaleInput(info, in, sysDNS)
 	if reflect.DeepEqual(before, after) {
 		s.mu.Unlock()
-		return false
+		return !ran.has(layerTailscale, layersOf(profile.Coexist{}, after))
 	}
-	s.setTailscaleStatusLocked(info, after)
+	s.setTailscaleStatusLocked(info, after, ran)
 	s.mu.Unlock()
 	s.em.emit(TopicStatus)
 	return true
@@ -340,7 +351,7 @@ func (s *Service) recheckTailscale() {
 		return
 	}
 	if s.storeTailscale(info, false) {
-		s.reapplyLayers(i18n.T("Tailscale 兼容设置未能生效"))
+		s.reapplyLayers(i18n.T("Tailscale 兼容设置没有生效"))
 	}
 }
 
@@ -374,7 +385,7 @@ func (s *Service) tailscaleTUNConflict(other string) string {
 	if !info.Running() || other != info.Iface {
 		return ""
 	}
-	return i18n.T("Tailscale 正在使用出口节点，接管了全部流量。请在 Tailscale 中关闭出口节点后再开启澜流的 TUN；不关闭时可只用系统代理，tailnet 仍可直接访问")
+	return i18n.T("Tailscale 正在使用出口节点，接管了全部流量。请在 Tailscale 中关闭出口节点后再开启 Lanflow 的 TUN；不关闭时可只用系统代理，tailnet 仍可直接访问")
 }
 
 // cleanTailscaleConfig normalises the user's lists: valid entries only,
@@ -461,10 +472,10 @@ func tailscaleReport(set model.Settings, st model.TailscaleState, resolvers []ta
 	case !set.TailscaleCompat:
 		note(i18n.T("Tailscale 兼容已关闭：tailnet 地址和 MagicDNS 域名按订阅规则处理，开启 TUN 时通常无法访问。"))
 	case !st.Running:
-		note(i18n.T("未检测到 Tailscale。Tailscale 连上后，澜流会在 10 秒内自动应用兼容配置。"))
+		note(i18n.T("未检测到 Tailscale。Tailscale 连上后，Lanflow 会在 10 秒内自动应用兼容配置。"))
 	default:
 		if st.ExitNode {
-			note(i18n.T("Tailscale 正在使用出口节点：它和澜流的 TUN 不能同时开启。可关闭出口节点，或只用澜流的系统代理。"))
+			note(i18n.T("Tailscale 正在使用出口节点：它和 Lanflow 的 TUN 不能同时开启。可关闭出口节点，或只用 Lanflow 的系统代理。"))
 		}
 		if st.Suffix == "" && len(resolvers) == 0 {
 			note(i18n.T("未能确定 tailnet 的 MagicDNS 后缀（未找到 tailscale 命令行，也没有读到它的解析器）。经系统代理访问 tailnet 域名时，请把后缀（如 tail1234.ts.net）加入「Tailscale 兼容 › 配置…」的域名（设置项 Tailscale.Domains）。"))

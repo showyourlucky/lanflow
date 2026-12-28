@@ -127,11 +127,36 @@ func TestUIStateSaver(t *testing.T) {
 func TestFmtDateByLanguage(t *testing.T) {
 	t.Cleanup(func() { i18n.SetLang(i18n.ZH) })
 	d := time.Date(2026, 11, 1, 10, 21, 0, 0, time.Local)
-	if got := FmtDate(d); got != "2026-11-01" {
-		t.Errorf("zh %q", got)
+	for lang, want := range map[string]string{
+		i18n.ZH: "2026-11-01", i18n.EN: "Nov 1, 2026", i18n.JA: "2026/11/01", i18n.KO: "2026. 11. 1.",
+	} {
+		i18n.SetLang(lang)
+		if got, gotT := FmtDate(d), FmtDateTime(d); got != want || gotT != want+" 10:21" {
+			t.Errorf("%s: %q %q", lang, got, gotT)
+		}
 	}
-	i18n.SetLang(i18n.EN)
-	if got, gotT := FmtDate(d), FmtDateTime(d); got != "Nov 1, 2026" || gotT != "Nov 1, 2026 10:21" {
-		t.Errorf("en %q %q", got, gotT)
+}
+
+// TestRuleTypeLabel: the core's rule types are shown as the config spells
+// them; a config spelling and an unknown type stay as they are.
+func TestProtoName(t *testing.T) {
+	for typ, want := range map[string]string{"Vmess": "VMess", "Vless": "VLESS", "vmess": "VMess", "VLESS": "VLESS", "Trojan": "Trojan", "SS": "SS", "": ""} {
+		if got := ProtoName(typ); got != want {
+			t.Errorf("%q: %q, want %q", typ, got, want)
+		}
+	}
+}
+
+func TestRuleTypeLabel(t *testing.T) {
+	for in, want := range map[string]string{
+		"GeoSite": "GEOSITE", "GeoIP": "GEOIP", "DomainSuffix": "DOMAIN-SUFFIX",
+		"IPCIDR": "IP-CIDR", "IPCIDR6": "IP-CIDR6", "Match": "MATCH", "RuleSet": "RULE-SET",
+		"RULE-SET": "RULE-SET", "GEOSITE": "GEOSITE", "IP-CIDR": "IP-CIDR",
+		"RematchName":  "REMATCH-NAME",
+		"SomethingNew": "SomethingNew", "": "",
+	} {
+		if got := RuleTypeLabel(in); got != want {
+			t.Errorf("RuleTypeLabel(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

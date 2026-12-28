@@ -24,6 +24,7 @@ import (
 
 const (
 	topoPad      = 12.0
+	topoPadX     = 24.0 // the page's margin, as its title (DESIGN.md §4.2)
 	topoHeaderH  = 20.0
 	topoNodeW    = 8.0
 	topoGap      = 6.0
@@ -126,7 +127,8 @@ func topologyCaptureChains(conns []model.Connection) []model.Connection {
 }
 
 // topology draws the 拓扑 view under the header.
-func (p *Page) topology(c *ui.Context, t *ui.Theme, active, closed []model.Connection) {
+func (p *Page) topology(c *ui.Context, active, closed []model.Connection) {
+	t, k, s := c.Theme(), env.Tokens(c), env.Sizes(c)
 	tp := &p.topo
 	lim := tp.limit()
 	px := p.e.API.Proxies()
@@ -174,13 +176,21 @@ func (p *Page) topology(c *ui.Context, t *ui.Theme, active, closed []model.Conne
 		if strings.TrimSpace(p.query) != "" {
 			p.e.Kit.Empty(c, "search", i18n.Tf("没有匹配“%s”的连接", strings.TrimSpace(p.query)), "", nil)
 		} else {
-			p.e.Kit.Empty(c, "conns", i18n.T("暂无活动连接"), i18n.T("有连接经过澜流时，这里会画出它们从设备到目标的路径。"), nil)
+			p.e.Kit.Empty(c, "conns", i18n.T("暂无活动连接"), "", nil)
 		}
 		return
 	}
 	reduce := c.Preferences().ReduceMotion
 
-	m := ui.Box(c.Key("topology")).Grow(1).FillWidth().Clip().Label(i18n.T("网络拓扑")).Description(topoDescription(g))
+	colors := p.topoColors(t, g)
+	var sizes topoText
+	sizes.label, _ = env.TextStyle(c, env.TextMini)
+	sizes.sub, _ = env.TextStyle(c, env.TextMini)
+	// A card on the page's color, as the list's table.
+	var m ui.Element
+	env.Card(c).Grow(1).MinHeight(0).Clip().Margin(0, s.PagePad, s.PagePad, s.PagePad).Children(func() {
+		m = ui.Box(c.Key("topology")).Grow(1).FillWidth().Clip().Label(i18n.T("网络拓扑")).Description(topoDescription(g))
+	})
 	// Hover and click use the geometry of the last paint.
 	tp.hover.node, tp.hover.link = -1, -1
 	if x, y, over := m.PointerPosition(); over && len(tp.layout.Boxes) == len(g.Nodes) {
@@ -208,11 +218,17 @@ func (p *Page) topology(c *ui.Context, t *ui.Theme, active, closed []model.Conne
 	// moving between builds.
 	m.Draw(func(pt *ui.Painter, r ui.Rect) {
 		nodeW, linkW, moving := tp.smooth(g, pt.Now(), reduce)
-		tp.draw(pt, r, t, g, nodeW, linkW)
+		tp.draw(pt, r, k, colors, sizes, g, nodeW, linkW)
 		if moving {
 			pt.AnimationFrameRate(topoFPS)
 		}
 	})
+}
+
+// topoColors are the colors of the graph's routes: the list's, its nodes
+// first and in its order, so that a node has one color in both views.
+func (p *Page) topoColors(t *ui.Theme, g *Graph) map[string]ui.Color {
+	return env.RouteColorsFor(t, p.exits, slices.Concat(p.nodes, g.Routes)...)
 }
 
 // showInList switches to the list view filtered to q.
@@ -301,30 +317,33 @@ func (tp *topology) smooth(g *Graph, now time.Time, reduce bool) (nodes, links [
 }
 
 // routeColor is the colour of the traffic leaving through route, as the
-// exit map colours its routes: the main one in the accent, the rest in
-// turn; DIRECT green, REJECT red, unknown muted.
-func routeColor(route string, g *Graph, t *ui.Theme) ui.Color {
-	switch route {
-	case "DIRECT":
-		return t.Success
-	case "REJECT":
-		return t.Danger
-	case "":
-		return t.TextMuted
-	}
-	for i, r := range g.Routes {
-		if r == route {
-			if i == 0 {
-				return t.Accent
-			}
-			return env.RouteColors[(i-1)%len(env.RouteColors)]
+// overview and the statistics give it (env.RouteColorsFor).
+func routeColor(route string, colors map[string]ui.Color, k *env.TokenSet) ui.Color {
+	if route != "" {
+		key, _, _ := env.CanonicalRoute(route)
+		if col, ok := colors[key]; ok {
+			return col
 		}
 	}
-	return t.TextMuted
+	return k.Muted
 }
 
+// legibleAlpha is the least alpha from a on at which col over ground is told
+// from it at 3:1; 1 where none does.
+func legibleAlpha(col, ground ui.Color, a float32) float32 {
+	for ; a < 1; a += 0.05 {
+		if procicon.Contrast(col.Alpha(a).Over(ground), ground) >= 3 {
+			return a
+		}
+	}
+	return 1
+}
+
+// topoText are the sizes of the labels' two lines.
+type topoText struct{ label, sub float32 }
+
 // draw paints the graph in r.
-func (tp *topology) draw(pt *ui.Painter, r ui.Rect, t *ui.Theme, g *Graph, nodeW, linkW []float64) {
+func (tp *topology) draw(pt *ui.Painter, r ui.Rect, k *env.TokenSet, colors map[string]ui.Color, sizes topoText, g *Graph, nodeW, linkW []float64) {
 	tp.area = r
 	if r.W < 120 || r.H < 60 {
 		tp.layout = Layout{}
@@ -333,8 +352,8 @@ func (tp *topology) draw(pt *ui.Painter, r ui.Rect, t *ui.Theme, g *Graph, nodeW
 	// The last column's labels sit to the right of its bars.
 	lastLabelW := float32(math.Min(150, float64(r.W)*0.17))
 	lo := LayoutOptions{
-		X: r.X + topoPad, Y: r.Y + topoPad + topoHeaderH,
-		W: r.W - 2*topoPad - lastLabelW, H: r.H - 2*topoPad - topoHeaderH,
+		X: r.X + topoPadX, Y: r.Y + topoPad + topoHeaderH,
+		W: r.W - 2*topoPadX - lastLabelW, H: r.H - 2*topoPad - topoHeaderH,
 		NodeW: topoNodeW, Gap: topoGap, MinH: topoMinH,
 		NodeWeights: nodeW, LinkWeights: linkW,
 	}
@@ -347,7 +366,7 @@ func (tp *topology) draw(pt *ui.Painter, r ui.Rect, t *ui.Theme, g *Graph, nodeW
 
 	// Column headers.
 	for c := Column(0); c < numColumns; c++ {
-		pt.RichText(l.ColumnX[c], r.Y+topoPad, 0, ui.Span{Text: i18n.T(columnTitles[c]), Size: 11, Weight: 600, Color: t.TextMuted})
+		pt.RichText(l.ColumnX[c], r.Y+topoPad, 0, ui.Span{Text: i18n.T(columnTitles[c]), Size: sizes.label, Weight: 600, Color: k.Muted})
 	}
 	// Bands, dim ones first so lit ones draw over them.
 	for pass := 0; pass < 2; pass++ {
@@ -355,13 +374,17 @@ func (tp *topology) draw(pt *ui.Painter, r ui.Rect, t *ui.Theme, g *Graph, nodeW
 			if (pass == 0) == b.Highlight {
 				continue
 			}
-			col := routeColor(g.Links[b.Link].Route, g, t)
-			alpha := float32(0.3)
+			col := routeColor(g.Links[b.Link].Route, colors, k)
+			alpha := float32(env.FadeBand)
 			switch {
 			case b.Highlight:
-				alpha = 0.72
+				alpha = env.FadeBandLit
 			case b.Dim:
-				alpha = 0.08
+				alpha = env.FadeBandDim
+			}
+			// Under increased contrast a band that is not faded away shows.
+			if k.OutlineWidth > 0 && !b.Dim {
+				alpha = legibleAlpha(col, k.Card, alpha)
 			}
 			pt.FillPath(bandPath(&tp.path, b), col.Alpha(alpha))
 		}
@@ -369,19 +392,19 @@ func (tp *topology) draw(pt *ui.Painter, r ui.Rect, t *ui.Theme, g *Graph, nodeW
 	// Nodes and labels.
 	for _, b := range l.Boxes {
 		n := g.Nodes[b.Node]
-		col := t.Text.Alpha(0.75)
+		col := k.Text.Alpha(env.FadeBar)
 		if n.Column == ColNode {
-			col = routeColor(n.Route, g, t)
+			col = routeColor(n.Route, colors, k)
 		}
 		if n.Other {
-			col = t.TextMuted.Alpha(0.6)
+			col = k.Muted.Alpha(env.FadeBarFolded)
 		}
-		textCol := t.Text
-		if hovering && !lit[b.Node] {
-			col = col.Alpha(0.3)
-			textCol = t.TextMuted.Alpha(0.6)
+		textCol, subCol := k.Text, k.Muted
+		dim := hovering && !lit[b.Node]
+		if dim {
+			col = col.Alpha(env.FadeBarDim) // the words are not faded
 		} else if lit[b.Node] && b.Node == tp.hover.node {
-			pt.Fill(ui.Rect{X: b.X - 2, Y: b.Y - 2, W: b.W + 4, H: b.H + 4}, col.Alpha(0.35), 4)
+			pt.Fill(ui.Rect{X: b.X - 2, Y: b.Y - 2, W: b.W + 4, H: b.H + 4}, col.Alpha(env.FadeBarGlow), 4)
 		}
 		pt.Fill(ui.Rect{X: b.X, Y: b.Y, W: b.W, H: b.H}, col, 2)
 		maxW := labelW
@@ -399,18 +422,22 @@ func (tp *topology) draw(pt *ui.Painter, r ui.Rect, t *ui.Theme, g *Graph, nodeW
 		if icon {
 			maxW -= topoIconSize + topoLabelGap
 		}
-		label := ui.Span{Text: tp.elided(pt, n.Label, maxW, 11, 500), Size: 11, Weight: 500, Color: textCol}
+		label := ui.Span{Text: tp.elided(pt, n.Label, maxW, sizes.label, 500, n.Column == ColNode), Size: sizes.label, Weight: 500, Color: textCol}
 		// Measure label once (both width and height) instead of twice per node.
 		lw, lh := pt.MeasureText(0, label)
 		sub := ""
 		if b.H >= lh*2+2 {
-			sub = topoSub(n, tp.byTotal == 1)
+			var short string
+			sub, short = topoSub(n, tp.byTotal == 1)
+			if tp.elided(pt, sub, maxW, sizes.sub, 400, false) != sub {
+				sub = short
+			}
 		}
 		y := b.Y + (b.H-lh)/2
 		var sw, sh float32
 		var subSpan ui.Span
 		if sub != "" {
-			subSpan = ui.Span{Text: tp.elided(pt, sub, maxW, 10, 400), Size: 10, Color: t.TextMuted}
+			subSpan = ui.Span{Text: tp.elided(pt, sub, maxW, sizes.sub, 400, false), Size: sizes.sub, Color: subCol}
 			sw, sh = pt.MeasureText(0, subSpan)
 			y = b.Y + (b.H-lh-sh)/2
 		}
@@ -424,10 +451,13 @@ func (tp *topology) draw(pt *ui.Painter, r ui.Rect, t *ui.Theme, g *Graph, nodeW
 			hw += topoIconSize + topoLabelGap
 		}
 		if hw > 0 {
-			pt.Fill(ui.Rect{X: x - 3, Y: y - 1, W: hw + 6, H: lh + sh + 2}, t.Background.Alpha(0.72), 3)
+			pt.Fill(ui.Rect{X: x - 3, Y: y - 1, W: hw + 6, H: lh + sh + 2}, k.Card.Alpha(env.FadeHalo), 3)
 		}
 		if icon {
 			tp.icons.Paint(pt, n.Path, ui.Rect{X: x, Y: y + (lh-topoIconSize)/2, W: topoIconSize, H: topoIconSize})
+			if dim {
+				pt.Fill(ui.Rect{X: x, Y: y + (lh-topoIconSize)/2, W: topoIconSize, H: topoIconSize}, k.Card.Alpha(env.FadeIcon), 0)
+			}
 			x += topoIconSize + topoLabelGap
 		}
 		pt.RichText(x, y, 0, label)
@@ -437,12 +467,14 @@ func (tp *topology) draw(pt *ui.Painter, r ui.Rect, t *ui.Theme, g *Graph, nodeW
 	}
 }
 
-// topoSub is the second line of a node: its connections and traffic.
-func topoSub(n Node, byTotal bool) string {
+// topoSub is the second line of a node: its connections and traffic, and the
+// traffic alone for where there is no room for both.
+func topoSub(n Node, byTotal bool) (full, short string) {
+	short = env.FmtSpeed(n.UpSpeed + n.DownSpeed)
 	if byTotal {
-		return i18n.Tn(n.Count, "%d 个连接 · %s", n.Count, env.FmtBytes(n.Upload+n.Download))
+		short = env.FmtBytes(n.Upload + n.Download)
 	}
-	return i18n.Tn(n.Count, "%d 个连接 · %s", n.Count, env.FmtSpeed(n.UpSpeed+n.DownSpeed))
+	return i18n.Tn(n.Count, "%d 个连接 · %s", n.Count, short), short
 }
 
 // topoStats is the tooltip's figures.
@@ -456,7 +488,8 @@ func topoDescription(g *Graph) string {
 	b.WriteString(i18n.Tn(len(g.Paths), "%d 个连接的流向，从来源经进程、规则、代理组、节点到目标。", len(g.Paths)))
 	var nodes []string
 	for _, ni := range g.Columns[ColNode] {
-		nodes = append(nodes, g.Nodes[ni].Label)
+		n := g.Nodes[ni]
+		nodes = append(nodes, i18n.Tn(n.Count, "%s · %d 个连接", n.Label, n.Count))
 	}
 	if len(nodes) > 0 {
 		b.WriteString(i18n.Tf("节点：%s", strings.Join(nodes, i18n.T("、"))))
@@ -500,28 +533,33 @@ type elideKey struct {
 	maxW   int
 	size   int
 	weight int
+	middle bool
 }
 
 // elided shortens s with an ellipsis to fit maxW, caching the result: for
-// the node names, which stay while their widths change little.
-func (tp *topology) elided(pt *ui.Painter, s string, maxW, size float32, weight int) string {
-	key := elideKey{s, int(maxW), int(size), weight}
+// the node names, which stay while their widths change little. A proxy's name
+// loses its middle, any other its end.
+func (tp *topology) elided(pt *ui.Painter, s string, maxW, size float32, weight int, middle bool) string {
+	key := elideKey{s, int(maxW), int(size), weight, middle}
 	if v, ok := tp.elide[key]; ok {
 		return v
 	}
 	if tp.elide == nil || len(tp.elide) > 2000 {
 		tp.elide = map[elideKey]string{}
 	}
-	out := elide(pt, s, maxW, size, weight)
+	out := elide(pt, s, maxW, size, weight, middle)
 	tp.elide[key] = out
 	return out
 }
 
-// elide shortens s with an ellipsis to fit maxW.
-func elide(pt *ui.Painter, s string, maxW, size float32, weight int) string {
+// elide shortens s with an ellipsis to fit maxW, in its middle or at its end.
+func elide(pt *ui.Painter, s string, maxW, size float32, weight int, middle bool) string {
 	fits := func(x string) bool {
 		w, _ := pt.MeasureText(0, ui.Span{Text: x, Size: size, Weight: weight})
 		return w <= maxW
+	}
+	if middle {
+		return env.CutMiddle(s, fits)
 	}
 	out := s
 	if !fits(s) {

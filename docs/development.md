@@ -19,9 +19,11 @@ go tool mygo dev
 LANFLOW_FAKE=1 go tool mygo dev
 ```
 
-澜流分为后台服务进程（`Lanflow --service`）和窗口进程（默认）。窗口进程发现服务没在运行时，会用同一个可执行文件带 `--service` 拉起它；`LANFLOW_SINGLE=1` 以拆分前的单进程方式运行，用于排障。详见 [service-split.md](service-split.md)。
+Lanflow 分为后台服务进程（`Lanflow --service`）和窗口进程（默认）。窗口进程发现服务没在运行时，会用同一个可执行文件带 `--service` 拉起它；`LANFLOW_SINGLE=1` 以拆分前的单进程方式运行，用于排障。详见 [service-split.md](service-split.md)。
 
-本机接口可以用模拟后端试：`LANFLOW_FAKE=1 LANFLOW_SOCKET=/tmp/lf.sock go run .`，另开终端 `LANFLOW_SOCKET=/tmp/lf.sock go run . ctl status`。
+开发版（`go run`、`go build`、`mygo dev`）与正式版共用数据目录和本机接口，所以启动时先看接口由谁提供：是另一份可执行文件（通常就是正在用的正式版）时，提示后退出，不结束它，也不碰它的内核和数据；要用真实服务调试，先退出正式版，并等它的进程和内核都结束。自己上一次留下的服务照常复用或替换。`go run` 每次的可执行文件路径都不同，它留下的后台服务也算另一份，要先从托盘退出；反复调试用 `mygo dev`。
+
+模拟数据（`LANFLOW_FAKE=1`）使用单独的本机接口，可以和正式版同时运行，也可以用来试 ctl：`LANFLOW_FAKE=1 go run .`，另开终端 `LANFLOW_FAKE=1 go run . ctl status`。`LANFLOW_SOCKET` 只换接口地址，不换数据目录：真实服务即使另指定了地址，正式版在运行时也不会启动。开发版不改开机启动项和链接（`lanflow://`、`clash://`）的注册，这两项用打包版测试。
 
 ### 测试与检查
 
@@ -29,6 +31,7 @@ LANFLOW_FAKE=1 go tool mygo dev
 go vet ./... && go tool mygo vet .
 CGO_ENABLED=0 go test -shuffle=on ./...
 go test -race -shuffle=on ./...       # 需要 cgo（macOS 自带的工具链即可）
+go run ./scripts/testparts -part 1/8 -race -shuffle=on   # 只跑 CI（Linux）八份里的第 1 份
 go run honnef.co/go/tools/cmd/staticcheck@latest ./...
 go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 go mod tidy -diff
@@ -41,7 +44,7 @@ CI 使用的 staticcheck 与 govulncheck 版本固定在 `.github/workflows/ci.y
 - `LANFLOW_LIVE_SYSPROXY=1 go test -run LiveSystemProxy ./internal/app/`：实测系统代理（只用直连节点，几秒后自动恢复原设置）。
 - `scripts/vm-e2e.sh` 在虚拟机里运行 `LANFLOW_LIVE_E2E` 测试；`scripts/vm-tun-test.sh <虚拟机名>` 实测 TUN（安装权限组件、开启 TUN、关闭后路由恢复、卸载无残留）。
 
-`go run ./tools/landgrid` 重新生成出口地图用的陆地点阵 `internal/geo/land_data.go`（Natural Earth 数据）。
+`go run ./tools/landgrid` 用 Natural Earth 数据重新生成出口地图画的陆地轮廓 `internal/geo/land_outline_data.go`。
 
 ## 目录
 
@@ -60,15 +63,15 @@ CI 使用的 staticcheck 与 govulncheck 版本固定在 `.github/workflows/ci.y
 | `internal/platform/atrust` | 深信服 aTrust 等分隧道 VPN 的检测 |
 | `internal/platform/procicon` | 应用图标 |
 | `internal/platform/helper`、`cmd/lanflow-helper` | TUN 权限组件（macOS LaunchDaemon / Windows 服务） |
-| `internal/geo`、`internal/locate` | 节点名识别、Cloudflare trace 实测、中转分析、陆地点阵 |
-| `internal/applog` | 澜流运行日志与本地错误收集 |
-| `internal/i18n` | 界面文案（简体中文为源语言，另有英文） |
+| `internal/geo`、`internal/locate` | 节点名识别、Cloudflare trace 实测、中转分析、陆地轮廓数据 |
+| `internal/applog` | Lanflow 运行日志与本地错误收集 |
+| `internal/i18n` | 界面文案（简体中文为源语言，另有英文、日文和韩文） |
 | `internal/netx`、`internal/fsx`、`internal/seqring` | 不走系统代理的 HTTP 客户端、原子写文件、跨进程增量读取用的环形缓冲 |
 | `internal/view/...` | 界面：外壳、托盘与各页面 |
 | `internal/rpc` | 本机接口（JSON-RPC 服务端、权限分级、审计与撤销）与方法清单 |
 | `internal/ctl`、`internal/mcp`、`skills/lanflow` | `lanflow ctl`、`lanflow mcp` 与配套的 Claude skill |
-| `scripts/` | 下载内核、准备打包资源与许可证材料、构建应用、虚拟机测试 |
-| `tools/landgrid` | 生成陆地点阵数据 |
+| `scripts/` | 下载内核、准备打包资源与许可证材料、构建应用、虚拟机测试、CI 分份跑测试 |
+| `tools/landgrid` | 生成陆地轮廓 |
 | `examples/feedback-worker` | 反馈上报服务的 Cloudflare Worker 示例 |
 
 技术方案见 [architecture.md](architecture.md)、[service-split.md](service-split.md)（后台服务与本机接口）、[capture.md](capture.md)（HTTPS 解密）、[config-sync.md](config-sync.md)、[advanced.md](advanced.md)、[exit-map.md](exit-map.md)、[feedback-api.md](feedback-api.md)。
@@ -84,7 +87,7 @@ CI 使用的 staticcheck 与 govulncheck 版本固定在 `.github/workflows/ci.y
   - `mygo vet`；对 darwin/arm64、windows/amd64、linux/amd64、windows/arm64 执行 `go vet`，对 linux/amd64、windows/arm64 执行 `go build`。
   - staticcheck、govulncheck：都是必过项，有告警即失败。
 - **Android build**（Linux）：装好 API 36、NDK 29、JDK 17 后运行 `scripts/build-android.sh`（从源码编译内核并打 arm64 APK，用 runner 的调试密钥签名），保证发布时安卓不会编不过。
-- **Test**（macOS、Windows、Linux）：先用 `fetch-core.sh` 下载内核和地理数据（有缓存；仓库变量 `CI_SKIP_CORE=1` 可跳过下载），再跑一遍 `go test`，都带 `-shuffle=on`，macOS 和 Linux 另带 `-race`。失败时完整的测试输出（含界面测试打印的页面元素位置）作为 `test-output-<系统>` 产物保留 14 天；输出里的 `-shuffle=<种子>` 可用来在本地复现同样的顺序。
+- **Test**（macOS、Windows、Linux）：先用 `fetch-core.sh` 下载内核和地理数据（有缓存；仓库变量 `CI_SKIP_CORE=1` 可跳过下载），再跑一遍 `go test`，都带 `-shuffle=on`，Linux 另带 `-race`，macOS 除界面测试（`internal/view/...`）和 `internal/app/...` 外也带（这两处的竞态检测只由 Linux 负责：它们在 macOS 上要占满机器，让多次 CI 互相排队）。测试由 `scripts/testparts` 分成几份同时跑（macOS 2 份、Linux 8 份、Windows 2 份，作业名 `Test part …`）：测试名从源码里读，新测试自动进入某一份；`Test (<系统>)` 再核对每个测试恰好跑过一次、各份都通过。每一份先把测试一次编译好，再按处理器个数同时跑若干个测试进程，耗时长的先跑，界面等大包拆成多个进程。各份的耗时按 `scripts/testparts/costs.txt` 估算（带与不带竞态检测各一个秒数），目标是每份 15 分钟内；某一份明显偏慢时，先看有没有白等或重复做重活的测试，再按 CI 日志改那里；macOS 第 1 份还要编译 iOS 隧道内核，用 `-less` 少分一些测试。失败时完整的测试输出（含界面测试打印的页面元素位置）作为 `test-output-<系统>-<第几份>` 产物保留 14 天；输出里的 `-shuffle=<种子>` 加上同一份的 `-part`，可用来在本地复现同样的顺序。
 
 ## 开发构建（Dev Build）
 
@@ -114,9 +117,22 @@ scripts/build-app.sh darwin arm64             # build/darwin-arm64/Lanflow.app �
 
 要用 `scripts/build-app.sh` 而不是直接 `go tool mygo build`：`prepare-resources.sh` 会把权限组件的版本和（macOS 上）它的 SHA-256 写到 `bin/<平台>/app-ldflags`，`build-app.sh` 通过 `MYGO_LDFLAGS` 把它们链接进应用，安装 TUN 权限组件前据此核对。直接构建出的应用没有这层校验，与发布版不一致。
 
-应用图标的源文件是 `scripts/icon/icon.svg`（菜单栏图标的三道波浪，见 `internal/view/trayart`，放大 45 倍放在天蓝到蓝的渐变圆角方块上）；改动后运行 `go run ./scripts/icon` 重新生成 MyGo 打包用的 `resources/icon.png`（1024×1024，各平台的 .icns / .ico 由它生成）。
+应用图标是一只家燕，源文件是 `scripts/icon/icon.svg`（浅色）和 `icon-dark.svg`（深色）。改动后运行 `go run ./scripts/icon`，重新生成下面这些文件，与源文件一起提交：
+
+| 文件 | 用在哪里 |
+| --- | --- |
+| `resources/icon.png` | 1024×1024 浅色版，MyGo 用它生成 `.ico`、Linux 图标 |
+| `scripts/icon/out/Assets.car` | macOS 图标，随系统外观切换深浅；由同目录的 `AppIcon.icon` 编译，需要 macOS 和 Xcode 26 以上。提交编译结果，构建时就不要求 Xcode 版本 |
+| `scripts/icon/out/ios-light.png`、`ios-dark.png` | iOS 图标的浅色和深色版，`scripts/build-ios.sh` 使用 |
+| `scripts/icon/out/android-foreground.png` | 安卓启动器图标的前景层 |
+| `…/res/drawable-nodpi/ic_lanflow_logo.png` | 安卓小组件里的标志 |
+| `internal/view/applogo/icon-*.png`、`system-*.png` | 应用图标的各种配色：前者用在「设置 › 主题配置」和「关于」里，后者交给 Dock 或任务栏 |
+
+菜单栏（托盘）图标是同一只燕子的单色剪影，画在 `internal/view/trayart`；安卓的通知和快捷开关图标（`ic_notif_vpn.xml`、`ic_tile_vpn.xml`）用同一个轮廓，改动时要一起改。
 
 `prepare-resources.sh` 同时生成 `resources/<平台>/licenses/`（由 `scripts/collect-licenses.sh` 完成），随应用一起打包：Mihomo 的 GPL-3.0 许可证全文（`fetch-core.sh` 从 Mihomo 仓库的对应 tag 下载并校验）、指向该版本源代码的说明、地理数据库的来源与署名，以及编入程序的每个 Go 模块的许可证文件（从本机 Go module cache 复制）。清单见 [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md)。
+
+手机版的内核随各自的隧道构建，只需要地理数据库：`scripts/build-ios.sh` 和 `scripts/build-android.sh` 会调用 `scripts/prepare-geo.sh <ios|android>`，把它们下载校验后放进 `resources/geo/`，并写好来源与署名；离线时用 `SKIP_GEO=1` 沿用 `bin/geo/` 里已有的文件。
 
 没有设置 `MYGO_UPDATER_PRIVATE_KEY` 时，构建只产出应用和安装包，不产出更新包与更新清单（见下文「应用自动更新」）。
 
@@ -138,7 +154,7 @@ scripts/build-app.sh darwin arm64             # build/darwin-arm64/Lanflow.app �
 
 GitHub Actions（`.github/workflows/release.yml`）随后：
 
-- **校验**（validate）：tag 与上述版本号一致；tag 指向的提交在 main 上；更新签名密钥 `MYGO_UPDATER_PRIVATE_KEY` 已配置；权限组件版本检查通过。地理数据库上游只有每天滚动更新的 `latest`，所以在这里只下载一次，两个平台的构建作业使用同一份并按 SHA-256 核对；三个文件的 SHA-256 写进 Release 说明和各平台的构建信息。
+- **校验**（validate）：tag 与上述版本号一致；tag 指向的提交在 main 上；更新签名密钥 `MYGO_UPDATER_PRIVATE_KEY` 已配置；权限组件版本检查通过。地理数据库上游只有每天滚动更新的 `latest`，所以在这里只下载一次，各平台的构建作业使用同一份并按 SHA-256 核对；三个文件的 SHA-256 写进 Release 说明和各平台的构建信息。
 - **等待 CI**（wait-ci，与构建并行）：该提交要有一次成功的 CI 运行（推送到 main 或在 tag 上手动触发的才算，PR 的不算）；还在运行就等待，最多 45 分钟；没有或失败则终止，可以在 tag 上手动触发 CI 后重跑。vet、竞态检测、staticcheck、govulncheck、交叉编译和完整的单元 / 界面测试都依赖这次 CI 的结果，构建作业里不再重复。
 - **构建**（macOS、Windows、Linux）：准备资源后，只对用到真实内核和地理数据的包（`internal/core`、`controller`、`locate`、`profile`、`capture/agent`、`app`）运行测试，确保它们针对将要发布的内核与数据通过；再用 `scripts/build-app.sh` 构建 macOS arm64 / amd64 的 `.dmg`、Windows 安装程序、Linux amd64 / arm64 的 `.deb`、`.rpm` 和安装脚本用的归档（见 [linux.md](linux.md)），以及签名的更新包、增量包和更新清单；最后核对包内的权限组件摘要、地理数据库和许可证材料。
 - **构建**（Android）：仓库有发布密钥（`ANDROID_KEYSTORE_BASE64` 等，见 [phone-android.md](phone-android.md#发布)）时，用 `scripts/build-android.sh` 构建并签名 `lanflow-<版本>-android-arm64.apk`，Release 说明里加一段安卓说明；没有密钥时跳过并在运行页给出警告，Release 不带 APK。
@@ -148,7 +164,7 @@ GitHub Actions（`.github/workflows/release.yml`）随后：
 
 ## 应用自动更新
 
-澜流用 MyGo 的签名更新（`mygo.Updater`）：「设置 › 常规 › 关于」里的「检查更新」和「下载并重启」，以及每天启动时的一次自动检查（可在同一处关闭）。「下载并重启」会先让后台服务按正常退出流程结束（恢复系统代理与 DNS、停止解密子进程、停止内核并确认端口释放），再启动新版本。
+Lanflow 用 MyGo 的签名更新（`mygo.Updater`）：「设置 › 关于」里的「检查更新」和「下载并重启」，以及每天启动时的一次自动检查（可在同一处关闭）。「下载并重启」会先让后台服务按正常退出流程结束（恢复系统代理与 DNS、停止解密子进程、停止内核并确认端口释放），再启动新版本。
 
 更新源在 `mygo.json` 的 `updates` 块里：
 

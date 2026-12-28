@@ -1,10 +1,12 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,6 +130,9 @@ func TestProxyProviders(t *testing.T) {
 				SubscriptionInfo: &controller.SubscriptionInfo{Upload: 1, Download: 2, Total: 10, Expire: 1800000000}},
 			"自建": {Name: "自建", Type: "Proxy", VehicleType: "File", Proxies: []controller.Proxy{{Name: "美国 05"}}},
 		}
+		for _, n := range []string{"香港 01", "东京 03", "美国 05"} {
+			delete(h.ctrl.proxies, n) // GET /proxies does not list them
+		}
 	})
 	if h.s.ProxyProviders() != nil && len(h.s.ProxyProviders()) != 0 {
 		t.Fatal("providers before start")
@@ -170,6 +175,67 @@ func TestProxyProviders(t *testing.T) {
 	for _, p := range h.s.ProxyProviders() {
 		if p.Updating || p.Checking {
 			t.Fatalf("busy flag left behind: %+v", p)
+		}
+	}
+}
+
+// TestOwnProvidersHidden: what the core lists as providers for the
+// configuration itself and for Lanflow's hidden group is not among the user's;
+// a group with nodes of its own is (配置内).
+func TestOwnProvidersHidden(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		h.ctrl.pprovs = map[string]controller.ProxyProvider{
+			"机场":       {Name: "机场", VehicleType: "HTTP"},
+			"default":  {Name: "default", VehicleType: "Compatible", Proxies: []controller.Proxy{{Name: "香港 01"}}},
+			probeGroup: {Name: probeGroup, VehicleType: "Compatible", Proxies: []controller.Proxy{{Name: "香港 01"}}},
+			"节点选择":     {Name: "节点选择", VehicleType: "Compatible", Proxies: []controller.Proxy{{Name: "香港 01"}}},
+		}
+	})
+	if err := h.s.StartCore(); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, p := range h.s.ProxyProviders() {
+		names = append(names, p.Name)
+	}
+	if want := []string{"机场", "节点选择"}; !slices.Equal(names, want) {
+		t.Errorf("providers %q, want %q", names, want)
+	}
+}
+
+// TestProvidersRead: the snapshot tells whether the providers could be read,
+// also where none of them is the user's, and a change of that is announced.
+func TestProvidersRead(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		h.ctrl.pprovs = map[string]controller.ProxyProvider{
+			"default":  {Name: "default", VehicleType: "Compatible", Proxies: []controller.Proxy{{Name: "香港 01"}}},
+			probeGroup: {Name: probeGroup, VehicleType: "Compatible", Proxies: []controller.Proxy{{Name: "香港 01"}}},
+		}
+	})
+	if h.s.Proxies().ProvidersRead {
+		t.Error("read before the core ran")
+	}
+	startCore(t, h)
+	if n := len(h.s.ProxyProviders()); n != 0 || !h.s.Proxies().ProvidersRead {
+		t.Errorf("%d providers, read: %v", n, h.s.Proxies().ProvidersRead)
+	}
+	for _, c := range []struct {
+		err  error
+		says bool
+	}{{errors.New("no answer"), true}, {errors.New("no answer"), false}, {nil, true}, {nil, false}} {
+		time.Sleep(2 * coalesceWindow) // what was announced before has gone out
+		h.ctrl.hook(func(f *fakeCtrl) { f.pprovErr = c.err })
+		var said atomic.Bool
+		off := h.s.OnChange(func(tp Topic) {
+			if tp == TopicProxies {
+				said.Store(true)
+			}
+		})
+		h.s.refreshProxyProvidersCtx(context.Background())
+		time.Sleep(2 * coalesceWindow)
+		off()
+		if read := h.s.Proxies().ProvidersRead; read != (c.err == nil) || said.Load() != c.says {
+			t.Errorf("error %v: read %v, announced %v, want %v", c.err, read, said.Load(), c.says)
 		}
 	}
 }
@@ -373,10 +439,10 @@ func TestRefreshCleansStaleFixedAndNotifiesFallback(t *testing.T) {
 
 	h.s.refreshProxies()
 	ns := h.s.TakeNotices()
-	if len(ns) != 1 || ns[0].Kind != "toast" || ns[0].System ||
+	if len(ns) != 1 || ns[0].Event != EvFixedSwitched || ns[0].System ||
 		!strings.Contains(ns[0].Title, "自动选择") ||
 		!strings.Contains(ns[0].Detail, "香港 01") ||
-		!strings.Contains(ns[0].Detail, "东京 03") {
+		!strings.Contains(ns[0].Title, "东京 03") {
 		t.Fatalf("fallback notices = %+v, want 1 toast naming group/fixed/now", ns)
 	}
 
@@ -475,14 +541,8 @@ func TestStaleFixedGuardsAndHiddenFallbackNotice(t *testing.T) {
 		h.ctrl.proxies["GLOBAL"] = g
 	}
 	// 代理集合成员清单仍包含固定目标时，说明组成员快照可能暂缺该节点，不应过早提醒。
-	h.ctrl.pprovs = map[string]controller.ProxyProvider{
-		"机场订阅": {
-			Name:        "机场订阅",
-			VehicleType: "HTTP",
-			Proxies:     []controller.Proxy{{Name: "香港 01"}, {Name: "东京 03"}},
-		},
-	}
 	h.ctrl.mu.Unlock()
+	h.ctrl.provide("机场订阅", "香港 01", "东京 03")
 
 	if err := h.s.StartCore(); err != nil {
 		t.Fatal(err)
@@ -632,14 +692,8 @@ func TestRefreshNotifiesWhenFixedNodeDisappearsFromProvider(t *testing.T) {
 	group.Fixed = "已删除节点"
 	group.All = []string{"东京 03"}
 	h.ctrl.proxies["自动选择"] = group
-	h.ctrl.pprovs = map[string]controller.ProxyProvider{
-		"机场订阅": {
-			Name:        "机场订阅",
-			VehicleType: "HTTP",
-			Proxies:     []controller.Proxy{{Name: "东京 03"}},
-		},
-	}
 	h.ctrl.mu.Unlock()
+	h.ctrl.provide("机场订阅", "东京 03")
 	h.s.setProviderBusy("机场订阅", "update")
 
 	if err := h.s.StartCore(); err != nil {
@@ -652,10 +706,10 @@ func TestRefreshNotifiesWhenFixedNodeDisappearsFromProvider(t *testing.T) {
 	h.s.refreshProxies()
 
 	notices := h.s.TakeNotices()
-	if len(notices) != 1 || notices[0].Kind != "toast" || notices[0].System ||
+	if len(notices) != 1 || notices[0].Event != EvFixedSwitched || notices[0].System ||
 		!strings.Contains(notices[0].Title, "自动选择") ||
 		!strings.Contains(notices[0].Detail, "已删除节点") ||
-		!strings.Contains(notices[0].Detail, "东京 03") {
+		!strings.Contains(notices[0].Title, "东京 03") {
 		t.Fatalf("missing fixed node notices = %+v, want one fallback toast naming group/fixed/now", notices)
 	}
 

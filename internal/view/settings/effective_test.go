@@ -23,7 +23,7 @@ func TestFollowModeShowsSubscriptionSections(t *testing.T) {
 		t.Fatal(err)
 	}
 	sub := f.EffectiveDNS().Settings
-	if !tt.HasText("正在使用订阅「我的机场」中的 DNS 设置") {
+	if !tt.HasText("以下内容只读，来自订阅「我的机场」。") {
 		t.Fatalf("banner missing: %q", tt.Texts())
 	}
 	// The subscription's upstream servers are shown; Lanflow's stored ones are not.
@@ -44,7 +44,7 @@ func TestFollowModeShowsSubscriptionSections(t *testing.T) {
 		t.Fatal("showing the subscription's values must not count as an edit")
 	}
 
-	if err := tt.Click("由澜流接管"); err != nil {
+	if err := tt.Click("由 Lanflow 接管"); err != nil {
 		t.Fatal(err)
 	}
 	if got := value("上游服务器"); got != "https://doh.pub/dns-query\nhttps://dns.alidns.com/dns-query" {
@@ -56,7 +56,7 @@ func TestFollowModeShowsSubscriptionSections(t *testing.T) {
 	if err := tt.Click("嗅探"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("正在使用订阅「我的机场」中的嗅探设置") || value("跳过嗅探的域名") != "Mijia Cloud" || value("TLS 端口") != "443" {
+	if !tt.HasText("以下内容只读，来自订阅「我的机场」。") || value("跳过嗅探的域名") != "Mijia Cloud" || value("TLS 端口") != "443" {
 		t.Fatalf("sniffer follow mode: %q", tt.Texts())
 	}
 	if p.snfDirty() {
@@ -65,11 +65,18 @@ func TestFollowModeShowsSubscriptionSections(t *testing.T) {
 }
 
 // 上次更新 comes from the geo files: shipped copies say so, a download
-// shows its time, and only without files does the manual time count.
+// shows its time, and the manual time counts when it is later or there are
+// no files.
 func TestGeoUpdatedText(t *testing.T) {
 	when := time.Date(2026, 3, 4, 5, 6, 0, 0, time.Local)
 	if got := geoUpdatedText(model.GeoDataInfo{Files: 3, Bundled: true, UpdatedAt: when}, time.Time{}); got != "随应用附带" {
 		t.Errorf("bundled = %q", got)
+	}
+	if got := geoUpdatedText(model.GeoDataInfo{Files: 3, Bundled: true, UpdatedAt: when}, when.Add(time.Hour)); got != "2026-03-04 06:06" {
+		t.Errorf("updated out of sight = %q", got)
+	}
+	if got := geoUpdatedText(model.GeoDataInfo{Files: 3, Bundled: true, UpdatedAt: when}, when.Add(-time.Hour)); got != "随应用附带" {
+		t.Errorf("bundled after an update = %q", got)
 	}
 	if got := geoUpdatedText(model.GeoDataInfo{Files: 3, UpdatedAt: when}, time.Time{}); got != "2026-03-04 05:06" {
 		t.Errorf("downloaded = %q", got)

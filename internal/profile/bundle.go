@@ -47,11 +47,11 @@ type bundleAggregate struct {
 // bundleSub strips the runtime fields of a subscription; what stays is
 // what the user configured.
 func bundleSub(sub model.Subscription) model.Subscription {
-	sub.Current, sub.Updating, sub.NeedsURL = false, false, false
+	sub.Current, sub.Updating, sub.NeedsURL, sub.LinkLocked = false, false, false, false
 	sub.FilePath = ""
 	sub.Upload, sub.Download, sub.Total = 0, 0, 0
 	sub.Expire, sub.UpdatedAt = time.Time{}, time.Time{}
-	sub.LastError = ""
+	sub.LastError, sub.SourceProblems = "", false
 	sub.ETag, sub.LastModified, sub.ContentHash = "", "", ""
 	return sub
 }
@@ -144,11 +144,12 @@ func (s *store) bundleSpec(id string) (model.AggregateSpec, bool, error) {
 	if err != nil {
 		return model.AggregateSpec{}, false, err
 	}
-	var spec model.AggregateSpec
-	if err := json.Unmarshal(data, &spec); err != nil {
+	var disk diskSpec
+	if err := json.Unmarshal(data, &disk); err != nil {
 		return model.AggregateSpec{}, false, fmt.Errorf(i18n.T("聚合订阅 %s 的配置已损坏：%w"), id, err)
 	}
-	if err := openAggregateSpec(s.vault, id, &spec); err != nil {
+	spec, err := openAggregateSpec(s.vault, id, disk)
+	if err != nil {
 		return model.AggregateSpec{}, false, fmt.Errorf(i18n.T("聚合订阅 %s 的配置解密失败：%w"), id, err)
 	}
 	return UpgradeAggregateSpec(spec), true, nil
@@ -207,6 +208,12 @@ func (s *Store) applyBundleItem(it BundleItem, newID string) error {
 		sub := st.bundleTarget(p.Sub, id, newID != "")
 		sub.Source = model.SourceAggregate
 		_, existed := st.get(id)
+		// The language never changes, so an item without one, of a
+		// subscription that has one here, went through a version that does
+		// not know it: the groups keep their names.
+		if cur, ok := st.aggregateSpec(id); ok && p.Spec.Lang == "" {
+			p.Spec.Lang = cur.Lang
+		}
 		if _, err := st.put(sub); err != nil {
 			return err
 		}
@@ -255,7 +262,8 @@ func (s *store) bundleTarget(sub model.Subscription, id string, asCopy bool) mod
 	}
 	if cur, ok := s.get(id); ok {
 		sub.Upload, sub.Download, sub.Total = cur.Upload, cur.Download, cur.Total
-		sub.Expire, sub.UpdatedAt, sub.LastError = cur.Expire, cur.UpdatedAt, cur.LastError
+		sub.Expire, sub.UpdatedAt = cur.Expire, cur.UpdatedAt
+		sub.LastError, sub.SourceProblems = cur.LastError, cur.SourceProblems
 	}
 	return sub
 }

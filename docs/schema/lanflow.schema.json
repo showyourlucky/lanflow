@@ -889,6 +889,16 @@
         "closeToTray": {
           "type": "boolean"
         },
+        "closeWindow": {
+          "enum": [
+            "tray",
+            "quit"
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "coreAutoCheck": {
           "type": "boolean"
         },
@@ -1117,7 +1127,9 @@
         "language": {
           "enum": [
             "zh",
-            "en"
+            "en",
+            "ja",
+            "ko"
           ],
           "type": [
             "string",

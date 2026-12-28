@@ -1,6 +1,7 @@
 package view
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -13,9 +14,17 @@ import (
 )
 
 func TestNoteLevels(t *testing.T) {
-	for l, want := range map[env.Level]time.Duration{env.Done: 2 * time.Second, env.News: 4 * time.Second, env.Attention: 6 * time.Second} {
+	for l, want := range map[env.Level]time.Duration{env.Done: 2500 * time.Millisecond, env.News: 6 * time.Second, env.Attention: 10 * time.Second,
+		env.Todo: 10 * time.Second, env.Deleted: 8 * time.Second, env.Doing: 0, env.Ask: 0} {
 		if got := l.Timeout(); got != want {
 			t.Errorf("level %d: Timeout = %v, want %v", l, got, want)
+		}
+	}
+	// A long explanation takes longer to read: a second for each 10 letters
+	// over 40, 15 seconds at most.
+	for n, want := range map[int]time.Duration{40: 10, 41: 11, 50: 11, 51: 12, 500: 15} {
+		if got := (env.Note{Level: env.Attention, Detail: strings.Repeat("字", n)}).Timeout(); got != want*time.Second {
+			t.Errorf("%d letters: Timeout = %v, want %v s", n, got, want)
 		}
 	}
 	a, b := env.Note{Title: "已复制"}, env.Note{Level: env.Attention, Title: "已复制"}
@@ -37,7 +46,7 @@ func showNote(s *Shell, tt *ui.Tester, n env.Note) {
 }
 
 func TestToastsMergeAndCount(t *testing.T) {
-	_, s, tt := newTest(t)
+	_, s, tt := newSketch(t)
 	tt.Frame()
 	copied := i18n.T("已复制")
 	showNote(s, tt, env.Note{Title: copied})
@@ -55,7 +64,7 @@ func TestToastsMergeAndCount(t *testing.T) {
 		t.Fatalf("the same note twice should be one toast, found %d", n)
 	}
 	// Once it has gone, the count starts again.
-	tt.Advance(env.Done.Timeout() + time.Second)
+	pass(tt, env.Done.Timeout()+time.Second)
 	tt.Frame()
 	showNote(s, tt, env.Note{Title: copied})
 	if tt.HasText(copied+" ×2") || !tt.HasText(copied) {
@@ -65,7 +74,7 @@ func TestToastsMergeAndCount(t *testing.T) {
 
 func TestDesktopToastPlacement(t *testing.T) {
 	for _, page := range []env.Page{env.Overview, env.Proxies} {
-		_, s, tt := newTest(t)
+		_, s, tt := newSketch(t)
 		s.navigate(page, "")
 		tt.Frame()
 		msg := i18n.Tf("已切换到 %s", "东京 03")
@@ -111,95 +120,64 @@ func phoneToast(t *testing.T, look mobile.Look, n env.Note) (*Shell, *ui.Tester,
 
 func TestPhoneToastPlacement(t *testing.T) {
 	long := i18n.T("订阅更新失败：连接超时。仍在使用上次的配置。")
-	t.Run("ios", func(t *testing.T) {
-		_, _, r, w, _ := phoneToast(t, mobile.Cupertino, env.Note{Level: env.Attention, Title: long})
-		if r.Y < 47 {
-			t.Errorf("toast at y=%v is under the status bar", r.Y)
-		}
-		if r.Y > 200 {
-			t.Errorf("toast at y=%v: iOS toasts come down from the top", r.Y)
-		}
-		if r.X < 12 || r.X+r.W > w-12 {
-			t.Errorf("toast line %v leaves the screen (width %v)", r, w)
-		}
-		if r.W < w/2 {
-			t.Errorf("toast line %v is squeezed: it should span the screen", r)
-		}
-	})
-	t.Run("android", func(t *testing.T) {
-		_, _, r, w, h := phoneToast(t, mobile.Material, env.Note{Level: env.Attention, Title: long})
-		if r.Y+r.H > h-80 {
-			t.Errorf("snackbar line %v covers the tab bar (screen height %v)", r, h)
-		}
-		if r.Y < h/2 {
-			t.Errorf("snackbar at y=%v: Android snackbars sit at the bottom", r.Y)
-		}
-		if r.X < 12 || r.X+r.W > w-12 || r.W < w/2 {
-			t.Errorf("snackbar line %v should span the screen (width %v)", r, w)
-		}
-	})
+	for _, tc := range []struct {
+		name string
+		look mobile.Look
+		bar  float32 // the bar of tabs with the system's
+	}{{"ios", mobile.Cupertino, 49 + 34}, {"android", mobile.Material, 80}} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, tt, r, w, h := phoneToast(t, tc.look, env.Note{Level: env.Attention, Title: long})
+			if bottom := r.Y + r.H; bottom > h-tc.bar || bottom < h-tc.bar-60 {
+				t.Errorf("toast line %v is not right above the bar of tabs (screen height %v)", r, h)
+			}
+			if r.X < 12 || r.X+r.W > w-12 || r.W < w/2 {
+				t.Errorf("toast line %v should span the screen (width %v)", r, w)
+			}
+			// Above the keyboard, which covers the bar.
+			tt.SetInsets(40, 0, 300, 0)
+			pass(tt, time.Second)
+			if r, _ := tt.Find(long); r.Y+r.H > h-300 || r.Y+r.H < h-360 {
+				t.Errorf("toast line %v is not right above the keyboard (screen height %v)", r, h)
+			}
+		})
+	}
 }
 
 func TestPhoneToastSwipeAway(t *testing.T) {
 	msg := i18n.T("已复制")
-	t.Run("ios swipes up", func(t *testing.T) {
-		_, tt, r, _, _ := phoneToast(t, mobile.Cupertino, env.Note{Title: msg})
+	swiped := func(t *testing.T, look mobile.Look, dx, dy float32) bool {
+		_, tt, r, _, _ := phoneToast(t, look, env.Note{Title: msg})
 		x, y := r.X+r.W/2, r.Y+r.H/2
 		tt.FingerDown(x, y)
-		for i := 1; i <= 6; i++ {
-			tt.FingerMove(x, y-float32(i)*12)
+		for i := float32(1); i <= 6; i++ {
+			tt.FingerMove(x+dx*i/6, y+dy*i/6)
 			tt.Frame()
 		}
-		tt.FingerUp(x, y-72)
+		tt.FingerUp(x+dx, y+dy)
 		tt.Frame()
-		tt.Advance(time.Second)
+		pass(tt, time.Second)
 		tt.Frame()
-		if tt.HasText(msg) {
-			t.Fatal("a toast swiped up should close")
+		if now, ok := tt.Find(msg); ok && (now.X != r.X || now.Y != r.Y) {
+			t.Errorf("swiped by %v, %v it stays at %v, was at %v", dx, dy, now, r)
 		}
-	})
-	t.Run("android swipes sideways", func(t *testing.T) {
-		_, tt, r, _, _ := phoneToast(t, mobile.Material, env.Note{Title: msg})
-		x, y := r.X+r.W/2, r.Y+r.H/2
-		tt.FingerDown(x, y)
-		for i := 1; i <= 6; i++ {
-			tt.FingerMove(x+float32(i)*15, y)
-			tt.Frame()
+		return !tt.HasText(msg)
+	}
+	for _, x := range []struct {
+		dx, dy float32
+		gone   bool
+	}{{-72, 0, true}, {72, 0, true}, {0, 72, true}, {0, -72, false}, {30, 0, false}, {0, 30, false}} {
+		for _, look := range []mobile.Look{mobile.Cupertino, mobile.Material} {
+			if got := swiped(t, look, x.dx, x.dy); got != x.gone {
+				t.Errorf("look %v, swiped by %v, %v: gone %v, want %v", look, x.dx, x.dy, got, x.gone)
+			}
 		}
-		tt.FingerUp(x+90, y)
-		tt.Frame()
-		tt.Advance(time.Second)
-		tt.Frame()
-		if tt.HasText(msg) {
-			t.Fatal("a snackbar swiped aside should close")
-		}
-	})
-	t.Run("a short swipe keeps it", func(t *testing.T) {
-		_, tt, r, _, _ := phoneToast(t, mobile.Cupertino, env.Note{Title: msg})
-		x, y := r.X+r.W/2, r.Y+r.H/2
-		tt.FingerDown(x, y)
-		tt.FingerMove(x, y-10)
-		tt.Frame()
-		tt.FingerUp(x, y-10)
-		tt.Frame()
-		if !tt.HasText(msg) {
-			t.Fatal("a short swipe should leave the toast")
-		}
-	})
+	}
 }
 
-// 守门：要求"仅系统通知"的服务消息不再重复弹应用内提示条。
-func TestToastsForSkipsSystemOnlyNotices(t *testing.T) {
-	ns := []app.Notice{
-		{Kind: "toast", Title: "aTrust 兼容模式已关闭"},
-		{Kind: "toast", Title: "分组「自动选择」已自动切换到 东京 03", NoToast: true},
-		{Kind: "core-crash", Title: "内核意外退出", System: true},
-	}
-	got := toastsFor(ns)
-	if len(got) != 2 || got[0].Title != "aTrust 兼容模式已关闭" || got[1].Title != "内核意外退出" {
-		t.Fatalf("NoToast 消息必须只走系统通知：%+v", got)
-	}
-	if len(toastsFor(nil)) != 0 {
-		t.Fatal("没有消息时不应产生提示条")
+// 守门：自动切换消息只走系统通知，不在应用内重复弹提示条。
+func TestAutoSwitchNoticeIsSystemOnly(t *testing.T) {
+	n := app.NewNotice(app.EvAutoSwitched, "分组已自动切换", "节点：东京 03")
+	if !n.System || n.Form != app.FormNone {
+		t.Fatalf("自动切换通知应只走系统通知：%+v", n)
 	}
 }

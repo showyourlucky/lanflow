@@ -1,11 +1,13 @@
 package profile
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 
+	"lanflow/internal/i18n"
 	"lanflow/internal/model"
 )
 
@@ -44,18 +46,57 @@ func ValidateManualNodeAllowMissingSecret(n model.ManualNode) (model.ManualNode,
 // ManualNodeMissingSecret reports whether n lacks a credential required by
 // its protocol (e.g. synced from another device without the keychain entry or
 // while sync is locked).
-func ManualNodeMissingSecret(n model.ManualNode) bool {
+func ManualNodeMissingSecret(n model.ManualNode) bool { return len(ManualNodeMissing(n)) > 0 }
+
+// ManualNodeMissing names the credentials that ManualNodeMissingSecret finds
+// missing, as the sync file names them.
+func ManualNodeMissing(n model.ManualNode) (fields []string) {
+	need := func(field, value string) {
+		if strings.TrimSpace(value) == "" {
+			fields = append(fields, field)
+		}
+	}
 	switch strings.ToLower(strings.TrimSpace(n.Type)) {
 	case model.ProxyTypeSS, model.ProxyTypeTrojan, model.ProxyTypeHysteria2, model.ProxyTypeAnyTLS:
-		return strings.TrimSpace(n.Password) == ""
+		need("password", n.Password)
 	case model.ProxyTypeTrojanGo:
-		return strings.TrimSpace(n.Password) == "" || (n.SSOptsEnabled && strings.TrimSpace(n.SSOptsPassword) == "")
+		need("password", n.Password)
+		if n.SSOptsEnabled {
+			need("ssOptsPassword", n.SSOptsPassword)
+		}
 	case model.ProxyTypeVMess, model.ProxyTypeVLESS:
-		return strings.TrimSpace(n.UUID) == ""
+		need("uuid", n.UUID)
 	case model.ProxyTypeTUIC:
-		return strings.TrimSpace(n.Token) == "" && (strings.TrimSpace(n.UUID) == "" || strings.TrimSpace(n.Password) == "")
+		if strings.TrimSpace(n.Token) == "" {
+			need("uuid", n.UUID)
+			need("password", n.Password)
+		}
+	}
+	return fields
+}
+
+// ManualNodeUses reports whether the protocol of n, as it is set up now,
+// uses the credential field (a name of manualNodeSecretFields); what is
+// left of another protocol does not count.
+func ManualNodeUses(n model.ManualNode, field string) bool {
+	switch strings.ToLower(strings.TrimSpace(n.Type)) {
+	case model.ProxyTypeTrojan, model.ProxyTypeTrojanGo:
+		return field == "password" || field == "ssOptsPassword" && n.SSOptsEnabled
+	case model.ProxyTypeVMess:
+		return field == "uuid"
+	case model.ProxyTypeVLESS:
+		return field == "uuid" || field == "realityShortId" && n.RealityPublicKey != ""
+	case model.ProxyTypeHysteria:
+		return field == "authStr"
+	case model.ProxyTypeHysteria2:
+		return field == "password" || field == "obfsPassword" && n.Obfs != ""
+	case model.ProxyTypeTUIC: // a token, or else both of the others
+		if field == "token" {
+			return n.UUID == "" || n.Password == ""
+		}
+		return n.Token == "" && (field == "uuid" || field == "password")
 	default:
-		return false
+		return field == "password"
 	}
 }
 
@@ -102,68 +143,68 @@ func validateManualNode(n model.ManualNode, allowMissingSecret bool) (model.Manu
 	n.ALPN = alpn
 
 	if n.Name == "" {
-		return n, fmt.Errorf("节点名称不能为空")
+		return n, errors.New(i18n.T("节点名称不能为空"))
 	}
 	if !supportedProxyTypes[n.Type] {
-		return n, fmt.Errorf("不支持的代理协议「%s」", n.Type)
+		return n, fmt.Errorf(i18n.T("不支持的代理协议「%s」"), n.Type)
 	}
 	if n.Server == "" {
-		return n, fmt.Errorf("服务器地址不能为空")
+		return n, errors.New(i18n.T("服务器地址不能为空"))
 	}
 	if n.Port < 1 || n.Port > 65535 {
-		return n, fmt.Errorf("端口须为 1–65535 之间的数字")
+		return n, errors.New(i18n.T("端口须为 1–65535 之间的数字"))
 	}
 
 	switch n.Type {
 	case model.ProxyTypeSS:
 		if n.Cipher == "" {
-			return n, fmt.Errorf("Shadowsocks 节点必须填写加密方式（cipher）")
+			return n, errors.New(i18n.T("Shadowsocks 节点必须填写加密方式（cipher）"))
 		}
 		if !allowMissingSecret && n.Password == "" {
-			return n, fmt.Errorf("Shadowsocks 节点必须填写密码")
+			return n, errors.New(i18n.T("Shadowsocks 节点必须填写密码"))
 		}
 	case model.ProxyTypeVMess:
 		if !allowMissingSecret && n.UUID == "" {
-			return n, fmt.Errorf("VMess 节点必须填写 UUID")
+			return n, errors.New(i18n.T("VMess 节点必须填写 UUID"))
 		}
 		if n.Cipher == "" {
 			n.Cipher = "auto"
 		}
 	case model.ProxyTypeVLESS:
 		if !allowMissingSecret && n.UUID == "" {
-			return n, fmt.Errorf("VLESS 节点必须填写 UUID")
+			return n, errors.New(i18n.T("VLESS 节点必须填写 UUID"))
 		}
 	case model.ProxyTypeTrojan:
 		if !allowMissingSecret && n.Password == "" {
-			return n, fmt.Errorf("Trojan 节点必须填写密码")
+			return n, errors.New(i18n.T("Trojan 节点必须填写密码"))
 		}
 	case model.ProxyTypeTrojanGo:
 		if !allowMissingSecret && n.Password == "" {
-			return n, fmt.Errorf("Trojan Go 节点必须填写密码")
+			return n, errors.New(i18n.T("Trojan Go 节点必须填写密码"))
 		}
 		if n.SSOptsEnabled {
 			if n.SSOptsMethod == "" {
 				n.SSOptsMethod = "aes-128-gcm"
 			}
 			if !allowMissingSecret && n.SSOptsPassword == "" {
-				return n, fmt.Errorf("开启 Trojan Go Shadowsocks 二次加密时必须填写 SS 密码")
+				return n, errors.New(i18n.T("开启 Trojan Go Shadowsocks 二次加密时必须填写 SS 密码"))
 			}
 		}
 	case model.ProxyTypeHysteria:
 		if n.Up == "" || n.Down == "" {
-			return n, fmt.Errorf("Hysteria 节点必须填写上行和下行带宽（例如 50 Mbps）")
+			return n, errors.New(i18n.T("Hysteria 节点必须填写上行和下行带宽（例如 50 Mbps）"))
 		}
 	case model.ProxyTypeHysteria2:
 		if !allowMissingSecret && n.Password == "" {
-			return n, fmt.Errorf("Hysteria2 节点必须填写密码")
+			return n, errors.New(i18n.T("Hysteria2 节点必须填写密码"))
 		}
 	case model.ProxyTypeTUIC:
 		if !allowMissingSecret && n.Token == "" && (n.UUID == "" || n.Password == "") {
-			return n, fmt.Errorf("TUIC 节点须填写 UUID 与密码（v5），或填写 Token（v4）")
+			return n, errors.New(i18n.T("TUIC 节点须填写 UUID 与密码（v5），或填写 Token（v4）"))
 		}
 	case model.ProxyTypeAnyTLS:
 		if !allowMissingSecret && n.Password == "" {
-			return n, fmt.Errorf("AnyTLS 节点必须填写密码")
+			return n, errors.New(i18n.T("AnyTLS 节点必须填写密码"))
 		}
 	}
 	return n, nil
@@ -393,8 +434,10 @@ func applyTransport(m *yaml.Node, n model.ManualNode) {
 
 // addManualNodes appends user-defined nodes into `proxies`, creates/updates
 // the "手动节点" select group in `proxy-groups`, and links it into the first
-// existing non-hidden select group when present.
-func (c *composer) addManualNodes(nodes []model.ManualNode) error {
+// existing non-hidden select group when present. A node whose ID is in locked
+// refuses its connections: its name stays there for the rules, chains and
+// groups that have it, whose traffic must not leave another way.
+func (c *composer) addManualNodes(nodes []model.ManualNode, locked map[string]bool) error {
 	if len(nodes) == 0 {
 		return nil
 	}
@@ -407,16 +450,19 @@ func (c *composer) addManualNodes(nodes []model.ManualNode) error {
 	names := make([]string, 0, len(nodes))
 	seen := map[string]bool{}
 	for _, n := range nodes {
-		y, err := BuildManualProxyNode(n)
-		if err != nil {
-			return fmt.Errorf("手动节点「%s」无效：%w", strings.TrimSpace(n.Name), err)
+		y := mapNode("name", strNode(strings.TrimSpace(n.Name)), "type", strNode("reject"))
+		if !locked[n.ID] {
+			var err error
+			if y, err = BuildManualProxyNode(n); err != nil {
+				return fmt.Errorf(i18n.T("手动节点「%s」无效：%w"), strings.TrimSpace(n.Name), err)
+			}
 		}
 		name := deref(mapGet(y, "name")).Value
 		if seen[name] {
-			return fmt.Errorf("手动节点名称「%s」重复", name)
+			return fmt.Errorf(i18n.T("手动节点名称「%s」重复"), name)
 		}
 		if existing[name] {
-			return fmt.Errorf("手动节点名称「%s」与订阅中的节点重名", name)
+			return fmt.Errorf(i18n.T("手动节点名称「%s」与订阅中的节点重名"), name)
 		}
 		seen[name] = true
 		built = append(built, c.mark(y))
