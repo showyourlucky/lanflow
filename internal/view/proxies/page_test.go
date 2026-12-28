@@ -1363,6 +1363,91 @@ func TestAutoSwitchDeprioritizeContextMenu(t *testing.T) {
 	}
 }
 
+// TestAutoSwitchDeprioritizeBadgeAndClearMenu 验证自动切换节点降权后展示低强调「已降权」标记、
+// 按分组隔离，并在右键菜单点击「取消降权」后立即恢复；同时覆盖网格与列表两种视图。
+func TestAutoSwitchDeprioritizeBadgeAndClearMenu(t *testing.T) {
+	for _, view := range []int{viewGrid, viewList} {
+		api := fake.NewInstant()
+		settings := api.Settings()
+		settings.AutoSwitch.Groups = []string{"节点选择", "自动选择"}
+		if err := api.SaveSettings(settings); err != nil {
+			t.Fatal(err)
+		}
+		_ = api.SaveUIState(model.UIState{ProxyGroupSel: "节点选择", ProxyGrid: view == viewGrid})
+		e, toasts := testEnv(api)
+		p := New(e)
+		tt := open(p, 900, 700)
+
+		if tt.HasText("已降权") {
+			t.Fatalf("view=%d: 未降权时不应显示「已降权」标记：%q", view, tt.Texts())
+		}
+
+		// 在「节点选择」分组右键「香港 01」执行降权。
+		node, ok := tt.AccessByRole(ui.RoleButton, "香港 01")
+		if !ok {
+			t.Fatalf("view=%d: 找不到节点按钮，页面文本：%q", view, tt.Texts())
+		}
+		tt.RightClickAt(node.Bounds.X+node.Bounds.W/2, node.Bounds.Y+node.Bounds.H/2)
+		if !slices.Contains(tt.Menu(), "降权至重启") || slices.Contains(tt.Menu(), "取消降权") {
+			t.Fatalf("view=%d: 未降权节点菜单异常：%q", view, tt.Menu())
+		}
+		if err := tt.ChooseMenuItem("降权至重启"); err != nil {
+			t.Fatalf("view=%d: 选择降权菜单失败：%v", view, err)
+		}
+		tt.Frame()
+		if !tt.HasText("已降权") {
+			t.Fatalf("view=%d: 降权后节点应持续显示「已降权」标记：%q", view, tt.Texts())
+		}
+
+		// 切换到同样包含「香港 01」的「自动选择」分组，验证不跨组误显示标记。
+		p.choose("自动选择")
+		tt.Frame()
+		if tt.HasText("已降权") {
+			t.Fatalf("view=%d: 其他未降权分组中的同名节点不应显示「已降权」标记：%q", view, tt.Texts())
+		}
+
+		// 切回「节点选择」分组，右键已降权节点应展示「取消降权」，点击后标记立即消失。
+		p.choose("节点选择")
+		tt.Frame()
+		node, ok = tt.AccessByRole(ui.RoleButton, "香港 01")
+		if !ok {
+			t.Fatalf("view=%d: 切回分组后找不到节点按钮：%q", view, tt.Texts())
+		}
+		tt.RightClickAt(node.Bounds.X+node.Bounds.W/2, node.Bounds.Y+node.Bounds.H/2)
+		if !slices.Contains(tt.Menu(), "取消降权") || slices.Contains(tt.Menu(), "降权至重启") {
+			t.Fatalf("view=%d: 已降权节点菜单应切换为「取消降权」：%q", view, tt.Menu())
+		}
+		if err := tt.ChooseMenuItem("取消降权"); err != nil {
+			t.Fatalf("view=%d: 选择取消降权菜单失败：%v", view, err)
+		}
+		if len(*toasts) == 0 || (*toasts)[len(*toasts)-1] != "已取消降权" {
+			t.Fatalf("view=%d: 取消降权成功提示不正确：%v", view, *toasts)
+		}
+		tt.Frame()
+		if tt.HasText("已降权") {
+			t.Fatalf("view=%d: 取消降权后标记应立即消失：%q", view, tt.Texts())
+		}
+
+		// 重新降权后若关闭该组自动切换，标记也应立即消失且不再展示降权菜单。
+		if err := api.SetAutoSwitchNodeDeprioritized("节点选择", "香港 01"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if !tt.HasText("已降权") {
+			t.Fatalf("view=%d: 重新降权后应显示「已降权」标记：%q", view, tt.Texts())
+		}
+		settings = api.Settings()
+		settings.AutoSwitch.Groups = nil
+		if err := api.SaveSettings(settings); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if tt.HasText("已降权") {
+			t.Fatalf("view=%d: 关闭分组自动切换后应隐藏「已降权」标记：%q", view, tt.Texts())
+		}
+	}
+}
+
 // TestSortOrders: by delay the timeouts and the untested come last, by name,
 // and back to the configuration's order; the button shows the one in use.
 func TestSortOrders(t *testing.T) {

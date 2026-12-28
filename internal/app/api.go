@@ -169,7 +169,8 @@ type API interface {
 
 	// ---- proxies ----
 	SelectProxy(group, name string) error
-	SetAutoSwitchNodeDeprioritized(group, name string) error // 将自动切换组中的节点降到候选末尾，进程重启后清空。
+	SetAutoSwitchNodeDeprioritized(group, name string) error   // 将自动切换组中的节点降到候选末尾，进程重启后清空。
+	ClearAutoSwitchNodeDeprioritized(group, name string) error // 取消自动切换组中节点的进程内降权状态，恢复正常候选排序。
 	UnfixProxy(group string) error
 	// TestGroupDelay returns when every node is done, or ErrDelayTestsCancelled
 	// when the test ended before that, as the two below. Proxies() shows Testing

@@ -51,6 +51,7 @@ var apiMethods = []Method{
 	{Name: "ResolveRecovery", Params: []Param{{Name: "restore", Type: "bool"}}, Error: true, Level: LevelUI, Doc: "answer to a \"recovery\" notice: true = turn system proxy off"},
 	{Name: "SelectProxy", Params: []Param{{Name: "group", Type: "string"}, {Name: "name", Type: "string"}}, Error: true, Level: LevelWrite},
 	{Name: "SetAutoSwitchNodeDeprioritized", Params: []Param{{Name: "group", Type: "string"}, {Name: "name", Type: "string"}}, Error: true, Level: LevelWrite, Doc: "将自动切换组中的节点降到候选末尾，进程重启后清空。"},
+	{Name: "ClearAutoSwitchNodeDeprioritized", Params: []Param{{Name: "group", Type: "string"}, {Name: "name", Type: "string"}}, Error: true, Level: LevelWrite, Doc: "取消自动切换组中节点的进程内降权状态，恢复正常候选排序。"},
 	{Name: "UnfixProxy", Params: []Param{{Name: "group", Type: "string"}}, Error: true, Level: LevelWrite},
 	{Name: "TestGroupDelay", Params: []Param{{Name: "group", Type: "string"}}, Error: true, Level: LevelRead, Doc: "TestGroupDelay returns when every node is done, or ErrDelayTestsCancelled when the test ended before that, as the two below. Proxies() shows Testing meanwhile."},
 	{Name: "TestProxyDelay", Params: []Param{{Name: "name", Type: "string"}}, Error: true, Level: LevelRead},
@@ -391,6 +392,8 @@ func invokeAPI(api app.API, name string, args []reflect.Value) ([]any, error) {
 		return []any{}, api.SelectProxy(args[0].Interface().(string), args[1].Interface().(string))
 	case "SetAutoSwitchNodeDeprioritized":
 		return []any{}, api.SetAutoSwitchNodeDeprioritized(args[0].Interface().(string), args[1].Interface().(string))
+	case "ClearAutoSwitchNodeDeprioritized":
+		return []any{}, api.ClearAutoSwitchNodeDeprioritized(args[0].Interface().(string), args[1].Interface().(string))
 	case "UnfixProxy":
 		return []any{}, api.UnfixProxy(args[0].Interface().(string))
 	case "TestGroupDelay":

@@ -4579,6 +4579,104 @@ func TestAutoSwitchManualDeprioritizeUntilRestart(t *testing.T) {
 	}
 }
 
+// 守门：手动降权按「分组+节点」透出到快照、触发 TopicProxies 刷新、支持精准取消并恢复候选排序，且自动过滤未启用组与过期节点。
+func TestAutoSwitchDeprioritizeSnapshotAndClear(t *testing.T) {
+	h, cfg, _ := autoHarness(t, func(_ *harness, w http.ResponseWriter, _ *http.Request) { t.Error("排序不应请求网络") })
+	now := h.s.d.now()
+	h.s.mu.Lock()
+	h.s.state.settings.AutoSwitch.Groups = []string{"自动选择", "节点选择"}
+	h.s.state.rawProxy = sampleProxies()
+	h.s.state.rawProxy["美国 05"] = controller.Proxy{History: []controller.DelayHistory{{Time: now, Delay: 10}}}
+	h.s.state.rawProxy["东京 03"] = controller.Proxy{History: []controller.DelayHistory{{Time: now, Delay: 50}}}
+	// 确保「节点选择」和「自动选择」都包含「美国 05」，用于验证跨组隔离。
+	for i := range h.s.state.proxies.Groups {
+		if h.s.state.proxies.Groups[i].Name == "节点选择" && !slices.Contains(h.s.state.proxies.Groups[i].All, "美国 05") {
+			h.s.state.proxies.Groups[i].All = append(h.s.state.proxies.Groups[i].All, "美国 05")
+		}
+	}
+	h.s.mu.Unlock()
+
+	proxyCh := make(chan struct{}, 8)
+	unsub := h.s.OnChange(func(topic Topic) {
+		if topic == TopicProxies {
+			select {
+			case proxyCh <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer unsub()
+	waitProxyEvent := func(label string) {
+		t.Helper()
+		select {
+		case <-proxyCh:
+		case <-time.After(time.Second):
+			t.Fatalf("%s 后未收到 TopicProxies 通知", label)
+		}
+	}
+
+	depOf := func(group string) []string {
+		for _, g := range h.s.Proxies().Groups {
+			if g.Name == group {
+				return g.AutoSwitchDeprioritized
+			}
+		}
+		return nil
+	}
+
+	// 1. 仅降权「自动选择」中的「美国 05」：发出 TopicProxies，且只在该分组快照中呈现。
+	if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "美国 05"); err != nil {
+		t.Fatal(err)
+	}
+	waitProxyEvent("设置降权")
+	if got := depOf("自动选择"); !slices.Equal(got, []string{"美国 05"}) {
+		t.Fatalf("「自动选择」降权快照不符：%v", got)
+	}
+	if got := depOf("节点选择"); len(got) != 0 {
+		t.Fatalf("未降权的同名节点分组不应串状态：%v", got)
+	}
+	if got := h.s.rankedAutoCandidates("自动选择", cfg.SlowDelayMs); got[len(got)-1] != "美国 05" {
+		t.Fatalf("降权后「美国 05」应排在候选末尾，实际 %v", got)
+	}
+
+	// 2. 同时降权「节点选择」中的「美国 05」，再仅取消「自动选择」中的降权：互不干扰且恢复排序。
+	if err := h.s.SetAutoSwitchNodeDeprioritized("节点选择", "美国 05"); err != nil {
+		t.Fatal(err)
+	}
+	waitProxyEvent("跨组设置降权")
+	if err := h.s.ClearAutoSwitchNodeDeprioritized("自动选择", "美国 05"); err != nil {
+		t.Fatal(err)
+	}
+	waitProxyEvent("取消降权")
+	if got := depOf("自动选择"); len(got) != 0 {
+		t.Fatalf("取消降权后「自动选择」快照应立即清空：%v", got)
+	}
+	if got := depOf("节点选择"); !slices.Equal(got, []string{"美国 05"}) {
+		t.Fatalf("取消「自动选择」降权不应影响「节点选择」：%v", got)
+	}
+	if got := h.s.rankedAutoCandidates("自动选择", cfg.SlowDelayMs); got[0] != "美国 05" {
+		t.Fatalf("取消降权后低延迟节点「美国 05」应恢复优先排序，实际 %v", got)
+	}
+
+	// 3. 过滤陈旧记录：关闭分组自动切换或移除节点后，快照不再透出；非法分组/节点取消应报错。
+	h.s.mu.Lock()
+	h.s.state.settings.AutoSwitch.Groups = []string{"自动选择"}
+	h.s.manualAutoDeprioritized["自动选择"] = map[string]struct{}{"已删除节点": {}}
+	h.s.mu.Unlock()
+	if got := depOf("节点选择"); len(got) != 0 {
+		t.Fatalf("关闭自动切换后分组不应继续透出降权标记：%v", got)
+	}
+	if got := depOf("自动选择"); len(got) != 0 {
+		t.Fatalf("已不存在的陈旧节点不应出现在降权快照中：%v", got)
+	}
+	if err := h.s.ClearAutoSwitchNodeDeprioritized("节点选择", "美国 05"); err == nil {
+		t.Fatal("未启用自动切换的分组取消降权应返回错误")
+	}
+	if err := h.s.ClearAutoSwitchNodeDeprioritized("自动选择", "不存在节点"); err == nil {
+		t.Fatal("不存在的节点取消降权应返回错误")
+	}
+}
+
 // 守门（R1-B2-01）：固定节点不可用回退到健康节点并直接固定该回退节点时，
 // 实际出站节点未变化，不得误断仍挂在该健康回退节点上的存量业务连接。
 func TestAutoSwitchFixedFallbackKeepsHealthyFallbackConns(t *testing.T) {

@@ -94,10 +94,11 @@ type Fake struct {
 	battery            model.AndroidBatteryStatus
 	channels           model.AndroidChannels
 
-	startCancel         chan struct{} // closed by CancelStart; nil without a start since
-	testCancel          chan struct{} // closed by CancelDelayTests; nil without a delay test
-	testRuns            int           // delay tests in progress, which testDone / testTotal count together
-	testDone, testTotal int
+	startCancel             chan struct{} // closed by CancelStart; nil without a start since
+	testCancel              chan struct{} // closed by CancelDelayTests; nil without a delay test
+	testRuns                int           // delay tests in progress, which testDone / testTotal count together
+	testDone, testTotal     int
+	manualAutoDeprioritized map[string]map[string]struct{} // 模拟进程内手动降权节点集合（按分组隔离）
 }
 
 var _ app.API = (*Fake)(nil)
@@ -395,6 +396,25 @@ func (f *Fake) Proxies() model.ProxySnapshot {
 	s.Proxies = make(map[string]model.Proxy, len(f.px.Proxies))
 	for k, v := range f.px.Proxies {
 		s.Proxies[k] = v
+	}
+	for i := range s.Groups {
+		g := &s.Groups[i]
+		// 复制切片防止外部修改内部状态；并按已启用自动切换分组透出进程内降权节点。
+		g.AutoSwitchDeprioritized = slices.Clone(g.AutoSwitchDeprioritized)
+		if !slices.Contains(f.set.AutoSwitch.Groups, g.Name) {
+			g.AutoSwitchDeprioritized = nil
+			continue
+		}
+		if dep := f.manualAutoDeprioritized[g.Name]; len(dep) > 0 {
+			var names []string
+			for name := range dep {
+				if slices.Contains(g.All, name) && s.Proxies[name].Name != "" {
+					names = append(names, name)
+				}
+			}
+			slices.Sort(names)
+			g.AutoSwitchDeprioritized = names
+		}
 	}
 	s.TestDone, s.TestTotal = f.testDone, f.testTotal
 	s.ProvidersRead = true
@@ -1024,8 +1044,48 @@ func (f *Fake) disconnectGroupLocked(group string) {
 	f.conns = kept
 }
 
+// isEnabledAutoSwitchMemberLocked 校验分组是否已启用自动切换且节点属于该分组成员；调用方需持有 f.mu。
+func (f *Fake) isEnabledAutoSwitchMemberLocked(group, name string) bool {
+	if !slices.Contains(f.set.AutoSwitch.Groups, group) {
+		return false
+	}
+	for _, g := range f.px.Groups {
+		if g.Name == group {
+			return slices.Contains(g.All, name) && f.px.Proxies[name].Name != ""
+		}
+	}
+	return false
+}
+
 func (f *Fake) SetAutoSwitchNodeDeprioritized(group, name string) error {
-	return f.do(func() error { return nil }, app.TopicProxies)
+	return f.do(func() error {
+		if !f.isEnabledAutoSwitchMemberLocked(group, name) {
+			return errors.New(i18n.T("该节点不属于已启用自动切换的代理组"))
+		}
+		if f.manualAutoDeprioritized == nil {
+			f.manualAutoDeprioritized = map[string]map[string]struct{}{}
+		}
+		if f.manualAutoDeprioritized[group] == nil {
+			f.manualAutoDeprioritized[group] = map[string]struct{}{}
+		}
+		f.manualAutoDeprioritized[group][name] = struct{}{}
+		return nil
+	}, app.TopicProxies)
+}
+
+func (f *Fake) ClearAutoSwitchNodeDeprioritized(group, name string) error {
+	return f.do(func() error {
+		if !f.isEnabledAutoSwitchMemberLocked(group, name) {
+			return errors.New(i18n.T("该节点不属于已启用自动切换的代理组"))
+		}
+		if groupSet := f.manualAutoDeprioritized[group]; groupSet != nil {
+			delete(groupSet, name)
+			if len(groupSet) == 0 {
+				delete(f.manualAutoDeprioritized, group)
+			}
+		}
+		return nil
+	}, app.TopicProxies)
 }
 
 func (f *Fake) SelectProxy(group, name string) error {
@@ -1973,7 +2033,7 @@ func (f *Fake) FlushDNSCache() error    { f.wait(); return nil }
 func (f *Fake) FlushFakeIPCache() error { f.wait(); return nil }
 
 func (f *Fake) SaveSettings(s model.Settings) error {
-	return f.do(func() error { return f.storeSettings(s) }, app.TopicSettings)
+	return f.do(func() error { return f.storeSettings(s) }, app.TopicSettings, app.TopicProxies)
 }
 
 // UpdateSettings merges the change from base to next into the current
@@ -1984,7 +2044,7 @@ func (f *Fake) UpdateSettings(base, next model.Settings) error {
 			return err
 		}
 	}
-	return f.do(func() error { return f.storeSettings(model.MergeSettings(f.set, base, next)) }, app.TopicSettings)
+	return f.do(func() error { return f.storeSettings(model.MergeSettings(f.set, base, next)) }, app.TopicSettings, app.TopicProxies)
 }
 
 // storeSettings is the save itself; f.mu is held.

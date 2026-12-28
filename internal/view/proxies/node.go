@@ -132,12 +132,15 @@ type nodeItem struct {
 	kindSize         float32 // the size kind is whole at, if not the usual one
 	isGroup, builtin bool
 	cur, fixed       bool
+	deprioritized    bool   // 该节点在当前自动切换组中被手动降权至重启
 	locked           string // the ID of the manual node, whose password cannot be read
 }
 
 func (p *Page) nodeItem(v *groupView, n string, px model.ProxySnapshot) nodeItem {
 	it := nodeItem{name: n, Proxy: px.Proxies[n], cur: n == v.now, fixed: v.CanFix() && v.fixed == n}
 	it.kind, it.isGroup, it.builtin = memberKind(n, px, p.groupNameSet)
+	// 仅对自动切换组内的普通节点标记进程内降权状态，排除内置项与嵌套代理组。
+	it.deprioritized = !it.builtin && !it.isGroup && slices.Contains(v.AutoSwitchDeprioritized, n)
 	if mn, ok := p.manualByName[n]; ok && !it.isGroup && p.unreadable.NodeLocked(mn.ID) {
 		it.locked = mn.ID
 	}
@@ -260,8 +263,12 @@ func (p *Page) nodeMenu(c *ui.Context, m *ui.Menu, v *groupView, it nodeItem, px
 		m.Separator()
 	}
 	if !it.builtin && !it.isGroup && slices.Contains(p.e.API.Settings().AutoSwitch.Groups, v.Name) {
-		if env.Item(m, i18n.T("降权至重启")).Chosen() {
-			group, node := v.Name, it.name
+		group, node := v.Name, it.name
+		if it.deprioritized {
+			if env.Item(m, i18n.T("取消降权")).Chosen() {
+				p.e.Run(func() error { return p.e.API.ClearAutoSwitchNodeDeprioritized(group, node) }, i18n.T("已取消降权"))
+			}
+		} else if env.Item(m, i18n.T("降权至重启")).Chosen() {
 			p.e.Run(func() error { return p.e.API.SetAutoSwitchNodeDeprioritized(group, node) }, i18n.T("已降权至重启"))
 		}
 	}
@@ -409,6 +416,7 @@ func (p *Page) nodeCard(c *ui.Context, v *groupView, n string, px model.ProxySna
 		ui.Spacer(c).PassThrough()
 		ui.Row(c).Gap(6).AlignItems(ui.Center).PassThrough().Children(func() {
 			p.nodeKind(c, v, it)
+			deprioritizedTag(c, it)
 			ui.Spacer(c).PassThrough()
 			p.delayButton(c, it, cardPad, padY, true)
 		})
@@ -453,6 +461,7 @@ func (p *Page) phoneCardLow(c *ui.Context, card ui.Element, v *groupView, it nod
 			}
 			p.nodeKind(c, v, it)
 		})
+		deprioritizedTag(c, it)
 		ui.Row(c).Shrink(0).MarginStart(ui.Auto).PassThrough().Children(func() { p.delayButton(c, it, cardPad, padY, false) })
 	})
 }
@@ -504,6 +513,14 @@ func (p *Page) nodeKind(c *ui.Context, v *groupView, it nodeItem) {
 	}
 }
 
+// deprioritizedTag 以低强调灰底胶囊标记当前会话内已降权的自动切换节点。
+func deprioritizedTag(c *ui.Context, it nodeItem) {
+	if !it.deprioritized {
+		return
+	}
+	env.Tag(c, i18n.T("已降权"), "gray").Label(i18n.T("已降权至重启")).IgnoreInput(true)
+}
+
 // nodeRowHeight is the height of a row of the list.
 func nodeRowHeight(c *ui.Context) float32 { return env.Sizes(c).TableRow * env.TextScale(c) }
 
@@ -540,11 +557,15 @@ func (p *Page) nodeRow(c *ui.Context, v *groupView, i int, px model.ProxySnapsho
 		if phone || it.locked != "" {
 			ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(2).PassThrough().Children(func() {
 				title()
-				p.nodeKind(c, v, it)
+				ui.Row(c).Gap(6).AlignItems(ui.Center).MinWidth(0).PassThrough().Children(func() {
+					p.nodeKind(c, v, it)
+					deprioritizedTag(c, it)
+				})
 			})
 		} else {
 			title()
 			p.nodeKind(c, v, it)
+			deprioritizedTag(c, it)
 			ui.Spacer(c).PassThrough()
 		}
 		p.delayButton(c, it, 10, 14, !phone)

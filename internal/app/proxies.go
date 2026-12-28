@@ -773,20 +773,25 @@ func (s *Service) isSelectGroup(group string) bool {
 	return true
 }
 
+// isEnabledAutoSwitchMemberLocked 检查 group 是否已启用自动切换且 name 是该分组当前有效成员；调用方需持有 mu。
+func (s *Service) isEnabledAutoSwitchMemberLocked(group, name string) bool {
+	if !slices.Contains(s.state.settings.AutoSwitch.Groups, group) {
+		return false
+	}
+	for _, g := range s.state.proxies.Groups {
+		if g.Name == group {
+			return slices.Contains(g.All, name) && s.state.proxies.Proxies[name].Name != ""
+		}
+	}
+	return false
+}
+
 // SelectProxy selects name in group (for selector groups) or fixes name in
 // url-test / fallback groups.
 // SetAutoSwitchNodeDeprioritized 将指定节点放到该自动切换组候选末尾，仅在当前进程中生效。
 func (s *Service) SetAutoSwitchNodeDeprioritized(group, name string) error {
 	s.mu.Lock()
-	enabled := slices.Contains(s.state.settings.AutoSwitch.Groups, group)
-	member := false
-	for _, g := range s.state.proxies.Groups {
-		if g.Name == group {
-			member = slices.Contains(g.All, name) && s.state.proxies.Proxies[name].Name != ""
-			break
-		}
-	}
-	if !enabled || !member {
+	if !s.isEnabledAutoSwitchMemberLocked(group, name) {
 		s.mu.Unlock()
 		return errors.New(i18n.T("该节点不属于已启用自动切换的代理组"))
 	}
@@ -798,6 +803,27 @@ func (s *Service) SetAutoSwitchNodeDeprioritized(group, name string) error {
 	}
 	s.manualAutoDeprioritized[group][name] = struct{}{}
 	s.mu.Unlock()
+	// 通知本地与远端界面刷新快照，立即显示节点降权标记。
+	s.em.emit(TopicProxies)
+	return nil
+}
+
+// ClearAutoSwitchNodeDeprioritized 取消自动切换组中指定节点的进程内降权状态，仅影响当前分组。
+func (s *Service) ClearAutoSwitchNodeDeprioritized(group, name string) error {
+	s.mu.Lock()
+	if !s.isEnabledAutoSwitchMemberLocked(group, name) {
+		s.mu.Unlock()
+		return errors.New(i18n.T("该节点不属于已启用自动切换的代理组"))
+	}
+	if groupSet := s.manualAutoDeprioritized[group]; groupSet != nil {
+		delete(groupSet, name)
+		if len(groupSet) == 0 {
+			delete(s.manualAutoDeprioritized, group)
+		}
+	}
+	s.mu.Unlock()
+	// 通知本地与远端界面刷新快照，立即移除节点降权标记。
+	s.em.emit(TopicProxies)
 	return nil
 }
 

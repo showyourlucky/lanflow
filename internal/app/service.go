@@ -1418,6 +1418,19 @@ func (s *Service) Proxies() model.ProxySnapshot {
 					out.Groups[i].AutoSwitchStatus = r.status
 				}
 			}
+			// 仅向已启用自动切换的分组透出当前仍存在的降权节点，自动过滤已移除或过期的陈旧记录。
+			if dep := s.manualAutoDeprioritized[g.Name]; len(dep) > 0 {
+				var names []string
+				for name := range dep {
+					if slices.Contains(g.All, name) && out.Proxies[name].Name != "" {
+						names = append(names, name)
+					}
+				}
+				if len(names) > 0 {
+					slices.Sort(names)
+					out.Groups[i].AutoSwitchDeprioritized = names
+				}
+			}
 		}
 		out.Groups[i].Icon = s.state.groupIcons[g.Name] // icons.go
 	}
@@ -1468,6 +1481,9 @@ func copySnapshot(p model.ProxySnapshot) model.ProxySnapshot {
 	out.Groups = make([]model.ProxyGroup, len(p.Groups))
 	for i, g := range p.Groups {
 		g.All = append([]string(nil), g.All...)
+		if len(g.AutoSwitchDeprioritized) > 0 {
+			g.AutoSwitchDeprioritized = append([]string(nil), g.AutoSwitchDeprioritized...)
+		}
 		out.Groups[i] = g
 	}
 	for k, v := range p.Proxies {

@@ -153,6 +153,8 @@ type ProxyGroup struct {
 
 	// AutoSwitchStatus 是运行时说明，不写入核心配置。
 	AutoSwitchStatus string `json:",omitempty"`
+	// AutoSwitchDeprioritized 是当前会话内被手动降权的节点名列表（已排序），不写入核心配置。
+	AutoSwitchDeprioritized []string `json:",omitempty"`
 }
 
 // CanFix 返回该代理组是否支持手动固定节点（Mihomo 原生支持 url-test 与 fallback）。

@@ -190,3 +190,29 @@ func TestKeychainGivenDropsCaches(t *testing.T) {
 		}
 	}
 }
+
+// TestAutoSwitchDeprioritizeActionInvalidatesProxies 验证设置/取消节点降权仅精准失效 TopicProxies 对应缓存，保留无关缓存。
+func TestAutoSwitchDeprioritizeActionInvalidatesProxies(t *testing.T) {
+	for _, method := range []string{"SetAutoSwitchNodeDeprioritized", "ClearAutoSwitchNodeDeprioritized"} {
+		c := newReadCache()
+		pGen := c.generation("Proxies")
+		snap := model.ProxySnapshot{
+			Groups: []model.ProxyGroup{{Name: "自动选择", AutoSwitchDeprioritized: []string{"美国 05"}}},
+		}
+		c.putAt(pGen, "Proxies", nil, []any{&snap})
+		sGen := c.generation("Settings")
+		set := model.Settings{MixedPort: 7890}
+		c.putAt(sGen, "Settings", nil, []any{&set})
+
+		c.invalidateAction(method)
+
+		var gotSnap model.ProxySnapshot
+		if c.get("Proxies", nil, []any{&gotSnap}) {
+			t.Fatalf("%s 应使 Proxies 缓存失效", method)
+		}
+		var gotSet model.Settings
+		if !c.get("Settings", nil, []any{&gotSet}) || gotSet.MixedPort != 7890 {
+			t.Fatalf("%s 不应清空无关的 Settings 缓存", method)
+		}
+	}
+}

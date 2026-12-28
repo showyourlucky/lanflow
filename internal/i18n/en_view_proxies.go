@@ -152,7 +152,7 @@ func init() {
 			"已固定节点「%s」不可用，暂回退到「%s」": "Fixed node “%s” is unavailable; temporarily using “%s”",
 			"已固定节点「%s」不可用，点击取消固定":   "Fixed node “%s” is unavailable; click to unfix",
 			"固定 %s 不可用": "Fixed %s unavailable",
-			"降权至重启":     "Deprioritize until restart", "已降权至重启": "Deprioritized until restart", "该节点不属于已启用自动切换的代理组": "This node is not part of an enabled auto-switch group", "固定选择此节点": "Fix this node",
+			"降权至重启":     "Deprioritize until restart", "已降权至重启": "Deprioritized until restart", "已降权": "Deprioritized", "取消降权": "Restore priority", "已取消降权": "Priority restored", "该节点不属于已启用自动切换的代理组": "This node is not part of an enabled auto-switch group", "固定选择此节点": "Fix this node",
 			"固定选择 %s":        "Fix %s",
 			"取消固定":           "Unfix",
 			"取消固定，恢复自动选择":    "Unfix and resume auto selection",
