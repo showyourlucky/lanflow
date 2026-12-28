@@ -30,7 +30,8 @@ const (
 // autoSwitchSection 显示所有分组，不按分组类型隐藏用户的配置。
 func (p *Page) autoSwitchSection(c *ui.Context, t *ui.Theme, s model.Settings) {
 	cfg := app.NormalizeSettings(s).AutoSwitch
-	p.e.Kit.Section(c, i18n.T("自动切换"), i18n.T("持续低速或连接异常时才主动复测。确认异常后，优先检查近 15 分钟内延迟达标且较低的节点，近 10 分钟内确认异常的节点最后检查。手动切换后仍保持开启。"), func() {
+	p.e.Kit.Section(c, i18n.T("自动切换"), "", func() {
+		p.e.Kit.Row(c, i18n.T("运行规则"), i18n.T("持续低速或连接异常时才主动复测。确认异常后，优先检查近 15 分钟内延迟达标且较低的节点，近 10 分钟内确认异常的节点最后检查。手动切换后仍保持开启。"), nil)
 		groups := p.e.API.Proxies().Groups
 		live := make(map[string]bool, len(groups))
 		for _, g := range groups {
@@ -89,7 +90,7 @@ func (p *Page) autoSwitchSection(c *ui.Context, t *ui.Theme, s model.Settings) {
 			next.AutoSwitch.Notify = on
 			p.save(next, "", nil)
 		})
-		ui.Text(c, i18n.T("下载复测每次最多4MiB、10秒；同一节点两轮检测至少间隔5分钟。没有业务连接时不测下载，低流量不会直接切换。")).FontSize(11).TextColor(t.TextMuted)
+		p.e.Kit.Row(c, i18n.T("下载复测"), i18n.T("下载复测每次最多4MiB、10秒；同一节点两轮检测至少间隔5分钟。没有业务连接时不测下载，低流量不会直接切换。"), nil)
 	})
 }
 

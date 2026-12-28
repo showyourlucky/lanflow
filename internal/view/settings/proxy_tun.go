@@ -63,12 +63,13 @@ func (p *Page) proxy(c *ui.Context, s model.Settings, st model.Status) {
 				}})
 			})
 		}
-		p.autoSwitchSection(c, c.Theme(), s)
 		p.switchRow(c, i18n.T("实测节点出口位置"), i18n.T("经节点访问 www.cloudflare.com"), s.ProbeExits, func(on bool) {
 			s.ProbeExits = on
 			p.save(s, "", nil)
 		})
 	})
+	// 与延迟测试保持同级，避免标题和卡片嵌在基础代理卡片内。
+	p.autoSwitchSection(c, c.Theme(), s)
 	p.delaySection(c, s)
 	p.wifiSection(c, s) // 按 Wi-Fi 切换订阅 (wifi.go)
 }

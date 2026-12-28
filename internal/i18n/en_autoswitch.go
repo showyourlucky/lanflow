@@ -5,6 +5,8 @@ func init() {
 	registerEN(func() map[string]string {
 		return map[string]string{
 			"自动切换":    "Automatic switching",
+			"运行规则":    "How it works",
+			"下载复测":    "Download retest",
 			"自动切换 %s": "Automatic switching for %s",
 			"持续低速或连接异常时才主动复测。确认异常后，优先检查近 15 分钟内延迟达标且较低的节点，近 10 分钟内确认异常的节点最后检查。手动切换后仍保持开启。": "Tests only after sustained low speed or connection errors. Once a problem is confirmed, nodes within the latency limit in the last 15 minutes are checked first, lowest latency first. Nodes with confirmed problems in the last 10 minutes are checked last. Manual changes keep this enabled.",
 			"暂无分组，请先加载配置": "No groups available. Load a configuration first.",

@@ -21,6 +21,20 @@ func (a *autoGroupAPI) Proxies() model.ProxySnapshot {
 	return model.ProxySnapshot{Groups: a.groups}
 }
 
+// 守门：长说明使用与其他设置一致的行样式，避免挤在分组标题旁或缩成小字。
+func TestAutoSwitchExplanationsUseSettingRows(t *testing.T) {
+	f := fake.NewInstant()
+	e, _ := testEnv(f)
+	p := New(e)
+	tt := ui.NewTester(func(c *ui.Context) { p.autoSwitchSection(c, c.Theme(), p.current()) }, 1000, 2000)
+
+	for _, label := range []string{"运行规则", "下载复测"} {
+		if !slices.Contains(tt.Texts(), label) {
+			t.Errorf("自动切换说明应使用独立设置行 %q", label)
+		}
+	}
+}
+
 // 守门：短列表不占满高度，长列表独立滚动，末行开关可用且不带动下方阈值。
 func TestAutoSwitchGroupScroll(t *testing.T) {
 	f := fake.NewInstant()
