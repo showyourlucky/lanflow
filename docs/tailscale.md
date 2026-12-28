@@ -1,21 +1,21 @@
 # Tailscale
 
-澜流有两种方式与 tailnet 打交道，二选一：
+Lanflow 有两种方式与 tailnet 打交道，二选一：
 
 | | Tailscale 兼容 | 内置 Tailscale |
 |---|---|---|
-| 需要 Tailscale App | 是（在澜流旁边运行） | 否 |
-| 谁连 tailnet | Tailscale App（系统网卡 utunN） | 澜流的内核（Mihomo `type: tailscale` 出站，tsnet） |
-| 哪些流量能到 tailnet | 本机所有流量 | 只有经过澜流的流量：TUN、系统代理、设置了代理的应用 |
+| 需要 Tailscale App | 是（在 Lanflow 旁边运行） | 否 |
+| 谁连 tailnet | Tailscale App（系统网卡 utunN） | Lanflow 的内核（Mihomo `type: tailscale` 出站，tsnet） |
+| 哪些流量能到 tailnet | 本机所有流量 | 只有经过 Lanflow 的流量：TUN、系统代理、设置了代理的应用 |
 | 别的设备访问本机服务（SSH、文件共享） | 可以 | 不可以：本机不是 tailnet 节点 |
 | Taildrop、Tailscale SSH | 可用 | 不可用 |
-| 退出澜流 | tailnet 不受影响 | tailnet 断开 |
+| 退出 Lanflow | tailnet 不受影响 | tailnet 断开 |
 | 设置项 | `TailscaleCompat`（默认开） | `TailscaleBuiltin`（默认关，只在本机，不参与配置同步） |
 
 两者共用隐藏出站名 `LANFLOW-TAILSCALE`（`profile.TailscaleOutbound`）和用户的补充列表
 `Tailscale.Domains / Routes / DNS`（「设置 › TUN › Tailscale 兼容 › 配置…」），所以为它写的自定义规则在两种模式下都有效。
 
-**互斥**：开启内置 Tailscale 后，检测（每 10 秒，窗口隐藏时 30 秒）发现 Tailscale App 在运行，内置节点就不写入配置，状态显示「已暂停」并发通知；`TailscaleCompat` 开着时改由兼容模式接管。Tailscale App 退出（连续 3 次检测不到）后内置节点自动恢复。
+**互斥**：开启内置 Tailscale 后，检测（每 10 秒，窗口隐藏时 30 秒）发现 Tailscale App 在运行，内置节点就不写入配置，状态显示「已暂停」，并记入「消息」；`TailscaleCompat` 开着时改由兼容模式接管。Tailscale App 退出（连续 3 次检测不到）后内置节点自动恢复。
 
 ## 内置 Tailscale
 
@@ -27,7 +27,7 @@ proxies:
     type: tailscale
     udp: true
     hostname: <设置的设备名，或「本机名-lanflow」>
-    auth-key: <钥匙串里的 auth key，有才写>
+    auth-key: <本机保存的 auth key，有才写>
     control-url: <Headscale 地址，有才写>
     state-dir: tailscale            # 退出登录后为 tailscale-N
     accept-routes: false            # 总是写出，节点会记住上次的偏好
@@ -56,10 +56,10 @@ sniffer:
 
 ### 登录与状态
 
-Mihomo 懒启动 tsnet：第一条连接或 DNS 查询到达出站时才启动。因此每次内核启动 / 重载后澜流用延迟测试探一次
+Mihomo 懒启动 tsnet：第一条连接或 DNS 查询到达出站时才启动。因此每次内核启动 / 重载后 Lanflow 用延迟测试探一次
 （`ProxyDelay(LANFLOW-TAILSCALE, http://100.100.100.100/)`）让它启动。
 
-状态只能从内核日志读到，澜流为此单独开一条日志流（`runTailscaleLogs`，与「日志」页的级别无关）：
+状态只能从内核日志读到，Lanflow 为此单独开一条日志流（`runTailscaleLogs`，与「日志」页的级别无关）：
 
 | 日志（前缀 `[Tailscale](LANFLOW-TAILSCALE) `） | 级别 | 状态 |
 |---|---|---|
@@ -73,8 +73,8 @@ Mihomo 懒启动 tsnet：第一条连接或 DNS 查询到达出站时才启动�
 每次（重新）启动后的 3 分钟内（或直到读到地址）这条流用 debug 级别，之后改回 info。
 状态在 `Status.Tailscale.Builtin`，agent 经 `TailscaleReport`（MCP `tailscale_report`）读到状态、登录链接、地址和需要处理的事项。
 
-没有 auth key 时用户点「登录…」在浏览器完成登录；auth key 由用户在「内置 Tailscale › 配置…」填写，存系统钥匙串
-（`tailscale-auth-key`，没有钥匙串时为数据目录下混淆的 `tailscale-auth-key.secret`），合成时写入运行配置。
+没有 auth key 时用户点「登录…」在浏览器完成登录；auth key 由用户在「内置 Tailscale › 配置…」填写，存本机（[config-sync.md 密钥](config-sync.md#密钥)；
+键 `tailscale-auth-key`，没有钥匙串时为数据目录下混淆的 `tailscale-auth-key.secret`），合成时写入运行配置。
 `SetTailscaleAuthKey` 只供窗口调用（`LevelUI`），agent 不能设置凭据。已登录的节点会忽略 auth key。
 
 「退出登录…」把 `StateGen` 加一：节点换用新的状态目录 `tailscale-N` 重新登录，用户数据目录里的旧目录被删除；

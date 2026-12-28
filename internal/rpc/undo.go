@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"lanflow/internal/app"
+	"lanflow/internal/i18n"
 	"lanflow/internal/model"
 )
 
@@ -84,11 +86,11 @@ type UndoResult struct {
 	Desc   string    `json:"desc"`
 }
 
-var errNothingToUndo = &Error{Code: CodeApp, Message: "没有可以撤销的配置写入（只记录本次运行中 ctl 和 MCP 的写入）"}
+var errNothingToUndo = i18n.Error("没有可以撤销的配置写入（只记录本次运行中 ctl 和 MCP 的写入）")
 
 // undoSummary is what the consent dialog says of taking e back.
 func undoSummary(e undoEntry) string {
-	return truncate("Undo（"+e.method+"："+e.desc+"）", 300)
+	return truncate(i18n.Tf("Undo（%s：%s）", e.method, e.desc), 300)
 }
 
 // runUndo takes the newest write back. An entry that cannot be restored
@@ -111,7 +113,7 @@ func (s *Server) runUndo(ss *session) (UndoResult, error) {
 	note, err := e.restore()
 	if err != nil {
 		s.undo.putBack(e)
-		return UndoResult{}, fmt.Errorf("撤销 %s 失败: %w", e.method, err)
+		return UndoResult{}, fmt.Errorf(i18n.T("撤销 %s 失败: %w"), e.method, err)
 	}
 	return UndoResult{Method: e.method, Client: e.client, At: e.at, Desc: e.desc + note}, nil
 }
@@ -166,20 +168,20 @@ func (s *Server) prepareUndo(method string, args []reflect.Value) undoPrep {
 	only, isSettings := settingsWrites[method]
 	switch {
 	case isSettings:
-		old := model.CloneSettings(api.Settings())
+		old, locked := model.CloneSettings(api.Settings()), api.Status().AuthLocked
 		return func([]any) (func() (string, error), string) {
 			wrote := model.CloneSettings(api.Settings())
-			return func() (string, error) { return restoreSettings(api, wrote, old, onlyPaths(only)) }, "恢复之前的设置"
+			return func() (string, error) { return restoreSettings(api, wrote, old, onlyPaths(only), locked) }, i18n.T("恢复之前的设置")
 		}
 	case ruleWrites[method]:
 		old := api.CustomRules()
 		return func([]any) (func() (string, error), string) {
-			return plain(func() error { return restoreRules(api, old) }), "恢复之前的自定义规则"
+			return plain(func() error { return restoreRules(api, old) }), i18n.T("恢复之前的自定义规则")
 		}
 	case overrideWrites[method]:
 		old := api.OverrideList()
 		return func([]any) (func() (string, error), string) {
-			return plain(func() error { return restoreOverrides(api, old) }), "恢复之前的覆写"
+			return plain(func() error { return restoreOverrides(api, old) }), i18n.T("恢复之前的覆写")
 		}
 	case method == "ApplyConfigFile":
 		if len(args) > 1 && args[1].Kind() == reflect.Bool && args[1].Bool() {
@@ -191,6 +193,7 @@ func (s *Server) prepareUndo(method string, args []reflect.Value) undoPrep {
 		oldSet, oldRules, oldOvs := model.CloneSettings(api.Settings()), api.CustomRules(), api.OverrideList()
 		oldNodes := api.ManualNodes()
 		oldChains := api.ProxyChains()
+		locked := api.Status().AuthLocked
 		return func([]any) (func() (string, error), string) {
 			wrote := model.CloneSettings(api.Settings())
 			return func() (string, error) {
@@ -206,8 +209,8 @@ func (s *Server) prepareUndo(method string, args []reflect.Value) undoPrep {
 				if err := restoreRules(api, oldRules); err != nil {
 					return "", err
 				}
-				return restoreSettings(api, wrote, oldSet, nil)
-			}, "恢复加载配置文件之前的设置、覆写、手动节点、链式代理和自定义规则（订阅不恢复）"
+				return restoreSettings(api, wrote, oldSet, nil, locked)
+			}, i18n.T("恢复加载配置文件之前的设置、覆写、手动节点、链式代理和自定义规则（订阅不恢复）")
 		}
 	case method == "SetProxyChains":
 		// a rename rewrites custom rules too: both come back
@@ -218,7 +221,7 @@ func (s *Server) prepareUndo(method string, args []reflect.Value) undoPrep {
 					return err
 				}
 				return restoreRules(api, oldRules)
-			}), "恢复之前的链式代理"
+			}), i18n.T("恢复之前的链式代理")
 		}
 	case method == "SetRuleDisabled":
 		idx := int(args[0].Int())
@@ -228,12 +231,12 @@ func (s *Server) prepareUndo(method string, args []reflect.Value) undoPrep {
 		}
 		prev := rules[idx].Disabled
 		return func([]any) (func() (string, error), string) {
-			return plain(func() error { return api.SetRuleDisabled(idx, prev) }), fmt.Sprintf("恢复第 %d 条规则的启用状态", idx+1)
+			return plain(func() error { return api.SetRuleDisabled(idx, prev) }), i18n.Tf("恢复第 %d 条规则的启用状态", idx+1)
 		}
 	case method == "SetSystemProxy":
 		prev := api.Status().SystemProxy
 		return func([]any) (func() (string, error), string) {
-			return plain(func() error { return api.SetSystemProxy(prev) }), "恢复系统代理开关"
+			return plain(func() error { return api.SetSystemProxy(prev) }), i18n.T("恢复系统代理开关")
 		}
 	case method == "SelectProxy":
 		group := argString(args, 0)
@@ -250,7 +253,7 @@ func (s *Server) prepareUndo(method string, args []reflect.Value) undoPrep {
 		// 避免再次 SelectProxy 把原自动选中的节点强行固定住。
 		if canFix && prevFixed == "" {
 			return func([]any) (func() (string, error), string) {
-				return plain(func() error { return api.UnfixProxy(group) }), fmt.Sprintf("取消「%s」固定节点，恢复自动选择", group)
+				return plain(func() error { return api.UnfixProxy(group) }), i18n.Tf("取消「%s」固定节点，恢复自动选择", group)
 			}
 		}
 		if canFix && prevFixed != "" {
@@ -260,7 +263,7 @@ func (s *Server) prepareUndo(method string, args []reflect.Value) undoPrep {
 			return nil
 		}
 		return func([]any) (func() (string, error), string) {
-			return plain(func() error { return api.SelectProxy(group, prev) }), fmt.Sprintf("「%s」改回「%s」", group, prev)
+			return plain(func() error { return api.SelectProxy(group, prev) }), i18n.Tf("「%s」改回「%s」", group, prev)
 		}
 	case method == "UnfixProxy":
 		group := argString(args, 0)
@@ -274,7 +277,7 @@ func (s *Server) prepareUndo(method string, args []reflect.Value) undoPrep {
 			return nil
 		}
 		return func([]any) (func() (string, error), string) {
-			return plain(func() error { return api.SelectProxy(group, prevFixed) }), fmt.Sprintf("「%s」恢复固定到「%s」", group, prevFixed)
+			return plain(func() error { return api.SelectProxy(group, prevFixed) }), i18n.Tf("「%s」恢复固定到「%s」", group, prevFixed)
 		}
 	case method == "UseSubscription":
 		prev := api.Status().CurrentSubscription
@@ -282,7 +285,7 @@ func (s *Server) prepareUndo(method string, args []reflect.Value) undoPrep {
 			return nil
 		}
 		return func([]any) (func() (string, error), string) {
-			return plain(func() error { return api.UseSubscription(prev) }), "改回之前的订阅"
+			return plain(func() error { return api.UseSubscription(prev) }), i18n.T("改回之前的订阅")
 		}
 	case method == "EditSubscription":
 		in, _ := args[0].Interface().(model.Subscription)
@@ -297,7 +300,7 @@ func (s *Server) prepareUndo(method string, args []reflect.Value) undoPrep {
 			return nil
 		}
 		return func([]any) (func() (string, error), string) {
-			return plain(func() error { return api.EditSubscription(*prev) }), "恢复订阅「" + prev.Name + "」的设置"
+			return plain(func() error { return api.EditSubscription(*prev) }), i18n.Tf("恢复订阅「%s」的设置", prev.Name)
 		}
 	case method == "ImportSubscriptionURL" || method == "ImportSubscriptionFile":
 		prevCur := api.Status().CurrentSubscription
@@ -312,14 +315,14 @@ func (s *Server) prepareUndo(method string, args []reflect.Value) undoPrep {
 			return plain(func() error {
 				if api.Status().CurrentSubscription == sub.ID {
 					if prevCur == "" {
-						return errors.New("新导入的订阅正在使用，且之前没有订阅可以切回")
+						return errors.New(i18n.T("新导入的订阅正在使用，且之前没有订阅可以切回"))
 					}
 					if err := api.UseSubscription(prevCur); err != nil {
 						return err
 					}
 				}
 				return api.DeleteSubscription(sub.ID)
-			}), "删除刚导入的订阅「" + sub.Name + "」"
+			}), i18n.Tf("删除刚导入的订阅「%s」", sub.Name)
 		}
 	}
 	return nil
@@ -330,16 +333,33 @@ func (s *Server) prepareUndo(method string, args []reflect.Value) undoPrep {
 // write changed (of those only names, when not nil) go back to old, and
 // of them only those that still have the value the write gave them: what
 // the user or another client set since stays and is named in note, as
-// does what agents never change (UI state, the agent grants).
-func restoreSettings(api app.API, wrote, old model.Settings, only func(string) bool) (note string, err error) {
+// does what agents never change (UI state, the agent grants). authLocked is that
+// old lacks a proxy authentication that could not be read (Status.AuthLocked):
+// it comes back while the service still has it, sealed. Else what took its place
+// stays, or the proxy would be open.
+func restoreSettings(api app.API, wrote, old model.Settings, only func(string) bool, authLocked bool) (note string, err error) {
 	old.UI = wrote.UI
 	old.AgentGrants = wrote.AgentGrants
+	write, lost := api.UpdateSettings, false
+	if authLocked && !slices.Equal(wrote.Advanced.Authentication, old.Advanced.Authentication) {
+		if r, ok := findIn[settingsRestorer](api); ok {
+			write = func(base, next model.Settings) (err error) {
+				lost, err = r.RestoreSettings(base, next)
+				return err
+			}
+		} else {
+			old.Advanced.Authentication, lost = wrote.Advanced.Authentication, true
+		}
+	}
 	next, skipped := model.RevertSettings(api.Settings(), wrote, old, only)
-	if err := api.UpdateSettings(wrote, next); err != nil {
+	if err := write(wrote, next); err != nil {
 		return "", err
 	}
+	if lost {
+		note = i18n.T("；原来的代理认证读不到，没有恢复")
+	}
 	if len(skipped) > 0 {
-		note = "；以下设置项之后已在别处修改，未恢复：" + strings.Join(skipped, ", ")
+		note += i18n.Tf("；以下设置项之后已在别处修改，未恢复：%s", strings.Join(skipped, ", "))
 	}
 	return note, nil
 }
@@ -348,10 +368,42 @@ func sameRule(a, b model.CustomRule) bool {
 	return a.Type == b.Type && a.Payload == b.Payload && a.Target == b.Target
 }
 
-// restoreRules turns the custom rules back into old with the API's own
-// operations: delete what is new, re-add or re-save what changed, then
-// move rules into the old order.
+// rulesRestorer is the optional write of a service that can put back a list
+// of custom rules as it was (app.Service.RestoreCustomRules).
+type rulesRestorer interface {
+	RestoreCustomRules(rules []model.CustomRule) error
+}
+
+// settingsRestorer is the optional UpdateSettings of a service that knows
+// whether it still has the authentication it cannot read
+// (app.Service.RestoreSettings).
+type settingsRestorer interface {
+	RestoreSettings(base, next model.Settings) (authLost bool, err error)
+}
+
+// findIn finds a T in api or in the API it wraps.
+func findIn[T any](api app.API) (found T, ok bool) {
+	for api != nil {
+		if r, ok := api.(T); ok {
+			return r, true
+		}
+		w, ok := api.(interface{ Unwrap() app.API })
+		if !ok {
+			break
+		}
+		api = w.Unwrap()
+	}
+	return found, false
+}
+
+// restoreRules turns the custom rules back into old: at once and verbatim
+// when the service can, else with the API's own operations, which check and
+// rewrite the rules as saving them does: delete what is new, re-add or
+// re-save what changed, then move rules into the old order.
 func restoreRules(api app.API, old []model.CustomRule) error {
+	if r, ok := findIn[rulesRestorer](api); ok {
+		return r.RestoreCustomRules(old)
+	}
 	keep := map[string]bool{}
 	for _, r := range old {
 		keep[r.ID] = true

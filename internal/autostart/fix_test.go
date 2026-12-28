@@ -171,11 +171,23 @@ func TestXDGExecArg(t *testing.T) {
 		"/opt/$HOME/`id`/l":     `"/opt/\\$HOME/\\` + "`id\\\\`/l\"",
 		`/opt/back\slash/l`:     `"/opt/back\\\\slash/l"`,
 		"/opt/100%/lanflow":     `"/opt/100%%/lanflow"`,
-		"/opt/澜流/lanflow":       `"/opt/澜流/lanflow"`,
+		"/opt/代理/lanflow":       `"/opt/代理/lanflow"`,
 		"/opt/semi;colon&amp/l": `"/opt/semi;colon&amp/l"`,
 	} {
 		if got := xdgExecArg(in); got != want {
 			t.Errorf("xdgExecArg(%q) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+// Task Manager turns an entry off with an odd first byte in StartupApproved.
+func TestApprovalOff(t *testing.T) {
+	for _, c := range []struct {
+		data []byte
+		off  bool
+	}{{nil, false}, {[]byte{2, 0, 0}, false}, {[]byte{3, 0, 0}, true}, {[]byte{6}, false}, {[]byte{7}, true}} {
+		if approvalOff(c.data) != c.off {
+			t.Errorf("approvalOff(%v) = %v", c.data, !c.off)
 		}
 	}
 }

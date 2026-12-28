@@ -6,9 +6,9 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"lanflow/internal/app"
 	"lanflow/internal/i18n"
 	"lanflow/internal/model"
+	"lanflow/internal/platform/perm"
 	"lanflow/internal/view/env"
 	"lanflow/internal/view/logs"
 )
@@ -18,127 +18,109 @@ import (
 func (p *Page) general(c *ui.Context, t *ui.Theme, s model.Settings) {
 	e := p.e
 	if env.PhoneUI && e.Phone {
-		p.phoneGeneral(c, t, s) // list rows (phone_general.go)
+		p.phoneGeneral(c, s) // list rows (phone_general.go)
 		return
 	}
-	tray := i18n.T("隐藏到托盘")
-	if e.Mac {
-		tray = i18n.T("隐藏到菜单栏")
+	e.Kit.Section(c, "", "", func() {
+		if !e.Mobile { // no login item, window, tray or system proxy there
+			p.launchRows(c, s)
+		}
+		p.languageRows(c, s)
+	})
+	if env.PhoneUI && e.Mobile && env.Material() { // no 抓包 on Android; the battery instead
+		p.phoneAndroidBattery(c, s)
+	} else {
+		p.captureSection(c, s) // without a title: not under that of another
 	}
-	// Two columns at ≥1100 pt (docs/design.md §5.8): 常规 and the shortcuts
-	// on the left, data, backup and about on the right.
-	env.Columns(c, 20, func() {
-		e.Kit.Section(c, i18n.T("常规"), "", func() {
-			if e.Phone {
-				// A phone has no login item, window, tray or system
-				// proxy: only the look and the language.
-				p.lookRows(c, s)
-				return
-			}
-			loginDesc := ""
-			if e.Windows {
-				if s.RunAsAdmin {
-					loginDesc = i18n.T("通过任务计划程序以管理员权限开机启动，无需每次确认 UAC")
-				} else {
-					loginDesc = i18n.T("登录 Windows 时自动启动澜流后台服务")
-				}
-			}
-			p.switchRow(c, i18n.T("开机时启动"), loginDesc, s.OpenAtLogin, func(on bool) { s.OpenAtLogin = on; p.save(s, "", nil) })
-			if e.Windows {
-				adminDesc := i18n.T("启动时请求管理员权限，用于安装和使用 TUN 模式及管理内核")
-				if e.Elevated {
-					adminDesc = i18n.T("当前已以管理员身份运行；开启后每次启动均请求管理员权限")
-				}
-				p.switchRow(c, i18n.T("默认使用管理员启动"), adminDesc, s.RunAsAdmin, func(on bool) {
-					s.RunAsAdmin = on
-					p.saveThen(s, func(err error) {
-						if err != nil {
-							p.e.Toast(err.Error(), true)
-							return
-						}
-						if on && !e.Elevated && p.relaunchElevated != nil {
-							e.Confirm(i18n.T("以管理员身份重新启动？"), i18n.T("已开启「默认使用管理员启动」。是否立即以管理员身份重新启动澜流，使管理员权限和开机启动配置生效？"), i18n.T("立即重启"), false, p.relaunchElevated)
-						}
-					})
-				})
-				if s.RunAsAdmin && !e.Elevated && p.relaunchElevated != nil {
-					e.Kit.Banner(c, "info", i18n.T("当前以普通用户身份运行，以管理员身份重启后生效。"), func() {
-						ui.Button(c, i18n.T("以管理员身份重启")).OnClick(p.relaunchElevated)
-					})
-				}
-			}
-			p.switchRow(c, i18n.T("启动后自动开启系统代理"), "", s.AutoSystemProxy, func(on bool) { s.AutoSystemProxy = on; p.save(s, "", nil) })
-			where := i18n.T("通知区域")
-			if e.Mac {
-				where = i18n.T("菜单栏")
-			}
-			p.switchRow(c, i18n.T("启动时不显示窗口"), i18n.Tf("仅在%s显示图标", where), s.SilentStart, func(on bool) { s.SilentStart = on; p.save(s, "", nil) })
-			closeOpts := []string{tray, i18n.T("退出澜流")}
-			closeVal := closeOpts[1]
-			if s.CloseToTray {
-				closeVal = closeOpts[0]
-			}
-			p.selectRow(c, i18n.T("关闭窗口时"), "", closeVal, closeOpts, func(v string) { s.CloseToTray = v == closeOpts[0]; p.save(s, "", nil) })
-			p.lookRows(c, s)
-		})
-		e.Kit.Section(c, i18n.T("功能"), "", func() {
-			p.switchRow(c, i18n.T("抓包（HTTPS 解密）"), i18n.T("显示「抓包」页，可按域名或程序解密 HTTPS 请求；关闭时同时停止解密"), s.CaptureEnabled, func(on bool) {
-				s.CaptureEnabled = on
-				p.save(s, "", nil)
-			})
-		})
-		if e.Mac {
-			p.menuBarSection(c, t, s)
+	p.notifySection(c, s)
+	if e.Mac {
+		p.menuBarSection(c, t, s)
+	}
+	if !e.Mobile { // no global shortcuts on iOS and Android
+		e.Kit.Section(c, i18n.T("全局快捷键"), "", func() { p.shortcutRows(c, s) })
+	}
+	p.dataSection(c)
+}
+
+// loginRow is 开机时启动 as the system has it: turned off in the system's
+// settings, the switch would claim otherwise and could not change that.
+func (p *Page) loginRow(c *ui.Context, s model.Settings) {
+	asked := ui.Local(ui.Box(c.Key("login-item")).Absolute(), "asked", func() bool { return false })
+	if !*asked { // nothing tells of a change in the system's settings
+		*asked = true
+		p.e.RecheckPermissions()
+	}
+	n := p.e.PermissionNote(env.PermissionUse{ID: perm.LoginItem, Impact: i18n.T("已在系统设置里关闭")})
+	if s.OpenAtLogin && n.Missing {
+		p.e.PermissionRow(c, i18n.T("开机时启动"), n, nil)
+		return
+	}
+	p.switchRow(c, i18n.T("开机时启动"), "", s.OpenAtLogin, func(on bool) { s.OpenAtLogin = on; p.save(s, "", nil) })
+}
+
+// launchRows are the rows of 常规 a computer alone has: starting up and
+// closing the window.
+func (p *Page) launchRows(c *ui.Context, s model.Settings) {
+	e := p.e
+	p.loginRow(c, s)
+	p.switchRow(c, i18n.T("启动后自动开启系统代理"), "", s.AutoSystemProxy, func(on bool) { s.AutoSystemProxy = on; p.save(s, "", nil) })
+	where, tray := i18n.T("通知区域"), i18n.T("隐藏到托盘")
+	if e.Mac {
+		where, tray = i18n.T("菜单栏"), i18n.T("隐藏到菜单栏")
+	}
+	p.switchRow(c, i18n.T("启动时不显示窗口"), i18n.Tf("仅在%s显示图标", where), s.SilentStart, func(on bool) { s.SilentStart = on; p.save(s, "", nil) })
+	closeOpts := []string{tray, i18n.T("退出 Lanflow")}
+	closeVal := closeOpts[1]
+	if s.CloseToTray {
+		closeVal = closeOpts[0]
+	}
+	p.selectRow(c, i18n.T("关闭窗口时"), "", closeVal, closeOpts, func(v string) {
+		s.SetCloseWindow(model.CloseQuits)
+		if v == closeOpts[0] {
+			s.SetCloseWindow(model.CloseHides)
 		}
-		if !e.Phone { // no global shortcuts on a phone
-			e.Kit.Section(c, i18n.T("全局快捷键"), i18n.T("在任何应用中按下即可触发；留空即关闭"), func() { p.shortcutRows(c, t, s) })
+		p.save(s, "", nil)
+	})
+}
+
+// captureSection is the switch that shows 抓包.
+func (p *Page) captureSection(c *ui.Context, s model.Settings) {
+	p.e.Kit.Section(c, "", "", func() {
+		p.switchRow(c, i18n.T("抓包（HTTPS 解密）"), i18n.T("显示「抓包」页；关闭时停止解密"), s.CaptureEnabled, func(on bool) {
+			s.CaptureEnabled = on
+			p.save(s, "", nil)
+		})
+	})
+}
+
+// dataSection is 数据: the folder, the settings file, the diagnostics and
+// the caches. A phone pushes 导出设置 in place of its dialog.
+func (p *Page) dataSection(c *ui.Context) {
+	e := p.e
+	button := func(label string, onClick func()) {
+		env.Button(c, env.Btn{Kind: env.Secondary, OnCard: true, Label: label, OnClick: onClick})
+	}
+	e.Kit.Section(c, i18n.T("数据"), "", func() {
+		if !e.Mobile { // the system keeps the app's folder to itself
+			e.Kit.Row(c, i18n.T("配置文件夹"), e.API.ConfigDir(), func() {
+				button(revealLabel(e), func() { env.RevealInFolder(e.API.ConfigDir()) })
+			})
 		}
-	}, func() {
-		e.Kit.Section(c, i18n.T("数据"), "", func() {
-			if !e.Phone { // a phone's app keeps its folder to itself
-				e.Kit.Row(c, i18n.T("配置文件夹"), e.API.ConfigDir(), func() {
-					ui.Button(c, revealLabel(e)).OnClick(func() { env.RevealInFolder(e.API.ConfigDir()) })
-				})
-			}
-			e.Kit.Row(c, i18n.T("导出 / 导入设置"), i18n.T("设置、覆写与自定义规则保存为 lanflow.yaml；导入会按文件内容应用"), func() {
-				ui.Row(c).Gap(8).Children(func() {
-					if ui.Button(c, i18n.T("导出…")).Clicked() {
-						p.export.open, p.export.subs = true, false
-					}
-					if ui.Button(c, i18n.T("导入…")).Clicked() {
-						go p.importSettings()
-					}
-				})
-			})
-			e.Kit.Row(c, i18n.T("诊断信息"), i18n.T("把日志、运行时配置和网络状态打包成 ZIP，便于排查问题；节点地址、密码和订阅令牌已去除"), func() {
-				if ui.Button(c, i18n.T("导出诊断信息…")).Clicked() {
-					go logs.ExportDiagnostics(e)
+		e.Kit.Row(c, i18n.T("设置文件"), i18n.T("含覆写和自定义规则；导入后立即应用"), func() {
+			button(i18n.T("导入…"), func() { go p.importSettings() })
+			button(i18n.T("导出…"), func() {
+				p.export.subs = false
+				if env.PhoneUI && e.Phone {
+					p.pushPage(i18n.T("导出设置"), p.phoneExport)
+					return
 				}
+				p.export.open = true
 			})
-			p.cacheRow(c)
-			p.exportDialog(c, t)
 		})
-		e.Kit.Section(c, i18n.T("关于"), "", func() {
-			ui.Row(c).Gap(12).MinHeight(56).PaddingX(12).Children(func() {
-				ui.Column(c).Gap(4).Grow(1).Children(func() {
-					ui.Row(c).Gap(6).AlignItems(ui.Baseline).Children(func() {
-						ui.Text(c, i18n.T("澜流 Lanflow")).Bold()
-						ui.Text(c, AppVersion()).TextColor(t.TextMuted).FontFeatures("tnum")
-					})
-					ui.RichText(c).FontSize(12).TextColor(t.TextMuted).Children(func() {
-						ui.Text(c, i18n.T("基于 Mihomo（GPL-3.0）· "))
-						ui.Link(c, i18n.T("Mihomo 源代码"), "https://github.com/MetaCubeX/mihomo/tree/"+app.PinnedCoreVersion)
-						ui.Text(c, " · ")
-						ui.Link(c, i18n.T("许可证"), "https://github.com/MetaCubeX/mihomo/blob/"+app.PinnedCoreVersion+"/LICENSE")
-					})
-				})
-			})
-			if !e.Phone { // a phone's store updates the app
-				p.updateRows(c, t, s)
-			}
-			p.starRow(c)
-			p.feedbackRows(c, t, s)
+		e.Kit.Row(c, i18n.T("诊断信息"), i18n.T("含日志、运行时配置和网络状态；节点地址、密码和订阅令牌已去除"), func() {
+			button(i18n.T("导出…"), func() { go logs.ExportDiagnostics(e) })
 		})
+		p.cacheRow(c) // 缓存 (caches.go)
 	})
 }
 
@@ -147,54 +129,67 @@ func (p *Page) general(c *ui.Context, t *ui.Theme, s model.Settings) {
 // syncTab holds 配置同步 (iCloud / folder sync, auto/manual toggle, direct
 // import, passphrase encryption) and 备份与同步 (WebDAV backup).
 func (p *Page) syncTab(c *ui.Context, t *ui.Theme, s model.Settings) {
+	// As the tab comes up, and as Lanflow comes back while it shows: here
+	// iCloud Drive is offered, and the user may just have turned it on.
+	looked := ui.Local(ui.Box(c.Key("icloud-look")).Absolute(), "looked", func() uint32 { return 0 })
+	if now := p.e.Fronts() + 1; *looked != now {
+		*looked = now
+		p.e.Run(func() error { p.e.API.LookForICloud(); return nil }, "")
+	}
 	if env.PhoneUI && p.e.Phone {
 		p.phoneSync(c, s)
 		return
 	}
-	env.Columns(c, 20, func() {
-		p.configSyncSection(c, t)
-	}, func() {
-		p.backupSection(c, t, s)
-	})
+	p.configSyncSection(c, t)
+	p.backupSection(c, t, s)
 }
 
 // portRow is 代理端口 on the desktop: an input that commits on Return or
 // when it loses the focus.
-func (p *Page) portRow(c *ui.Context, t *ui.Theme, s model.Settings) {
-	p.e.Kit.Row(c, i18n.T("代理端口"), i18n.T("HTTP 和 SOCKS5 共用此端口"), func() {
-		ui.Column(c).Gap(4).AlignItems(ui.End).Children(func() {
+func (p *Page) portRow(c *ui.Context, s model.Settings) {
+	p.e.Kit.Row(c, i18n.T("代理端口"), i18n.T("HTTP 和 SOCKS5 共用"), func() {
+		fieldColumn(c, &p.portErr, func() {
 			if p.portErr == "" {
 				p.port.show(strconv.Itoa(s.MixedPort))
 			}
-			in := ui.TextInput(c.Key("port"), &p.port.text).Width(84).TextAlign(ui.End).FontFeatures("tnum").
-				Label(i18n.T("代理端口")).Invalid(p.portErr != "")
+			in := rowInput(c, "port", &p.port.text, 84, p.portErr).Keyboard(ui.KeyboardNumber).TextAlign(ui.End).FontFeatures("tnum").Label(i18n.T("代理端口"))
 			if in.Changed() {
 				p.portErr = ""
 			}
 			if p.port.commit(in) {
 				p.commitPort(s)
 			}
-			if p.portErr != "" {
-				ui.Text(c, p.portErr).FontSize(11).TextColor(t.Danger).MaxWidth(320).TextAlign(ui.End)
-			}
 		})
 	})
 }
 
-// lookRows are the 外观 and 语言 rows of 常规.
-func (p *Page) lookRows(c *ui.Context, s model.Settings) {
-	appOpts := []string{i18n.T("跟随系统"), i18n.T("浅色"), i18n.T("深色")}
-	appVals := []string{"system", "light", "dark"}
-	p.selectRow(c, i18n.T("外观"), "", mapName(s.Appearance, appVals, appOpts), appOpts, func(v string) {
-		s.Appearance = mapValue(v, appOpts, appVals)
-		p.save(s, "", nil)
-	})
-	langOpts := []string{i18n.Autonym(i18n.ZH), i18n.Autonym(i18n.EN)}
-	langVals := []string{"zh", "en"}
-	p.selectRow(c, i18n.T("语言"), "", mapName(s.Language, langVals, langOpts), langOpts, func(v string) {
+// languageRows are 语言, on a phone or a tablet 触感反馈, and 新手引导.
+func (p *Page) languageRows(c *ui.Context, s model.Settings) {
+	langVals := i18n.Languages
+	langOpts := make([]string, len(langVals))
+	for i, lang := range langVals {
+		langOpts[i] = i18n.Autonym(lang)
+	}
+	p.menuRow(c, i18n.T("语言"), "", mapName(s.Language, langVals, langOpts), langOpts, func(v string) {
 		s.Language = mapValue(v, langOpts, langVals)
 		p.save(s, "", nil)
 	})
+	if p.e.Mobile {
+		on := !p.hapticsOff
+		if p.boundSwitchRow(c, "haptics", i18n.T("触感反馈"), "", &on, false) {
+			p.setHaptics(on)
+		}
+	}
+	p.e.Kit.Row(c, i18n.T("新手引导"), "", func() {
+		env.Button(c, env.Btn{Kind: env.Secondary, OnCard: true, Label: i18n.T("重新查看"), OnClick: func() { p.e.Navigate(env.Overview, env.OpenGuide) }})
+	})
+}
+
+// setHaptics turns 触感反馈 on or off, now and for the next start.
+func (p *Page) setHaptics(on bool) {
+	p.hapticsOff = !on
+	env.SetHaptics(on)
+	p.e.SaveUIState("haptics", func(u *model.UIState) { u.HapticsOff = !on })
 }
 
 func (p *Page) commitPort(s model.Settings) {

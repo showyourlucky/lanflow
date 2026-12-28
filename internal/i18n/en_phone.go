@@ -7,6 +7,7 @@ func init() {
 		return map[string]string{
 			"此版本没有可用的系统 VPN":       "This build has no system VPN",
 			"手机上没有系统代理，请使用 VPN 模式": "Phones have no system proxy; use VPN mode",
+			"隧道运行时无法检测直连出口":        "The direct exit cannot be checked while the tunnel is running",
 
 			// iOS: the packet tunnel extension (internal/platform/tunnel/iosvpn).
 			"系统 VPN 已断开":               "The system VPN disconnected",
@@ -16,6 +17,7 @@ func init() {
 			"系统 VPN 未能停止：%w":           "The system VPN did not stop: %w",
 			"无法把配置交给系统 VPN：%w":         "Cannot hand the config to the system VPN: %w",
 			"无法启动系统 VPN：%w":            "Cannot start the system VPN: %w",
+			"系统没有响应":                   "The system did not respond",
 			"无法停止系统 VPN：%w":            "Cannot stop the system VPN: %w",
 			"系统 VPN 未能接收配置：%w":         "The system VPN did not take the config: %w",
 			"系统 VPN 的回复无法解析：%w":        "Cannot read the system VPN's answer: %w",

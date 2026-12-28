@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"lanflow/internal/i18n"
 )
 
 // Endpoint is the socket path for the data directory: <dataDir>/run/
@@ -20,7 +22,17 @@ func Endpoint(dataDir string) string {
 	if v := os.Getenv("LANFLOW_SOCKET"); v != "" {
 		return v
 	}
+	return defaultEndpoint(dataDir)
+}
+
+func defaultEndpoint(dataDir string) string {
 	return filepath.Join(dataDir, "run", "lanflow.sock")
+}
+
+// FakeEndpoint is the socket of the fake backend (LANFLOW_FAKE=1), apart
+// from the one the real service uses.
+func FakeEndpoint() string {
+	return filepath.Join(os.TempDir(), fmt.Sprintf("lanflow-fake-%d.sock", os.Getuid()))
 }
 
 // Listen creates the socket: its directory 0700 and owned by the current
@@ -67,17 +79,17 @@ func checkRunDir(dir string) error {
 		return err
 	}
 	if !fi.IsDir() {
-		return fmt.Errorf("本机接口目录不是目录: %s", dir)
+		return fmt.Errorf(i18n.T("本机接口目录不是目录: %s"), dir)
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
-		return fmt.Errorf("本机接口目录不属于当前用户: %s", dir)
+		return fmt.Errorf(i18n.T("本机接口目录不属于当前用户: %s"), dir)
 	}
 	return os.Chmod(dir, 0o700)
 }
 
-func dialEndpoint(ctx context.Context, dataDir string) (net.Conn, error) {
+func dialAddr(ctx context.Context, addr string) (net.Conn, error) {
 	var d net.Dialer
-	c, err := d.DialContext(ctx, "unix", Endpoint(dataDir))
+	c, err := d.DialContext(ctx, "unix", addr)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT) {
 			return nil, ErrNotRunning
@@ -91,7 +103,7 @@ func dialEndpoint(ctx context.Context, dataDir string) (net.Conn, error) {
 func peerUID(conn net.Conn) (int, error) {
 	uc, ok := conn.(*net.UnixConn)
 	if !ok {
-		return 0, errors.New("不是 unix 套接字连接")
+		return 0, errors.New(i18n.T("不是 unix 套接字连接"))
 	}
 	raw, err := uc.SyscallConn()
 	if err != nil {
@@ -111,7 +123,7 @@ func peerUID(conn net.Conn) (int, error) {
 func peerProc(conn net.Conn) (pid int, exe string, err error) {
 	uc, ok := conn.(*net.UnixConn)
 	if !ok {
-		return 0, "", errors.New("不是 unix 套接字连接")
+		return 0, "", errors.New(i18n.T("不是 unix 套接字连接"))
 	}
 	raw, err := uc.SyscallConn()
 	if err != nil {
@@ -147,10 +159,10 @@ func verifyServer(conn net.Conn) error { return verifyPeer(conn) }
 func verifyPeer(conn net.Conn) error {
 	uid, err := peerUID(conn)
 	if err != nil {
-		return fmt.Errorf("无法确认对端身份: %w", err)
+		return fmt.Errorf(i18n.T("无法确认对端身份: %w"), err)
 	}
 	if uid != currentUID() {
-		return fmt.Errorf("对端进程属于用户 %d，不是当前用户 %d", uid, currentUID())
+		return fmt.Errorf(i18n.T("对端进程属于用户 %d，不是当前用户 %d"), uid, currentUID())
 	}
 	return nil
 }

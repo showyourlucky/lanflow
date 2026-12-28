@@ -41,24 +41,26 @@
 #                    times the attempt between tries, default 15)
 #   GITHUB_TOKEN     sent to api.github.com only (raises the rate limit in CI)
 #   SKIP_GEO=1       do not download geodata
+#   GEO_ONLY=1       download the geodata alone (scripts/prepare-geo.sh)
 set -euo pipefail
 
-PINNED_VERSION="v1.19.35"
+PINNED_VERSION="v1.19.36"
 MIHOMO_VERSION="${MIHOMO_VERSION:-$PINNED_VERSION}"
 GEO_TAG="${GEO_TAG:-latest}"
 GITHUB_MIRROR="${GITHUB_MIRROR:-}"
 SKIP_GEO="${SKIP_GEO:-0}"
+GEO_ONLY="${GEO_ONLY:-0}"
 
 # pinned_sha256 ASSET prints the SHA-256 of an official asset of
 # PINNED_VERSION. Keep in sync with internal/app/coresums.go (a test checks).
 pinned_sha256() {
 	case "$1" in
-	mihomo-darwin-amd64-v1.19.35.gz) echo ead02f9ad65da4d19419a28010c5b08196af80a7861bf947a8eb58682879c0b1 ;;
-	mihomo-darwin-arm64-v1.19.35.gz) echo 82964a173f0c8741e22cf361dd9b78da1e8840c02ec0a1af6b5aa849a684aed7 ;;
-	mihomo-linux-amd64-v1.19.35.gz) echo 1230ba33f77f9da3a79583a4ebaacf12c4fb61884a4e9f178e96ced3f685f72a ;;
-	mihomo-linux-arm64-v1.19.35.gz) echo c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94 ;;
-	mihomo-windows-amd64-v1.19.35.zip) echo 802bfedf75c9ae55dbf8140941467dffb38750e802a2332dc3f6ad66fc436a18 ;;
-	mihomo-windows-arm64-v1.19.35.zip) echo 1c97ca17a867bad9a5052cb3a3e2773c7ae6da814acb662c6047549ed7c243d2 ;;
+	mihomo-darwin-amd64-v1.19.36.gz) echo d6a4947b68651be583b503eac1e7bd1f5e3e735e338c373738c6673a423cac95 ;;
+	mihomo-darwin-arm64-v1.19.36.gz) echo 49ef7ee8877093f645c1c3b233af7846411591fca2c02c95e9626ae558536acb ;;
+	mihomo-linux-amd64-v1.19.36.gz) echo 05b3d60ccfd828ce62f5b70e1e24f15b8e4cda312e4795d82775ed3ce0c0ffcf ;;
+	mihomo-linux-arm64-v1.19.36.gz) echo 8ded8c0519e8c10cecdc0e41f1317e798c47947f7337c91a562600ab3ce60925 ;;
+	mihomo-windows-amd64-v1.19.36.zip) echo be7d4d65be38412824e1e2b0a416ca05ddacaaf74153756b4f0b7285c678cde7 ;;
+	mihomo-windows-arm64-v1.19.36.zip) echo 814bfafc43d5d5ddc51b7cf9d8c97f8a083a84b8ba9aab1a002d6ca4a69a96ed ;;
 	*) return 1 ;;
 	esac
 }
@@ -107,8 +109,8 @@ windows/amd64 | windows/arm64) ASSET_EXT="zip"; OUT_NAME="mihomo.exe" ;;
 esac
 PLAT_DIR="$BIN_DIR/$GOOS-$GOARCH"
 
-# Official asset naming, e.g. mihomo-darwin-arm64-v1.19.35.gz,
-# mihomo-windows-amd64-v1.19.35.zip (the plain amd64 build, not -v1/-v2/-v3).
+# Official asset naming, e.g. mihomo-darwin-arm64-v1.19.36.gz,
+# mihomo-windows-amd64-v1.19.36.zip (the plain amd64 build, not -v1/-v2/-v3).
 ASSET="mihomo-${GOOS}-${GOARCH}-${MIHOMO_VERSION}.${ASSET_EXT}"
 CORE_URL="${GITHUB_MIRROR}https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/${ASSET}"
 GEO_BASE="${GITHUB_MIRROR}https://github.com/MetaCubeX/meta-rules-dat/releases/download/${GEO_TAG}"
@@ -213,6 +215,56 @@ fetch_verified() {
 	fetch_try "$@" || die "SHA-256 mismatch for $1; nothing was installed"
 }
 
+# --- geodata ------------------------------------------------------------
+geo_override() {
+	case "$1" in
+	geoip.metadb) echo "${GEOIP_SHA256:-}" ;;
+	geosite.dat) echo "${GEOSITE_SHA256:-}" ;;
+	GeoLite2-ASN.mmdb) echo "${ASN_SHA256:-}" ;;
+	esac
+}
+
+fetch_geo() {
+	local geo_json f want attempt
+	geo_json=""
+	for f in "${GEO_FILES[@]}"; do
+		want="$(geo_override "$f")"
+		if [ -n "$want" ]; then
+			is_sha256 "$want" || die "invalid SHA-256 override for $f: $want"
+			log "expected sha256 of $f (override): $want"
+			fetch_verified "$GEO_BASE/$f" "$GEO_DIR/$f" "$want"
+		else
+			# The rolling release is republished in place: when it changes
+			# between the API answer and the download, the two disagree. Ask
+			# the API again and retry; only a file matching the digest the API
+			# reports at that moment is accepted.
+			attempt=1
+			while :; do
+				if [ -z "$geo_json" ]; then
+					geo_json="$TMP/geo-release.json"
+					api_release_json MetaCubeX/meta-rules-dat "$GEO_TAG" "$geo_json"
+				fi
+				want="$(asset_digest "$geo_json" "$f")"
+				is_sha256 "$want" || die "the GitHub API reports no sha256 digest for $f in MetaCubeX/meta-rules-dat $GEO_TAG"
+				log "expected sha256 of $f (GitHub API): $want"
+				fetch_try "$GEO_BASE/$f" "$GEO_DIR/$f" "$want" && break
+				[ "$attempt" -lt "${GEO_ATTEMPTS:-4}" ] || die "SHA-256 mismatch for $f after $attempt attempts; nothing was installed"
+				log "$f changed upstream while downloading? asking the GitHub API again (attempt $((attempt + 1)))"
+				sleep "$((attempt * ${GEO_RETRY_DELAY:-15}))"
+				attempt=$((attempt + 1))
+				geo_json=""
+			done
+		fi
+		printf '%s  %s\n' "$want" "bin/geo/$f"
+	done
+}
+
+if [ "$GEO_ONLY" = "1" ]; then
+	fetch_geo
+	log "done: $GEO_DIR"
+	exit 0
+fi
+
 # --- core ---------------------------------------------------------------
 if [ "$MIHOMO_VERSION" = "$PINNED_VERSION" ] && CORE_SHA="$(pinned_sha256 "$ASSET")"; then
 	log "expected sha256 (pinned): $CORE_SHA"
@@ -267,47 +319,6 @@ fi
 fetch_verified "${GITHUB_MIRROR}https://github.com/MetaCubeX/mihomo/raw/${MIHOMO_VERSION}/LICENSE" \
 	"$BIN_DIR/licenses/mihomo/LICENSE" "$MIHOMO_LICENSE_SHA256"
 
-# --- geodata ------------------------------------------------------------
-geo_override() {
-	case "$1" in
-	geoip.metadb) echo "${GEOIP_SHA256:-}" ;;
-	geosite.dat) echo "${GEOSITE_SHA256:-}" ;;
-	GeoLite2-ASN.mmdb) echo "${ASN_SHA256:-}" ;;
-	esac
-}
-
-if [ "$SKIP_GEO" != "1" ]; then
-	geo_json=""
-	for f in "${GEO_FILES[@]}"; do
-		want="$(geo_override "$f")"
-		if [ -n "$want" ]; then
-			is_sha256 "$want" || die "invalid SHA-256 override for $f: $want"
-			log "expected sha256 of $f (override): $want"
-			fetch_verified "$GEO_BASE/$f" "$GEO_DIR/$f" "$want"
-		else
-			# The rolling release is republished in place: when it changes
-			# between the API answer and the download, the two disagree. Ask
-			# the API again and retry; only a file matching the digest the API
-			# reports at that moment is accepted.
-			attempt=1
-			while :; do
-				if [ -z "$geo_json" ]; then
-					geo_json="$TMP/geo-release.json"
-					api_release_json MetaCubeX/meta-rules-dat "$GEO_TAG" "$geo_json"
-				fi
-				want="$(asset_digest "$geo_json" "$f")"
-				is_sha256 "$want" || die "the GitHub API reports no sha256 digest for $f in MetaCubeX/meta-rules-dat $GEO_TAG"
-				log "expected sha256 of $f (GitHub API): $want"
-				fetch_try "$GEO_BASE/$f" "$GEO_DIR/$f" "$want" && break
-				[ "$attempt" -lt "${GEO_ATTEMPTS:-4}" ] || die "SHA-256 mismatch for $f after $attempt attempts; nothing was installed"
-				log "$f changed upstream while downloading? asking the GitHub API again (attempt $((attempt + 1)))"
-				sleep "$((attempt * ${GEO_RETRY_DELAY:-15}))"
-				attempt=$((attempt + 1))
-				geo_json=""
-			done
-		fi
-		printf '%s  %s\n' "$want" "bin/geo/$f"
-	done
-fi
+if [ "$SKIP_GEO" != "1" ]; then fetch_geo; fi
 
 log "done: $PLAT_DIR/$OUT_NAME (Mihomo $MIHOMO_VERSION, $GOOS/$GOARCH)"

@@ -81,7 +81,7 @@ func (s *Service) CheckCaptureTarget(target string) model.CaptureCheck {
 		step(i18n.T("运行状态"), true, d)
 	}
 	if !trusted {
-		block(model.CaptureReasonCA, i18n.T("系统尚未信任澜流根证书"), i18n.T("在「抓包」页安装根证书。"))
+		block(model.CaptureReasonCA, i18n.T("系统尚未信任 Lanflow 根证书"), i18n.T("在「抓包」页安装根证书。"))
 	}
 
 	// 匹配
@@ -92,7 +92,7 @@ func (s *Service) CheckCaptureTarget(target string) model.CaptureCheck {
 			d += i18n.Tf("（「%s」只匹配它自己，不含子域名；要包含子域名请写成 +.%s）", parent, strings.TrimPrefix(parent, "*."))
 		}
 		step(i18n.T("匹配"), false, d)
-		block(model.CaptureReasonNotMatched, i18n.T("目标不在选择范围内"), i18n.T("在「选择…」中添加这个域名。"))
+		block(model.CaptureReasonNotMatched, i18n.T("目标不在选择范围内"), i18n.T("在「选择范围…」中添加这个域名。"))
 	} else {
 		step(i18n.T("匹配"), true, i18n.Tf("命中「%s」", sel))
 	}
@@ -102,7 +102,7 @@ func (s *Service) CheckCaptureTarget(target string) model.CaptureCheck {
 	}
 	if !portIn(ports, port) {
 		step(i18n.T("端口"), false, i18n.Tf("端口 %d 不在 %s 中", port, ports))
-		block(model.CaptureReasonPortNotIn, i18n.Tf("端口 %d 未选择", port), i18n.T("在「选择… › 选项 › 端口」中加入这个端口。"))
+		block(model.CaptureReasonPortNotIn, i18n.Tf("端口 %d 未选择", port), i18n.T("在「选择范围… › 选项 › 端口」中加入这个端口。"))
 	} else {
 		step(i18n.T("端口"), true, ports)
 	}
@@ -157,7 +157,7 @@ func (s *Service) CheckCaptureTarget(target string) model.CaptureCheck {
 		step(i18n.T("内网地址"), true, i18n.Tf("%s，已允许内网抓包", privHit))
 	case privHit != "":
 		step(i18n.T("内网地址"), false, i18n.Tf("%s，内网抓包未允许", privHit))
-		block(model.CaptureReasonPrivate, i18n.T("内网地址被排除"), i18n.T("在「选择… › 允许内网地址」中加入这个目标。"))
+		block(model.CaptureReasonPrivate, i18n.T("内网地址被排除"), i18n.T("在「选择范围… › 允许内网地址」中加入这个目标。"))
 	}
 
 	// 流量入口：ranges the aTrust layer keeps out of the TUN never reach Mihomo
@@ -165,8 +165,8 @@ func (s *Service) CheckCaptureTarget(target string) model.CaptureCheck {
 		for _, a := range addrs {
 			for _, p := range prefixesOf(co.ExcludeCIDRs) {
 				if p.Contains(a) {
-					step(i18n.T("流量入口"), false, i18n.Tf("%s 在 TUN 排除范围 %s 内，流量不经过澜流", a, p))
-					block(model.CaptureReasonNotEntering, i18n.T("流量没有进入澜流"),
+					step(i18n.T("流量入口"), false, i18n.Tf("%s 在 TUN 排除范围 %s 内，流量不经过 Lanflow", a, p))
+					block(model.CaptureReasonNotEntering, i18n.T("流量没有进入 Lanflow"),
 						i18n.Tf("该地址由企业 VPN 直接路由（route-exclude-address）。可让应用改用系统代理 127.0.0.1:%d，或从 aTrust 兼容的排除网段中移除它。", s.mixedPort()))
 				}
 			}
@@ -204,11 +204,11 @@ func (s *Service) CheckCaptureTarget(target string) model.CaptureCheck {
 		case f.Has(model.FlowDecrypted) || (f.Method != "" && !f.Has(model.FlowPassthrough)):
 			step(i18n.T("请求记录"), true, i18n.Tf("已捕获 %d 条，最近：%s %s", len(flows), f.Method, f.Path))
 		case strings.HasPrefix(f.Error, agent.ClientRejected):
-			step(i18n.T("客户端 TLS"), false, f.Error)
-			block(model.CaptureReasonClientTLS, i18n.T("客户端拒绝了澜流签发的证书"),
+			step(i18n.T("客户端 TLS"), false, i18n.Message(f.Error))
+			block(model.CaptureReasonClientTLS, i18n.T("客户端拒绝了 Lanflow 签发的证书"),
 				i18n.T("该程序可能使用自带信任库或证书固定；系统根证书已安装不代表它会信任。"))
 		default:
-			step(i18n.T("请求记录"), false, strings.TrimSpace(strings.Join(f.Flags, ",")+" "+f.Error))
+			step(i18n.T("请求记录"), false, strings.TrimSpace(strings.Join(f.Flags, ",")+" "+i18n.Message(f.Error)))
 		}
 	}
 	if chk.Reason == "" {
@@ -372,7 +372,7 @@ func probeUpstream(r *captureRun, host string, port int, useTLS bool) *probeErr 
 			return upFail(err.Error())
 		}
 		return &probeErr{i18n.T("上游 TLS"), model.CaptureReasonUpTLS, err.Error(), i18n.T("上游服务器证书未通过校验或握手失败"),
-			i18n.T("这是服务器一侧的问题，与澜流根证书无关；内网自签名证书需要先被系统信任。")}
+			i18n.T("这是服务器一侧的问题，与 Lanflow 根证书无关；内网自签名证书需要先被系统信任。")}
 	}
 	return nil
 }

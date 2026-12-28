@@ -30,6 +30,9 @@ func TestTopicReadsCoverage(t *testing.T) {
 		}
 	}
 
+	if !slices.Contains(topicReads[app.TopicNotice], "Status") {
+		t.Error("a notice would be judged by the Status of before it")
+	}
 	if slices.Contains(topicReads[app.TopicStatus], "Proxies") {
 		t.Fatal("TopicStatus must not invalidate Proxies")
 	}
@@ -144,5 +147,15 @@ func TestReadCacheLookupIPBounded(t *testing.T) {
 	c.reset()
 	if hasIP("1.1.1.1") || c.lookupList.Len() != 0 || len(c.lookupElems) != 0 {
 		t.Fatal("reset() should clear LookupIP LRU state")
+	}
+}
+
+// TestKeychainGivenDropsCaches: once the user has allowed the keychain the next
+// read has the links and passwords it opened.
+func TestKeychainGivenDropsCaches(t *testing.T) {
+	for _, topic := range []app.Topic{app.TopicPerms, app.TopicStatus, app.TopicSettings, app.TopicSubs, app.TopicProxies} {
+		if !slices.Contains(actionTopics["RequestPermissions"], topic) {
+			t.Errorf("RequestPermissions leaves %v cached", topic)
+		}
 	}
 }

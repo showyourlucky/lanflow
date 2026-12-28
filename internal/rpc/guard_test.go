@@ -77,7 +77,7 @@ func TestUIIdentityNeedsOwnExecutable(t *testing.T) {
 	// The window of another copy of Lanflow is told which service to
 	// replace, as after an update (split.Connect).
 	var re *rpc.Error
-	if !errors.As(err, &re) || re.Data == nil || re.Data.Kind != "protocol" || re.Data.PID != os.Getpid() {
+	if !errors.As(err, &re) || re.Data == nil || re.Data.Kind != "protocol" || re.Data.PID != os.Getpid() || re.Data.Version != "test" {
 		t.Fatalf("refusal data = %+v", re)
 	}
 	// As ctl it may connect, but claiming a terminal does not help.
@@ -233,7 +233,7 @@ func TestHighImpactWrites(t *testing.T) {
 		t.Fatalf("dry run: err %v, asked %d more times", err, rec.count()-n)
 	}
 	for _, m := range []string{"ImportSubscriptionURL", "UseSubscription", "SaveOverride", "SaveOverrideEntry", "DeleteOverrideEntry",
-		"StartCore", "StopCore", "RestartCore", "SetSystemProxy", "SetTUN", "ApplyConfigFile", "ImportSubscriptionFile"} {
+		"StartCore", "StopCore", "RestartCore", "CancelStart", "SetSystemProxy", "SetTUN", "ApplyConfigFile", "ImportSubscriptionFile"} {
 		if !rpc.HighImpact(m) || rpc.LevelOf(m) != rpc.LevelWrite {
 			t.Errorf("%s: high impact %v, level %s", m, rpc.HighImpact(m), rpc.LevelOf(m))
 		}

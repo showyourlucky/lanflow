@@ -8,6 +8,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"lanflow/internal/i18n"
 )
 
 var (
@@ -178,7 +180,7 @@ func tunDisplayName(a adapter) string {
 		return a.name
 	}
 	if a.ipv4 != "" {
-		return "TUN（" + a.ipv4 + "）"
+		return i18n.Tf("TUN（%s）", a.ipv4)
 	}
 	return "TUN"
 }
@@ -194,7 +196,8 @@ func analyzeWindowsV6Routes(adapters []adapter, routes []winRoute) V6Route {
 			byIdx[idx] = a
 		}
 	}
-	var out V6Route
+	var t v6Table
+	t.r.Known = true
 	for _, r := range routes {
 		if !r.dst.Addr().Is6() {
 			continue
@@ -205,16 +208,20 @@ func analyzeWindowsV6Routes(adapters []adapter, routes []winRoute) V6Route {
 		}
 		a, ok := byIdx[r.ifIndex]
 		if !ok {
+			// Of an adapter that is not up, or was not listed: it cannot be
+			// said that there is no way out.
+			t.r.Known = t.r.Known && !isDefault
 			continue
 		}
 		switch {
-		case a.tunnel || a.vpn:
-			out.ViaTUN = true
-		case isDefault && out.Interface == "":
-			if a.name != "" {
-				out.Interface = a.name
-			}
+		case a.vpn:
+			t.tun(tunDisplayName(a), r.dst.Bits())
+		case !isDefault:
+		case a.tunnel: // a virtual switch
+			t.other = a.name
+		case t.r.Interface == "":
+			t.r.Interface = a.name
 		}
 	}
-	return out
+	return t.route()
 }

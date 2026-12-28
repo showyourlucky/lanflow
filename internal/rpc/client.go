@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"lanflow/internal/i18n"
 )
 
 // Conn is a client connection to the local interface. It is safe for
@@ -53,6 +55,9 @@ type DialOptions struct {
 	// AttachUI), in order with the events.
 	OnUI    func(UICommand)
 	Timeout time.Duration // dial and handshake, default 3 s
+	// IgnoreEnv dials the endpoint of the data directory also when
+	// $LANFLOW_SOCKET names another one (split.OtherCopy).
+	IgnoreEnv bool
 }
 
 type interactiveKey struct{}
@@ -72,7 +77,11 @@ func Dial(ctx context.Context, o DialOptions) (*Conn, error) {
 	}
 	dctx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
-	nc, err := dialEndpoint(dctx, o.DataDir)
+	addr := Endpoint(o.DataDir)
+	if o.IgnoreEnv {
+		addr = defaultEndpoint(o.DataDir)
+	}
+	nc, err := dialAddr(dctx, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -160,7 +169,7 @@ func (c *Conn) read() {
 	}
 	err := readErr
 	if err == nil {
-		err = errors.New("澜流已关闭本机接口连接")
+		err = errors.New(i18n.T("Lanflow 已关闭本机接口连接"))
 	}
 	c.mu.Lock()
 	c.err = err
@@ -261,7 +270,7 @@ func (c *Conn) Call(ctx context.Context, method string, params any, out any) err
 		}
 		if out != nil && len(m.Result) > 0 {
 			if err := json.Unmarshal(m.Result, out); err != nil {
-				return fmt.Errorf("%s: 无法解析结果: %w", method, err)
+				return fmt.Errorf(i18n.T("%s: 无法解析结果: %w"), method, err)
 			}
 		}
 		return nil
@@ -288,7 +297,7 @@ func (c *Conn) CallAPI(ctx context.Context, method string, args []any, outs ...a
 			continue
 		}
 		if err := json.Unmarshal(res[i], o); err != nil {
-			return fmt.Errorf("%s: 无法解析结果 %d: %w", method, i, err)
+			return fmt.Errorf(i18n.T("%s: 无法解析结果 %d: %w"), method, i, err)
 		}
 	}
 	return nil

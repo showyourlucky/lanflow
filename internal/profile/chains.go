@@ -39,7 +39,7 @@ const (
 	ChainGroupName = "链式代理"
 	// ChainGroupAltName is used when the subscription already has a
 	// ChainGroupName group that is not a select group.
-	ChainGroupAltName = "链式代理（澜流）"
+	ChainGroupAltName = "链式代理（Lanflow）"
 
 	// reservedPrefix starts every name Lanflow generates (LANFLOW-PROBE,
 	// LANFLOW-MITM-*, LANFLOW-CHAIN-*); no hop or chain name may use it.
@@ -523,7 +523,7 @@ func excludeChainClones(c *composer) bool {
 		if name == "GLOBAL" {
 			hasGlobal = true
 		}
-		if c.nodeSrc[it] == layerChains {
+		if c.own[it] == layerChains {
 			if mem := groupMembers(m); len(mem) == 1 && IsChainClone(mem[0]) {
 				chainGroups = append(chainGroups, name)
 			}

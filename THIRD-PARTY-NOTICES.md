@@ -1,6 +1,6 @@
 # 第三方组件声明 / Third-Party Notices
 
-澜流 Lanflow 本身以 [MIT 许可证](LICENSE) 发布。安装包里还带有下列第三方组件，各自遵循自己的许可证。
+Lanflow 本身以 [MIT 许可证](LICENSE) 发布。安装包里还带有下列第三方组件，各自遵循自己的许可证。
 
 每个安装包内的 `licenses/` 文件夹（macOS 在 `Lanflow.app/Contents/Resources/licenses/`，Windows 在安装目录的 `licenses\`）有这些许可证的全文，由 `scripts/collect-licenses.sh` 在打包时从上游文件生成。
 
@@ -10,13 +10,13 @@ Lanflow itself is released under the MIT License. The packages also contain the 
 
 | 项目 | 内容 |
 | --- | --- |
-| 组件 | [Mihomo](https://github.com/MetaCubeX/mihomo) v1.19.35，官方发布版，未作修改，以子进程方式运行 |
-| 许可证 | GNU General Public License v3.0（全文见包内 `licenses/mihomo/LICENSE`，或 <https://github.com/MetaCubeX/mihomo/blob/v1.19.35/LICENSE>） |
-| 对应源代码 | <https://github.com/MetaCubeX/mihomo/tree/v1.19.35>（压缩包：<https://github.com/MetaCubeX/mihomo/archive/refs/tags/v1.19.35.tar.gz>） |
+| 组件 | [Mihomo](https://github.com/MetaCubeX/mihomo) v1.19.36，官方发布版，未作修改，以子进程方式运行 |
+| 许可证 | GNU General Public License v3.0（全文见包内 `licenses/mihomo/LICENSE`，或 <https://github.com/MetaCubeX/mihomo/blob/v1.19.36/LICENSE>） |
+| 对应源代码 | <https://github.com/MetaCubeX/mihomo/tree/v1.19.36>（压缩包：<https://github.com/MetaCubeX/mihomo/archive/refs/tags/v1.19.36.tar.gz>） |
 
-Mihomo v1.19.35 is distributed with Lanflow as a separate, unmodified program under the GNU General Public License, version 3. The complete corresponding source code of that version is at the link above.
+Mihomo v1.19.36 is distributed with Lanflow as a separate, unmodified program under the GNU General Public License, version 3. The complete corresponding source code of that version is at the link above.
 
-在澜流内（设置 › 内核）另行下载的其他 Mihomo 版本来自同一仓库，源代码在同名 tag。
+在 Lanflow 内（设置 › 内核）另行下载的其他 Mihomo 版本来自同一仓库，源代码在同名 tag。
 
 ## 地理数据库（随包分发的数据文件）
 
@@ -28,11 +28,33 @@ This product includes GeoLite2 Data created by MaxMind, available from <https://
 
 每个版本实际打包的三个文件的 SHA-256 记录在该版本的 Release 说明、Release 附件 `lanflow-<tag>-geodata.sha256` 和包内 `licenses/geodata/NOTICE.txt` 中。
 
+## 网络名单（不随包分发，首次检测时下载）
+
+检测页可以把出口地址与下列公开名单比对。名单不在安装包里，默认开启：用户第一次点「开始检测」时，Lanflow 直接从发布方下载到本机的缓存目录；在检测设置里关闭后删除。数据归各发布方所有，适用其各自的条款。
+
+| 名单 | 发布方 | 下载地址 |
+| --- | --- | --- |
+| Tor 出口 | The Tor Project | <https://check.torproject.org/torbulkexitlist> |
+| AWS 网段 | Amazon Web Services | <https://ip-ranges.amazonaws.com/ip-ranges.json> |
+| Google Cloud 网段 | Google | <https://www.gstatic.com/ipranges/cloud.json> |
+| Oracle Cloud 网段 | Oracle | <https://docs.oracle.com/en-us/iaas/tools/public_ip_ranges.json> |
+| Cloudflare 网段 | Cloudflare | <https://www.cloudflare.com/ips-v4>、<https://www.cloudflare.com/ips-v6> |
+| iCloud 专用代理出口网段 | Apple | <https://mask-api.icloud.com/egress-ip-ranges.csv> |
+| DROP、ASN-DROP | The Spamhaus Project | <https://www.spamhaus.org/drop/drop_v4.json>、<https://www.spamhaus.org/drop/drop_v6.json>、<https://www.spamhaus.org/drop/asndrop.json> |
+
+These network lists are not part of the packages. They are on by default: Lanflow downloads them from their publishers to this machine when the user first runs a check, and deletes them when they are turned off in the check settings. The data belongs to its publishers and is subject to their terms.
+
 ## 地图数据（编入程序）
 
-陆地点阵由 [Natural Earth](https://www.naturalearthdata.com) 1:110m 陆地多边形生成（公有领域）。Made with Natural Earth.
+陆地轮廓由 [Natural Earth](https://www.naturalearthdata.com) 1:110m 陆地多边形生成（公有领域）。Made with Natural Earth.
 
-## Go 模块（编入澜流与权限组件）
+## 国旗图标（编入程序）
+
+圆形国旗取自 [circle-flags](https://github.com/HatScripts/circle-flags) 2.8.3，Copyright (c) 2026 HatScripts，以 MIT 许可证发布，未作修改，全文见包内 `licenses/circle-flags/LICENSE`。
+
+The round flags are from circle-flags 2.8.3 (MIT License), unmodified.
+
+## Go 模块（编入 Lanflow 与权限组件）
 
 版本以 [`go.mod`](go.mod) 为准；每个发布版另附 SPDX 格式的 SBOM（`lanflow-<tag>.spdx.json`）。
 
@@ -62,15 +84,15 @@ This product includes GeoLite2 Data created by MaxMind, available from <https://
 
 ## iOS 包隧道扩展（PacketTunnel.appex，仅 iOS）
 
-iOS 不能启动子进程，所以 iOS 版的 Mihomo 不是随包的独立程序，而是以 Go 库的形式编进包隧道扩展 `PacketTunnel.appex`（源码：[`mobile/ios/tunnelcore`](mobile/ios/tunnelcore)、[`mobile/ios/PacketTunnel`](mobile/ios/PacketTunnel)）。该扩展是与 Mihomo v1.19.35 等 GPL-3.0 代码静态链接的组合作品，整体按 GNU General Public License v3.0 分发；澜流自己的这部分代码（MIT）与 GPL-3.0 兼容，其完整源代码即本仓库对应 tag。澜流主程序不链接 Mihomo，许可证不受影响。
+iOS 不能启动子进程，所以 iOS 版的 Mihomo 不是随包的独立程序，而是以 Go 库的形式编进包隧道扩展 `PacketTunnel.appex`（源码：[`mobile/ios/tunnelcore`](mobile/ios/tunnelcore)、[`mobile/ios/PacketTunnel`](mobile/ios/PacketTunnel)）。该扩展是与 Mihomo v1.19.36 等 GPL-3.0 代码静态链接的组合作品，整体按 GNU General Public License v3.0 分发；Lanflow 自己的这部分代码（MIT）与 GPL-3.0 兼容，其完整源代码即本仓库对应 tag。Lanflow 主程序不链接 Mihomo，许可证不受影响。
 
-On iOS, Mihomo v1.19.35 is linked as a library into the packet tunnel extension `PacketTunnel.appex`, which as a whole is distributed under the GNU General Public License, version 3. Its complete corresponding source code is this repository at the matching tag together with the modules listed below at the versions in [`mobile/ios/tunnelcore/go.mod`](mobile/ios/tunnelcore/go.mod).
+On iOS, Mihomo v1.19.36 is linked as a library into the packet tunnel extension `PacketTunnel.appex`, which as a whole is distributed under the GNU General Public License, version 3. Its complete corresponding source code is this repository at the matching tag together with the modules listed below at the versions in [`mobile/ios/tunnelcore/go.mod`](mobile/ios/tunnelcore/go.mod).
 
 | 组件 | 说明 |
 | --- | --- |
-| 内核 | [Mihomo](https://github.com/MetaCubeX/mihomo) v1.19.35，未作修改，以库方式编入；构建标签 `with_gvisor,with_low_memory,no_tailscale,no_zerotier,no_easytier` |
-| 许可证 | GNU General Public License v3.0（<https://github.com/MetaCubeX/mihomo/blob/v1.19.35/LICENSE>） |
-| 对应源代码 | <https://github.com/MetaCubeX/mihomo/tree/v1.19.35> 与下表各模块的同版本源码 |
+| 内核 | [Mihomo](https://github.com/MetaCubeX/mihomo) v1.19.36，未作修改，以库方式编入；构建标签 `with_gvisor,with_low_memory,no_tailscale,no_zerotier,no_easytier` |
+| 许可证 | GNU General Public License v3.0（<https://github.com/MetaCubeX/mihomo/blob/v1.19.36/LICENSE>） |
+| 对应源代码 | <https://github.com/MetaCubeX/mihomo/tree/v1.19.36> 与下表各模块的同版本源码 |
 
 扩展编入的 Go 模块（`GOOS=ios`，按上述构建标签，版本以 `mobile/ios/tunnelcore/go.mod` 为准）：
 
@@ -91,7 +113,6 @@ On iOS, Mihomo v1.19.35 is linked as a library into the packet tunnel extension 
 | github.com/fsnotify/fsnotify | BSD-3-Clause |
 | github.com/gaukas/godicttls | BSD-3-Clause |
 | github.com/gobwas/httphead | MIT |
-| github.com/gobwas/pool | MIT |
 | github.com/gobwas/ws | MIT |
 | github.com/gofrs/uuid/v5 | MIT |
 | github.com/golang/snappy | BSD-3-Clause |
@@ -126,6 +147,7 @@ On iOS, Mihomo v1.19.35 is linked as a library into the packet tunnel extension 
 | github.com/metacubex/mihomo | GPL-3.0 |
 | github.com/metacubex/mipstack | MPL-2.0 |
 | github.com/metacubex/mlkem | BSD-3-Clause |
+| github.com/metacubex/naiveproxy-go | BSD-3-Clause（所含 BoringSSL、QUICHE、Abseil 等移植代码的许可证见其 `licenses/`） |
 | github.com/metacubex/qpack | MIT |
 | github.com/metacubex/quic-go | MIT |
 | github.com/metacubex/randv2 | GPL-3.0 |

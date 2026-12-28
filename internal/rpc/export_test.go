@@ -1,12 +1,19 @@
 package rpc
 
-import "time"
+import (
+	"context"
+	"net"
+	"time"
 
-// SetConsentTimeout shortens the wait for the user in tests.
+	"lanflow/internal/app"
+)
+
+// SetConsentTimeout shortens the wait for the user in tests: d once the request
+// is in sight, and twice that at most.
 func SetConsentTimeout(d time.Duration) (restore func()) {
-	old := consentTimeout
-	consentTimeout = d
-	return func() { consentTimeout = old }
+	old, limit := consentTimeout, consentCap
+	consentTimeout, consentCap = d, 2*d
+	return func() { consentTimeout, consentCap = old, limit }
 }
 
 // SetSelfExe makes the server take path for its own executable: peers,
@@ -30,4 +37,12 @@ func SetLimits(handshake time.Duration, conns int) (restore func()) {
 }
 
 // RawDial connects to the endpoint without a handshake.
-var RawDial = dialEndpoint
+func RawDial(ctx context.Context, dataDir string) (net.Conn, error) {
+	return dialAddr(ctx, Endpoint(dataDir))
+}
+
+// Ask has prompt ask the user for c over api, for a caller that waits until ctx
+// ends.
+func Ask(ctx context.Context, api app.API, prompt PromptFunc, c Consent) (Answer, error) {
+	return (&guard{api: api, prompt: prompt}).askLocked(&session{ctx: ctx}, c)
+}

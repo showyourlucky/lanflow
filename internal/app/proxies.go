@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"lanflow/internal/controller"
@@ -274,6 +275,7 @@ func (s *Service) refreshProxiesCtx(parent context.Context) {
 		return
 	}
 	s.mu.Lock()
+	s.dropCancelledDelaysLocked(raw)
 	s.state.rawProxy = raw
 	snap := buildSnapshot(raw, s.state.testing, s.state.settings.MainGroup)
 	changed := !proxySnapshotEqual(snap, s.state.proxies)
@@ -290,11 +292,12 @@ func (s *Service) refreshProxiesCtx(parent context.Context) {
 	}
 	// 先刷新权威代理集合成员清单，再判断节点是暂时缺失还是已从订阅中消失。
 	providersReady := s.refreshProxyProvidersCtx(parent)
+	s.endLostProbeRuns() // an updated proxy provider may have dropped a node
 	s.mu.Lock()
 	fallbackNotices := s.collectFixedFallbackNoticesLocked(s.state.proxies, s.state.rawProxy, providersReady)
 	s.mu.Unlock()
 	for _, n := range fallbackNotices {
-		s.notify(n)
+		s.Raise(n)
 	}
 	if changed {
 		s.rebuildRoutes()
@@ -385,11 +388,8 @@ func (s *Service) collectFixedFallbackNoticesLocked(snap model.ProxySnapshot, ra
 				s.state.fixedFallbackLast = map[string]fixedFallbackStamp{}
 			}
 			s.state.fixedFallbackLast[g.Name] = fixedFallbackStamp{fixed: fixed, at: now}
-			notices = append(notices, Notice{
-				Kind:   "toast",
-				Title:  i18n.Tf("「%s」固定节点不可用", g.Name),
-				Detail: i18n.Tf("已固定节点「%s」当前不可用，暂自动回退到「%s」。", fixed, g.Now),
-			})
+			notices = append(notices, NewNotice(EvFixedSwitched,
+				i18n.Tf("「%s」已改用 %s", g.Name, g.Now), i18n.Tf("固定的 %s 不可用。", fixed)).About(g.Name))
 		}
 	}
 	for name := range s.state.fixedFallbackNotified {
@@ -436,33 +436,242 @@ const delayConcurrency = 8
 // usual URL and timeout, recording each result the moment it arrives so
 // Proxies() fills in progressively (docs/design.md §5.2 组内测速: 结果逐个出现).
 // Emissions are coalesced by the emitter, so a burst of results costs the UI
-// at most one redraw per coalesceWindow. It returns when every node is done.
-func (s *Service) testNodes(names []string) {
+// at most one redraw per coalesceWindow. It returns when every node is done,
+// or CancelDelayTests (or Shutdown) ended the test: complete is false when
+// that left a node without a result.
+func (s *Service) testNodes(names []string) (complete bool) {
 	if len(names) == 0 {
-		return
+		return true
 	}
-	s.setTesting(names, true)
+	t := s.beginDelayTest(names)
+	s.em.emit(TopicProxies)
 	delayURL, delayTimeout := s.delayParams()
 	sem := make(chan struct{}, delayConcurrency)
 	var wg sync.WaitGroup
+	var results atomic.Int64
 	for _, n := range names {
+		select {
+		case sem <- struct{}{}:
+		case <-t.ctx.Done():
+		}
+		if !s.delayTestStarts(t, n, delayTimeout) {
+			break
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(n string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			ctx, cancel := s.svcCtx(delayTimeout + 5*time.Second)
+			ctx, cancel := s.ctrlCtx(t.ctx, delayTimeout+5*time.Second)
 			d, err := s.d.ctrl.ProxyDelay(ctx, n, delayURL, delayTimeout)
 			cancel()
 			if err != nil || d <= 0 {
 				d = 0 // Mihomo records a failed test as delay 0; buildSnapshot shows it as 超时
 			}
-			s.finishDelay(n, d)
+			if s.delayTestDone(t, n, d) {
+				results.Add(1)
+				s.finishDelay(n, d)
+			}
 		}(n)
 	}
 	wg.Wait()
+	s.endDelayTest(t)
 	s.flushSnapshot() // the last results, before the refresh below confirms them
 	s.refreshProxies()
+	return results.Load() == int64(len(names))
+}
+
+// delayTests is the delay tests that overlap in time: they share one
+// progress (ProxySnapshot.TestDone / TestTotal) and one cancel. Its fields
+// but ctx and cancel are guarded by Service.mu.
+type delayTests struct {
+	ctx         context.Context // ends with CancelDelayTests and Shutdown
+	cancel      context.CancelFunc
+	runs        int // testNodes calls that have not returned
+	done, total int
+	left        map[string]int      // nodes without a result → how many tests wait for it
+	asked       map[string]delayAsk // nodes the core is testing now
+}
+
+// delayAsk is what the core is asked for one node.
+type delayAsk struct {
+	from, to time.Time // when it may record a result nobody has got yet
+	pending  int       // requests without an answer (overlapping tests)
+}
+
+// cancelledDelay is a node's test cancelled under way: whatever the core
+// records for the node in (from, to] is left out, until a later test asks
+// for it again. From then on that test's results count, and only a timeout
+// it did not report itself is taken for the cancelled one's.
+type cancelledDelay struct {
+	from, to time.Time
+	retested time.Time // zero: not asked again
+	failed   bool      // the last answer since was a timeout
+}
+
+// covers reports whether h is left out.
+func (c cancelledDelay) covers(h controller.DelayHistory) bool {
+	if !h.Time.After(c.from) || h.Time.After(c.to) {
+		return false
+	}
+	if c.retested.IsZero() || h.Time.Before(c.retested) {
+		return true
+	}
+	return h.Delay <= 0 && !c.failed
+}
+
+// delayRecordSlack is how long after its timeout a test may still be
+// recorded by the core.
+const delayRecordSlack = 2 * time.Second
+
+// beginDelayTest counts a test of names in and marks them as being tested,
+// under one lock: a CancelDelayTests in between would clear marks that are
+// not set yet, and nothing would clear them later. The caller emits.
+func (s *Service) beginDelayTest(names []string) *delayTests {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := s.state.delayTests
+	if t == nil {
+		t = &delayTests{left: map[string]int{}, asked: map[string]delayAsk{}}
+		t.ctx, t.cancel = context.WithCancel(s.rootCtx)
+		s.state.delayTests = t
+	}
+	t.runs++
+	t.total += len(names)
+	for _, n := range names {
+		t.left[n]++
+		s.state.testing[n] = true
+	}
+	s.state.proxies = buildSnapshot(s.state.rawProxy, s.state.testing, s.state.settings.MainGroup)
+	return t
+}
+
+// delayTestStarts notes that the core is asked to test name now; false when
+// the test is over.
+func (s *Service) delayTestStarts(t *delayTests, name string, timeout time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t.ctx.Err() != nil {
+		return false
+	}
+	now := s.d.now()
+	a := t.asked[name]
+	if a.pending == 0 {
+		a.from = now
+	}
+	a.to = now.Add(timeout + delayRecordSlack)
+	a.pending++
+	t.asked[name] = a
+	for i := range s.state.cancelledDelays[name] {
+		if c := &s.state.cancelledDelays[name][i]; c.retested.IsZero() {
+			c.retested = now
+		}
+	}
+	return true
+}
+
+// delayTestDone counts the answer for name (0 = a timeout); false when it
+// came after the test was cancelled.
+func (s *Service) delayTestDone(t *delayTests, name string, delay int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t.ctx.Err() != nil {
+		return false
+	}
+	t.done++
+	if a := t.asked[name]; a.pending > 1 {
+		a.pending--
+		a.from = s.d.now() // what the core recorded so far counts
+		t.asked[name] = a
+	} else {
+		delete(t.asked, name)
+	}
+	for i := range s.state.cancelledDelays[name] {
+		s.state.cancelledDelays[name][i].failed = delay <= 0
+	}
+	if t.left[name]--; t.left[name] <= 0 {
+		delete(t.left, name)
+	}
+	return true
+}
+
+// endDelayTest counts a test out; the progress is gone with the last one.
+func (s *Service) endDelayTest(t *delayTests) {
+	s.mu.Lock()
+	if t.runs--; t.runs == 0 {
+		t.cancel()
+		if s.state.delayTests == t {
+			s.state.delayTests = nil
+		}
+	}
+	s.mu.Unlock()
+	s.em.emit(TopicProxies)
+}
+
+// CancelDelayTests ends every delay test in progress. The core cannot be
+// told to stop: it finishes the nodes it is testing and records them, which
+// dropCancelledDelaysLocked leaves out.
+func (s *Service) CancelDelayTests() error {
+	s.mu.Lock()
+	t := s.state.delayTests
+	if t == nil {
+		s.mu.Unlock()
+		return nil
+	}
+	s.state.delayTests = nil
+	t.cancel()
+	for n := range t.left {
+		delete(s.state.testing, n)
+	}
+	if s.state.cancelledDelays == nil {
+		s.state.cancelledDelays = map[string][]cancelledDelay{}
+	}
+	for n, a := range t.asked {
+		s.state.cancelledDelays[n] = append(s.state.cancelledDelays[n], cancelledDelay{from: a.from, to: a.to})
+	}
+	s.state.proxies = buildSnapshot(s.state.rawProxy, s.state.testing, s.state.settings.MainGroup)
+	s.mu.Unlock()
+	s.em.emit(TopicProxies)
+	return nil
+}
+
+// dropCancelledDelaysLocked takes out of raw, a fresh GET /proxies, what the
+// core recorded for tests cancelled under way, so that their nodes keep the
+// delay from before instead of turning into 超时 seconds later. mu must be
+// held.
+func (s *Service) dropCancelledDelaysLocked(raw map[string]controller.Proxy) {
+	now := s.d.now()
+	for name, cancelled := range s.state.cancelledDelays {
+		p := raw[name]
+		kept := make([]controller.DelayHistory, 0, len(p.History))
+		used := make([]bool, len(cancelled))
+		for _, h := range p.History {
+			drop := false
+			for i, c := range cancelled {
+				if c.covers(h) {
+					used[i], drop = true, true
+				}
+			}
+			if !drop {
+				kept = append(kept, h)
+			}
+		}
+		if len(kept) < len(p.History) {
+			p.History = kept
+			raw[name] = p
+		}
+		var open []cancelledDelay
+		for i, c := range cancelled {
+			// Over when it recorded nothing, or long out of the core's history.
+			if used[i] || !now.After(c.to) {
+				open = append(open, c)
+			}
+		}
+		if len(open) == 0 {
+			delete(s.state.cancelledDelays, name)
+		} else {
+			s.state.cancelledDelays[name] = open
+		}
+	}
 }
 
 // finishDelay records one node's result: appends it to the cached history
@@ -616,8 +825,7 @@ func (s *Service) TestGroupDelay(group string) error {
 	if !found {
 		return fmt.Errorf(i18n.T("没有找到代理组「%s」"), group)
 	}
-	s.testNodes(members)
-	return nil
+	return s.testAll(members)
 }
 
 // TestProxyDelay tests one node; for a group it tests all the group's
@@ -633,11 +841,18 @@ func (s *Service) TestProxyDelay(name string) error {
 		names = []string{name}
 	}
 	// A timeout is reported by the delay (超时), not as an action failure.
-	s.testNodes(names)
+	return s.testAll(names)
+}
+
+func (s *Service) testAll(names []string) error {
+	if !s.testNodes(names) {
+		return ErrDelayTestsCancelled
+	}
 	return nil
 }
 
-// TestAllDelays tests every node, one by one, in snapshot order.
+// TestAllDelays tests every node, one by one, in snapshot order. It returns
+// ErrDelayTestsCancelled when the test ended before every node was done.
 func (s *Service) TestAllDelays() error {
 	if !s.running() {
 		return errCoreNotRunning
@@ -651,14 +866,14 @@ func (s *Service) TestAllDelays() error {
 	}
 	s.mu.Unlock()
 	sort.Strings(names)
-	s.testNodes(names)
-	return nil
+	return s.testAll(names)
 }
 
 // ---- proxy providers (代理集合) ----
 
 // refreshProxyProvidersCtx reloads GET /providers/proxies, bounded by
-// parent (nil = rootCtx); it emits only when the providers changed.
+// parent (nil = rootCtx); it emits only when the providers changed, or
+// whether they could be read (ProxySnapshot.ProvidersRead).
 // 返回值用于确认本轮成员清单是否可用于判定固定节点已从订阅中消失。
 func (s *Service) refreshProxyProvidersCtx(parent context.Context) bool {
 	if !s.running() {
@@ -668,6 +883,13 @@ func (s *Service) refreshProxyProvidersCtx(parent context.Context) bool {
 	raw, err := s.d.ctrl.ProxyProviders(ctx)
 	cancel()
 	if err != nil {
+		s.mu.Lock()
+		changed := s.state.pprovsOK
+		s.state.pprovsOK = false
+		s.mu.Unlock()
+		if changed {
+			s.em.emit(TopicProxies)
+		}
 		return false
 	}
 	provs := make([]model.ProxyProvider, 0, len(raw))
@@ -686,8 +908,8 @@ func (s *Service) refreshProxyProvidersCtx(parent context.Context) bool {
 	}
 	sort.Slice(provs, func(i, j int) bool { return provs[i].Name < provs[j].Name })
 	s.mu.Lock()
-	changed := !proxyProvidersEqual(provs, s.state.pprovs)
-	s.state.pprovs = provs
+	changed := !s.state.pprovsOK || !proxyProvidersEqual(provs, s.state.pprovs)
+	s.state.pprovs, s.state.pprovsOK = provs, true
 	s.mu.Unlock()
 	if changed {
 		s.em.emit(TopicProxies)
@@ -695,16 +917,27 @@ func (s *Service) refreshProxyProvidersCtx(parent context.Context) bool {
 	return true
 }
 
-// ProxyProviders returns the proxy-providers with their busy flags.
+// ownProvider reports whether p is none of the user's: the core lists as
+// "Compatible" the configuration itself, under its reserved name, and what
+// Lanflow's hidden group has (docs/exit-map.md §3.2).
+func ownProvider(p model.ProxyProvider) bool {
+	return strings.EqualFold(p.VehicleType, "Compatible") && (p.Name == "default" || p.Name == probeGroup)
+}
+
+// ProxyProviders returns the proxy-providers with their busy flags, without
+// ownProvider's.
 func (s *Service) ProxyProviders() []model.ProxyProvider {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]model.ProxyProvider, len(s.state.pprovs))
-	for i, p := range s.state.pprovs {
+	out := make([]model.ProxyProvider, 0, len(s.state.pprovs))
+	for _, p := range s.state.pprovs {
+		if ownProvider(p) {
+			continue
+		}
 		p.Proxies = append([]string(nil), p.Proxies...)
 		p.Updating = s.state.pprovBusy[p.Name] == "update"
 		p.Checking = s.state.pprovBusy[p.Name] == "check"
-		out[i] = p
+		out = append(out, p)
 	}
 	return out
 }

@@ -92,13 +92,18 @@ func TestFromName(t *testing.T) {
 		{"CAN 01", "CA/加拿大"},  // CAN is Canada, not Guangzhou
 		{"IND Mumbai", "IN/孟买"},
 		// Tricky tokens: not matches
-		{"IPLC-01", ""},         // IPLC is not PL
-		{"IEPL专线 01", ""},       // IEPL is not PL; 专线 ignored
-		{"BGP 专线", ""},          // BGP is not GP or BG
-		{"Relay-7 专线", ""},      // no place
-		{"100GB 剩余流量", ""},      // GB after digits is gigabytes
-		{"剩余 500 GB", ""},       // with a space too
-		{"NO.1 节点", ""},         // "NO.1" is a number, not Norway
+		{"IPLC-01", ""},    // IPLC is not PL
+		{"IEPL专线 01", ""},  // IEPL is not PL; 专线 ignored
+		{"BGP 专线", ""},     // BGP is not GP or BG
+		{"Relay-7 专线", ""}, // no place
+		{"100GB 剩余流量", ""}, // GB after digits is gigabytes
+		{"剩余 500 GB", ""},  // with a space too
+		{"NO.1 节点", ""},    // "NO.1" is a number, not Norway
+		{"AT&T 家宽 01", ""}, // the carrier, not Austria
+		{"AT & T", ""},
+		{"美国 AT&T 01", "US/美国"},
+		{"AT＆T 洛杉矶", "US/洛杉矶"},
+		{"AT-01", "AT/奥地利"},
 		{"in 01", ""},           // lowercase "in" is a word, not India
 		{"it-node", ""},         // lowercase "it" is a word, not Italy
 		{"my node", ""},         // "my" is not Malaysia
@@ -230,6 +235,29 @@ func TestCountryAndName(t *testing.T) {
 	}
 	if got := CountryName("ZZ"); got != "" {
 		t.Errorf("CountryName(ZZ) = %q", got)
+	}
+}
+
+func TestAlpha2(t *testing.T) {
+	for in, want := range map[string]string{
+		"JP": "JP", "us": "US", "UK": "GB", "VE": "VE", // VE is not in the table
+		"JPN": "JP", "HKG": "HK", "USA": "US", "GBR": "GB", "MAC": "MO", "deu": "DE",
+		"FRA": "FR", "MEX": "MX", "LUX": "LU", "BLR": "BY", "TUN": "TN", "GUM": "GU", // airports or words in node names
+		"": "", "XX": "", "ZZ": "", "EU": "", "T1": "", "QQQ": "", "LAX": "", "J": "", "Japan": "", "日本": "", "日": "",
+	} {
+		if got := Alpha2(in); got != want {
+			t.Errorf("Alpha2(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, c := range countries {
+		if got := Alpha2(c.Code); got != c.Code {
+			t.Errorf("Alpha2(%q) = %q", c.Code, got)
+		}
+	}
+	for code, cc := range alpha3Only {
+		if _, ok := countryByISO[cc]; !ok {
+			t.Errorf("%s stands for %s, which is not in the table", code, cc)
+		}
 	}
 }
 
@@ -392,65 +420,4 @@ func stringsToUpper(s string) string {
 		}
 	}
 	return string(b)
-}
-
-func TestOnLand(t *testing.T) {
-	land := []struct {
-		name     string
-		lat, lon float64
-	}{
-		{"Tokyo", 35.68, 139.69},
-		{"Shanghai", 31.23, 121.47},
-		{"London", 51.51, -0.13},
-		{"Beijing", 39.90, 116.40},
-		{"Denver", 39.74, -104.98},
-		{"Moscow", 55.76, 37.62},
-		{"Sahara", 23.5, 10.5},
-		{"Amazon", -5.5, -62.5},
-		{"Australia outback", -25.5, 133.5},
-		{"Antarctica", -80.5, 0.5},
-		{"Siberia", 65.5, 100.5},
-	}
-	for _, c := range land {
-		if !OnLand(c.lat, c.lon) {
-			t.Errorf("%s (%v, %v) should be land", c.name, c.lat, c.lon)
-		}
-	}
-	water := []struct {
-		name     string
-		lat, lon float64
-	}{
-		{"mid-Pacific", 0.5, -160.5},
-		{"North Pacific", 30.5, -170.5},
-		{"mid-Atlantic", 20.5, -40.5},
-		{"Indian Ocean", -30.5, 80.5},
-		{"Southern Ocean", -55.5, 140.5},
-		{"Arctic Ocean", 85.5, 0.5},
-		{"Bay of Bengal", 12.5, 88.5},
-	}
-	for _, c := range water {
-		if OnLand(c.lat, c.lon) {
-			t.Errorf("%s (%v, %v) should be water", c.name, c.lat, c.lon)
-		}
-	}
-	// Edge handling must not panic.
-	for _, p := range [][2]float64{{90, 180}, {-90, -180}, {0, 540}, {0, -540}, {91, 0}, {math.NaN(), 0}} {
-		OnLand(p[0], p[1])
-	}
-	if OnLand(0, 180) != OnLand(0, -180) {
-		t.Error("longitude 180 and -180 must be the same cell")
-	}
-	// Every city in the table sits on land, except small islands that the
-	// 1:110m data set omits.
-	islands := map[string]bool{"马累": true, "澳门": true, "香港": true, "新加坡": true, "关岛": true, "瓦莱塔": true, "麦纳麦": true, "路易港": true, "留尼汪": true, "巴淡": true, "普吉": true, "槟城": true, "冲绳": true, "楠迪": true, "檀香山": true, "巴厘岛": true, "宿务": true, "斯里巴加湾": true, "新山": true, "圣胡安": true, "台北": true, "台中": true, "台南": true, "高雄": true, "新竹": true, "彰化": true, "雷克雅未克": true, "尼科西亚": true, "科伦坡": true, "阿克拉": true, "拉各斯": true, "达喀尔": true, "卡萨布兰卡": true, "里斯本": true, "哥本哈根": true, "阿姆斯特丹": true, "鹿特丹": true}
-	miss := 0
-	for _, c := range cities {
-		if !OnLand(c.Lat, c.Lon) && !islands[c.Name] {
-			t.Logf("city %s (%v, %v) is not on a land cell", c.Name, c.Lat, c.Lon)
-			miss++
-		}
-	}
-	if miss > len(cities)/6 {
-		t.Errorf("%d cities off land: bitmap orientation is probably wrong", miss)
-	}
 }

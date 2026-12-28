@@ -1,14 +1,17 @@
-// Package settings is the 设置 page (docs/design.md §5.8): seven tabs — 常规,
-// 代理, DNS, 嗅探, 覆写, 内核, 高级. 常规/代理/内核 apply at once through
-// UpdateSettings; DNS, 嗅探 and 高级 collect edits and apply them with the
-// sticky 应用 bar; 覆写 edits YAML overrides (§6.9) and shows the runtime
-// config (§6.10).
+// Package settings is the 设置 page (docs/design.md §5.8): a list of sections
+// (tabNames) beside the one shown, on a phone a strip over it, and a search
+// through all of them. Most settings apply at once through UpdateSettings;
+// DNS, 嗅探 and 高级 collect edits and apply them with the 应用 bar; 覆写
+// edits YAML overrides (§6.9) and shows the runtime config (§6.10).
 package settings
 
 import (
+	"errors"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -20,10 +23,11 @@ import (
 )
 
 // appVersion is shown in 关于.
-const appVersion = "0.1.39"
+const appVersion = "0.2.1"
 
 const (
 	tabGeneral = iota
+	tabTheme
 	tabProxy
 	tabTUN
 	tabDNS
@@ -32,20 +36,43 @@ const (
 	tabKernel
 	tabAdvanced
 	tabSync
+	tabPermissions
 	tabAgent
+	tabAbout
 )
 
 var (
-	tabNames = []string{"常规", "代理|设置", "TUN", "DNS", "嗅探", "覆写", "内核", "高级", "同步", "Agent"}
-	tabKeys  = []string{"general", "proxy", "tun", "dns", "sniffer", "override", "kernel", "advanced", "sync", "agent"}
+	tabNames = []string{"常规", "主题配置", "代理|设置", "TUN", "DNS", "嗅探", "覆写", "内核", "高级", "同步", "授权", "Agent", "关于"}
+	tabKeys  = []string{"general", "theme", "proxy", "tun", "dns", "sniffer", "override", "kernel", "advanced", "sync", env.OpenPermissions, "agent", "about"}
+	tabIcons = []string{"settings", "palette", "proxies", "tun", "net", "search", "doc", "power", "sliders", "refresh", "key", "apps", "info"}
 )
 
 // Page holds page-local UI state.
 type Page struct {
 	e   *env.Env
 	tab int
-	// sub is the page pushed inside the section on a phone (phone.go).
-	sub *phoneSub
+	// sub is the page pushed inside the section on a phone (phone.go), and
+	// strip the scrolling of its sections; stripTab is the one last shown.
+	sub      *phoneSub
+	strip    ui.ScrollState
+	stripTab int
+	// onScreen is what the main scroll container has, a section or what the
+	// search finds; another starts from the top.
+	onScreen string
+	drawn    atomic.Value // onScreen, for Shown
+
+	// query is what the search field holds: while it is not empty, what it
+	// finds shows in place of the section (search.go). searching has a phone
+	// show the field.
+	query     string
+	searching bool
+	// focusSearch has the field take the focus once it is drawn.
+	focusSearch bool
+	searchBox   ui.Handle
+
+	hapticsOff bool // 触感反馈 is off (model.UIState.HapticsOff)
+
+	theme themeUI // 主题配置 (theme.go)
 
 	// immediate settings (常规 / 代理 / 内核)
 	port      field
@@ -107,6 +134,8 @@ type Page struct {
 	f2 feat2UI
 	// 配置同步 (configsync.go)
 	sync syncUI
+	// 授权 (permissions.go)
+	perms permissionsUI
 	// Android 分应用代理状态 (phone_android_ui.go)
 	androidApps androidAppsUI
 
@@ -114,11 +143,11 @@ type Page struct {
 	fbk feedbackUI
 
 	// 应用更新 (update.go)
-	upd              Updater
-	relaunch         func()
-	relaunchElevated func()
-	showNotes        func() // 查看更新内容: the shell's update notes dialog (SetShowUpdateNotes)
-	onUpToDate       func() // a check found no newer version (SetOnUpToDate); read under mu
+	upd        Updater
+	pickFolder func() // in place of the folder dialog, for tests
+	relaunch   func()
+	showNotes  func() // 查看更新内容: the shell's update notes dialog (SetShowUpdateNotes)
+	onUpToDate func() // a check found no newer version (SetOnUpToDate); read under mu
 
 	// Settings saves run one at a time, in order (save): saveQ holds the
 	// ones not finished, oldest first, saveBusy says the first is running,
@@ -147,12 +176,16 @@ type Page struct {
 type field struct {
 	text    string
 	editing bool
+	// savingFields: why text could not be saved, and the same once more, to show
+	// in the next build.
+	err, again string
 }
 
 // dialogText is a dialog editing one multi-line text.
 type dialogText struct {
 	open    bool
 	text    string
+	saved   string // text as the dialog opened
 	session int
 }
 
@@ -168,17 +201,23 @@ func New(e *env.Env) *Page {
 		formsStale: env.Watch(e.API, app.TopicSettings)}
 	// 包含链接订阅的已下载内容 starts ticked (specs/sync-use-saved-content).
 	p.sync.data.includeContent = true
+	if e.Mobile {
+		p.hapticsOff = e.API.UIState().HapticsOff // the shell applies it as it starts
+	}
 	return p
 }
-
-// SetRelaunchElevated sets the callback that restarts Lanflow with
-// administrator privileges on Windows.
-func (p *Page) SetRelaunchElevated(fn func()) { p.relaunchElevated = fn }
 
 // View draws the whole content area including the header.
 func (p *Page) View(c *ui.Context) {
 	e, t := p.e, c.Theme()
 	p.flushToast()
+	root := ui.Column(c).Fill().OnUnmount(func() {
+		// Left on a phone, the page opens next on its section, not on what
+		// was searched for.
+		if e.Phone {
+			p.query, p.searching = "", false
+		}
+	})
 	if a := e.Arg(env.Settings); a != "" {
 		p.handleArg(a)
 	}
@@ -190,79 +229,170 @@ func (p *Page) View(c *ui.Context) {
 		p.caches.loaded = false // 缓存 row out of view (caches.go)
 	}
 
-	ui.Column(c).Fill().Children(func() {
-		// On a phone 更多 lists the sections and pushes one, whose name
-		// the shell's top bar shows: no tabs here.
-		if !e.Phone {
-			e.Kit.Header(c, i18n.T("设置"), "", func() {
-				tab := p.tab
-				if ui.Segmented(c.Key("tabs"), &tab, i18n.Options(tabNames...)...).Label(i18n.T("设置分栏")).Changed() {
-					p.requestTab(tab)
-				}
-			})
-		}
-		if env.PhoneUI && e.Phone && p.sub != nil {
-			p.phoneSubView(c)
+	shown := tabKeys[p.tab]
+	if p.finding() {
+		shown = "found"
+	}
+	if shown != p.onScreen {
+		p.onScreen = shown
+		p.drawn.Store(shown)
+		p.scrollTop()
+	}
+
+	section := func() {
+		if p.finding() {
+			p.searchResults(c)
 			return
 		}
-		body := ui.Scroll(c.Key(tabKeys[p.tab])).Grow(1).Padding(4, 24, 24).Gap(20)
-		if e.Phone {
-			body.Padding(16, 16, 24).Gap(24)
-			if env.Material() {
-				body.Padding(12, 16, 24).Gap(16)
-			}
-		}
-		body.Children(func() {
-			switch p.tab {
-			case tabGeneral:
-				p.general(c, t, s)
-			case tabProxy:
-				p.proxy(c, t, s, st)
-			case tabTUN:
-				p.tunTab(c, t, s, st)
-			case tabDNS:
-				p.dnsTab(c, t, s)
-			case tabSniffer:
-				p.snifferTab(c, t, s)
-			case tabOverride:
-				p.overrideTab(c, t)
-			case tabKernel:
-				p.kernel(c, t, s, st)
-			case tabAdvanced:
-				p.advancedTab(c, t, s, st)
-			case tabSync:
-				p.syncTab(c, t, s)
-			case tabAgent:
-				p.agentSection(c, s)
-			}
-		})
 		switch p.tab {
+		case tabGeneral:
+			p.general(c, t, s)
+		case tabTheme:
+			p.themeTab(c)
+		case tabProxy:
+			p.proxy(c, s, st)
+		case tabTUN:
+			p.tunTab(c, s, st)
 		case tabDNS:
-			if p.dnsDirty() {
-				p.applyBar(c, t, p.discardDNS, p.applyDNS)
-			}
+			p.dnsTab(c, t)
 		case tabSniffer:
-			if p.snfDirty() {
-				p.applyBar(c, t, p.discardSniffer, p.applySniffer)
-			}
+			p.snifferTab(c, t, s)
+		case tabOverride:
+			p.overrideTab(c, t)
+		case tabKernel:
+			p.kernel(c, t, s, st)
 		case tabAdvanced:
-			if p.advDirty() {
-				p.applyBar(c, t, p.discardAdvanced, p.applyAdvanced)
-			}
+			p.advancedTab(c, t, s, st)
+		case tabSync:
+			p.syncTab(c, t, s)
+		case tabPermissions:
+			p.permissionsTab(c)
+		case tabAgent:
+			p.agentSection(c, s)
+		case tabAbout:
+			p.aboutTab(c, t, s)
 		}
+	}
+	root.Children(func() {
+		if env.PhoneUI && e.Phone {
+			p.phoneSections(c, section)
+			return
+		}
+		e.Kit.Header(c, i18n.T("设置"), "", func() {
+			env.HeaderTools(c, env.Tools{Search: &env.HeaderSearch{Query: &p.query, Placeholder: i18n.T("搜索设置")}})
+		})
+		ui.Row(c).Grow(1).Basis(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
+			p.sectionList(c)
+			p.sectionPane(c, section)
+		})
 	})
-	p.bypassDialog(c, t, s)
-	p.atrustDialog(c, t, s)
-	p.tailscaleDialog(c, t, s)
-	p.tailscaleBuiltinDialog(c, t, s, st)
-	p.hostsDialog(c, t)
 	p.overrideEditor(c, t)
 	p.runtimeDialog(c, t)
 	p.overrideListDialogs(c, t)
+	p.sectionDialogs(c, t, s, st)
+}
+
+// pageWidth is the most a section's cards take of a wide window: all there is
+// on a tablet 1210 wide.
+const pageWidth = 752
+
+// sectionList is the list of sections beside the one shown.
+func (p *Page) sectionList(c *ui.Context) {
+	k, z := env.Tokens(c), env.Sizes(c)
+	width := float32(150)
+	if w, h := c.Size(); env.FormOf(c) == env.FormTablet && w > h {
+		width = 176
+	}
+	width *= env.TextScale(c)
+	const pad, gap = 12, 10
+	size, weight := env.TextStyle(c, env.TextBodyStrong)
+	for _, tab := range p.tabsShown() { // a long name, as in Japanese, makes it wider
+		w, _ := c.MeasureText(0, ui.Span{Text: i18n.T(tabNames[tab]), Size: size, Weight: weight})
+		width = max(width, 2*pad+z.Icon+gap+w+1)
+	}
+	col := ui.Scroll(c.Key("sections")).Width(z.PagePad+width).Shrink(0).Scrollbars(false).Padding(0, 0, 24, z.PagePad).Gap(2).
+		Role(ui.RoleTabList).Label(i18n.T("设置分栏")).FocusGroup(ui.Vertical)
+	col.Children(func() {
+		for _, tab := range p.tabsShown() {
+			on := tab == p.tab
+			item := ui.ButtonBase(c.Key(tabKeys[tab])).Row().FillWidth().MinHeight(z.MenuItem).Padding(4, pad).Gap(gap).Shrink(0).
+				AlignItems(ui.Center).Justify(ui.Start).Radius(z.FieldRadius).FocusRingOffset(-2).
+				Role(ui.RoleTab).Selected(on).Label(i18n.T(tabNames[tab])).Cursor(ui.CursorPointer).TextColor(k.Text)
+			hoverGround(c, item, z.FieldRadius)
+			if on {
+				item.Background(k.Track)
+			}
+			item.Children(func() {
+				ui.Row(c).Shrink(0).TextColor(k.Nav).Children(func() { p.e.Kit.Icon(c, tabIcons[tab], z.Icon) })
+				env.OneLine(c, env.Text(c, env.TextBodyStrong, i18n.T(tabNames[tab]))).Shrink(1).MinWidth(0)
+			})
+			if item.Clicked() {
+				p.requestTabThen(tab, func() { p.query = "" })
+			}
+		}
+	})
+}
+
+// hoverGround lays Hover over el while the pointer is on it or presses it.
+func hoverGround(c *ui.Context, el ui.Element, radius float32) {
+	hover := env.Tokens(c).Hover
+	el.Draw(func(pt *ui.Painter, r ui.Rect) {
+		if el.Valid() && (el.Hovered() || el.Pressed()) {
+			pt.Fill(r, hover, min(radius, r.H/2))
+		}
+	})
+}
+
+// sectionPane is the section shown, or what the search finds, with the 应用
+// bar under it.
+func (p *Page) sectionPane(c *ui.Context, section func()) {
+	z := env.Sizes(c)
+	ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
+		p.e.Scroll(c.Key(p.onScreen), env.Settings).Grow(1).Basis(0).MinHeight(0).Children(func() {
+			ui.Column(c).FillWidth().MaxWidth(pageWidth+20+z.PagePad).Padding(0, z.PagePad, 24, 20).Gap(z.CardGap).Children(section)
+		})
+		p.pendingBar(c)
+	})
+}
+
+// sectionDialogs draws the dialogs of the section shown. A phone pushes a
+// page in the place of each, but draws one that was open as a tablet's window
+// was narrowed; drawn here in every layout, it keeps its focus and what was
+// typed in it.
+func (p *Page) sectionDialogs(c *ui.Context, t *ui.Theme, s model.Settings, st model.Status) {
+	switch p.tab {
+	case tabGeneral:
+		p.exportDialog(c, t)
+	case tabTheme:
+		p.fontsDialog(c)
+	case tabAbout:
+		p.feedbackConfigDialog(c, t, s, p.e.API.FeedbackInfo())
+	case tabProxy:
+		p.bypassDialog(c, s)
+		p.wifiDialog(c)
+		if env.PhoneUI {
+			p.appProxyDialog(c)
+		}
+	case tabTUN:
+		p.atrustDialog(c, s)
+		p.tailscaleDialog(c, s)
+		p.tailscaleBuiltinDialog(c, s, st)
+	case tabDNS:
+		p.hostsDialog(c)
+	case tabSync:
+		p.passphraseDialog(c, t)
+		p.syncDiffDialog(c, t)
+		p.dataBundleDialogs(c, t, p.e.API.ConfigSyncStatus())
+		info := p.e.API.WebDAVInfo()
+		busy := p.f2.davBusy != "" || info.Busy
+		p.backupConfigDialog(c, t, s, info, busy)
+		p.backupListDialog(c, t, busy)
+	}
 }
 
 func (p *Page) handleArg(a string) {
 	p.sub = nil // a section asked for opens on its list
+	p.query, p.searching = "", false
 	switch a {
 	case "proxy:app-proxy":
 		p.requestTab(tabProxy)
@@ -274,7 +404,7 @@ func (p *Page) handleArg(a string) {
 		p.requestTab(tabGeneral)
 		return
 	}
-	if p.openEntry(a) { // "tab#label", from the global search (search.go)
+	if p.openEntry(a, func() {}) { // "tab#label", from the global search (search.go)
 		return
 	}
 	if key, ok := strings.CutPrefix(a, "override:"); ok {
@@ -291,19 +421,35 @@ func (p *Page) handleArg(a string) {
 	}
 }
 
+// tabsShown are the tabs of this device: iOS and Android have no TUN (the
+// system VPN is theirs) and no Agent (no local API).
+func (p *Page) tabsShown() []int {
+	tabs := make([]int, 0, len(tabKeys))
+	for i := range tabKeys {
+		if !p.e.Mobile || i != tabTUN && i != tabAgent {
+			tabs = append(tabs, i)
+		}
+	}
+	return tabs
+}
+
 // requestTab switches tabs, asking first when the current tab has
-// unapplied changes.
-func (p *Page) requestTab(tab int) {
-	if tab == p.tab {
+// unapplied changes. A tab this device has not is not opened.
+func (p *Page) requestTab(tab int) { p.requestTabThen(tab, func() {}) }
+
+// requestTabThen is requestTab that calls then once the tab is the one
+// chosen, at once when it was already: never when the user stays.
+func (p *Page) requestTabThen(tab int, then func()) {
+	if !slices.Contains(p.tabsShown(), tab) {
 		return
 	}
-	dirty := (p.tab == tabDNS && p.dnsDirty()) || (p.tab == tabSniffer && p.snfDirty()) || (p.tab == tabAdvanced && p.advDirty())
-	if !dirty {
+	if tab == p.tab || !p.hasPending() {
 		p.tab = tab
+		then()
 		return
 	}
 	from := p.tab
-	p.e.Confirm(i18n.T("放弃未应用的更改？"), i18n.Tf("你在「%s」中的修改还没有应用，切换分栏将丢弃这些修改。", i18n.T(tabNames[from])), i18n.T("放弃"), true, func() {
+	p.e.ConfirmDiscard(i18n.T("放弃未应用的更改？"), i18n.Tf("「%s」中的修改会丢失。", i18n.T(tabNames[from])), func() {
 		switch from {
 		case tabDNS:
 			p.discardDNS()
@@ -313,14 +459,40 @@ func (p *Page) requestTab(tab int) {
 			p.discardAdvanced()
 		}
 		p.tab = tab
+		then()
 	})
 }
 
-// Tab returns the current tab's key (for tests).
+// Tab returns the current tab's key.
 func (p *Page) Tab() string { return tabKeys[p.tab] }
 
-// TabTitle is the name of the section shown, translated: the phone's top
-// bar shows it (docs/phone-ui.md).
+// Shown is the key of the section last drawn, "found" for what a search finds.
+// Safe from any goroutine.
+func (p *Page) Shown() string { shown, _ := p.drawn.Load().(string); return shown }
+
+// away reports, once what starts now is through, whether the user has left the
+// section they are in, which shows what was done, or, on a phone, pushed a page
+// over it. Going back to it from such a page is not leaving.
+func (p *Page) away() func() bool {
+	from, sub := p.onScreen, p.sub
+	return func() bool {
+		return p.onScreen != from || p.sub != nil && p.sub != sub || p.e.Unseen(env.Settings)
+	}
+}
+
+// sayAway is a done for Env.Try: msg in a capsule if they have (away), "" for
+// nothing to say.
+func (p *Page) sayAway(msg string) func() {
+	away := p.away()
+	return func() {
+		if msg != "" && away() {
+			p.e.Toast(msg, false)
+		}
+	}
+}
+
+// TabTitle is the name of the section shown, translated: what a page pushed
+// from it goes back to (PhoneSub).
 func (p *Page) TabTitle() string { return TabTitleOf(tabKeys[p.tab]) }
 
 // TabTitleOf names the section of a tab key ("general", "proxy"…),
@@ -362,22 +534,21 @@ type saveReq struct {
 	s    model.Settings
 	base model.Settings
 	done func(err error)
+	late func(err error) // done, of what the user was asked about first
 }
 
-// save applies s at once. The error is toasted unless onErr takes it;
-// onErr runs on the UI thread.
+// save applies s at once; ok is said if the user has left by then (sayAway). A
+// failure is notified unless onErr takes it; onErr runs on the UI thread. Of a
+// save that the user is asked about first (env.AsksFirst) neither hears until
+// then.
 func (p *Page) save(s model.Settings, ok string, onErr func(error)) {
+	ended := p.e.Ended(i18n.T("设置的更改没有完成"), p.sayAway(ok)) // all but the system proxy may be in force
 	p.saveThen(s, func(err error) {
-		switch {
-		case err == nil:
-			if ok != "" {
-				p.e.Toast(ok, false)
-			}
-		case onErr != nil:
+		if err != nil && onErr != nil && !errors.Is(err, app.ErrAuthCanceled) {
 			onErr(err)
-		default:
-			p.e.Toast(err.Error(), true)
+			return
 		}
+		ended(err)
 	})
 }
 
@@ -391,6 +562,10 @@ func (p *Page) save(s model.Settings, ok string, onErr func(error)) {
 // s becomes the draft, which the controls show and build their next
 // snapshot on; the draft goes only when no save is left, as the API's
 // settings then hold all of them.
+//
+// Where the user is asked first, the save leaves the queue undone, with
+// app.ErrAuthCanceled: nobody tells of a no. Upon a yes it is made after all,
+// and done called once more.
 func (p *Page) saveThen(s model.Settings, done func(err error)) {
 	cp := s
 	if !p.hasShown {
@@ -401,7 +576,7 @@ func (p *Page) saveThen(s model.Settings, done func(err error)) {
 	// difference would count as this control's change.
 	base := p.shown
 	p.draft = &cp
-	p.saveQ = append(p.saveQ, saveReq{s: cp, base: base, done: done})
+	p.saveQ = append(p.saveQ, saveReq{s: cp, base: base, done: done, late: done})
 	p.pumpSaves()
 }
 
@@ -425,17 +600,65 @@ func (p *Page) pumpSaves() {
 	req := p.saveQ[0]
 	p.e.Then(func() error { return p.e.API.UpdateSettings(req.base, req.s) }, func(err error) {
 		p.saveBusy = false
+		done := p.saveQ[0].done // not req's: afterSaves may have added to it
 		p.saveQ = p.saveQ[1:]
 		if len(p.saveQ) == 0 {
 			p.saveQ, p.draft = nil, nil
 		} else if err != nil {
 			p.redraft()
 		}
-		if req.done != nil {
-			req.done(err)
+		if env.AsksFirst(err) {
+			p.saveAsked(req, err)
+			err = app.ErrAuthCanceled
+		}
+		if done != nil {
+			done(err)
 		}
 		p.pumpSaves()
 	})
+}
+
+// saveAsked has the user asked for req, which ended with err, and saves it upon
+// a yes: only its own change, whatever was saved meanwhile.
+func (p *Page) saveAsked(req saveReq, err error) {
+	p.e.WithKey(env.KeyWork{Do: func() error {
+		if was := err; was != nil {
+			err = nil
+			return was
+		}
+		return p.e.API.UpdateSettings(req.base, req.s)
+	}, Done: func(err error) {
+		if req.late != nil {
+			req.late(err)
+		}
+	}})
+}
+
+// afterSaves calls then on the UI thread once every save queued now is
+// done, at once when there is none, with the first error of them: what
+// reads the stored settings must wait for the change just made. The save
+// itself reports its error.
+func (p *Page) afterSaves(then func(err error)) {
+	left := len(p.saveQ)
+	if left == 0 {
+		then(nil)
+		return
+	}
+	var first error
+	for i := range p.saveQ {
+		done := p.saveQ[i].done
+		p.saveQ[i].done = func(err error) {
+			if done != nil {
+				done(err)
+			}
+			if first == nil {
+				first = err
+			}
+			if left--; left == 0 {
+				then(first)
+			}
+		}
+	}
 }
 
 // loadForms fills the DNS and sniffer forms from the saved settings when
@@ -462,30 +685,28 @@ func (p *Page) loadForms(s model.Settings) {
 
 // ---- shared rows ----
 
-func (p *Page) switchRow(c *ui.Context, label, desc string, on bool, set func(bool)) {
-	if p.e.Phone && env.Material() {
-		v := on
-		if env.MaterialSwitchRow(c, label, label, desc, &v, p.saving) {
-			set(v)
-		}
-		return
+// flip draws a switch that shows *on and flips it at a click, which it
+// reports.
+func flip(c *ui.Context, key, label string, on *bool, disabled bool) bool {
+	if !env.Switch(c.Key(key), env.SwitchRow, env.SwitchOf(*on), label, nil).Disabled(disabled).Clicked() {
+		return false
 	}
+	*on = !*on
+	c.Invalidate() // it is drawn already
+	return true
+}
+
+func (p *Page) switchRow(c *ui.Context, label, desc string, on bool, set func(bool)) {
 	p.e.Kit.Row(c, label, desc, func() {
-		v := on
-		if ui.Switch(c.Key(label), &v).Label(label).Disabled(p.saving).Changed() {
+		if v := on; flip(c, label, label, &v, p.saving) {
 			set(v)
 		}
 	})
 }
 
 func (p *Page) boundSwitchRow(c *ui.Context, key, label, desc string, on *bool, disabled bool) bool {
-	if p.e.Phone && env.Material() {
-		return env.MaterialSwitchRow(c, key, label, desc, on, disabled)
-	}
 	changed := false
-	p.e.Kit.Row(c, label, desc, func() {
-		changed = ui.Switch(c.Key(key), on).Label(label).Disabled(disabled).Changed()
-	})
+	p.e.Kit.Row(c, label, desc, func() { changed = flip(c, key, label, on, disabled) })
 	return changed
 }
 
@@ -496,63 +717,111 @@ func (p *Page) selectRow(c *ui.Context, label, desc, value string, options []str
 		}
 		return
 	}
-	p.e.Kit.Row(c, label, desc, func() {
-		v := value
-		if ui.Select(c.Key(label), &v, options).Label(label).Changed() {
-			set(v)
+	p.menuRow(c, label, desc, value, options, set)
+}
+
+// menuRow is selectRow with the choices in a menu in every layout: for a
+// dialog, which a phone's pushed list would open behind.
+func (p *Page) menuRow(c *ui.Context, label, desc, value string, options []string, set func(string)) {
+	p.e.Kit.Row(c, label, desc, func() { selectOf(c, label, label, value, options, set) })
+}
+
+// selectOf is the button at a row's end that opens the menu of options.
+func selectOf(c *ui.Context, key, label, value string, options []string, set func(string)) ui.Element {
+	v := value
+	b := env.Select(c.Key(key), label, &v, options)
+	if b.Changed() {
+		set(v)
+	}
+	return b
+}
+
+// rowInput is a short field at a row's end; err turns its edge red, and
+// rowError says why under it.
+func rowInput(c *ui.Context, key string, value *string, width float32, err string) ui.Element {
+	k, z := env.Tokens(c), env.Sizes(c)
+	size, _ := env.TextStyle(c, env.TextBody)
+	in := env.Typed(c, ui.TextInput(c.Key(key), value), value).Width(width*env.TextScale(c)).MaxWidthPercent(100).FontSize(size).MinHeight(z.Control).
+		Padding(4, 12).Radius(z.FieldRadius).Border(0, ui.Transparent).Background(env.Groove(c)).PlaceholderColor(k.Placeholder).Error(err)
+	return env.FieldRing(c, in, err != "")
+}
+
+// fieldColumn holds a row's field and, under it, why it cannot be used.
+func fieldColumn(c *ui.Context, err *string, field func()) {
+	ui.Column(c).Gap(4).AlignItems(ui.End).Children(func() {
+		field()
+		if *err != "" {
+			errorText(c, *err).MaxWidth(320).TextAlign(ui.End)
 		}
 	})
 }
 
-func (p *Page) applyBar(c *ui.Context, t *ui.Theme, discard, apply func()) {
-	if env.PhoneUI && p.e.Phone { // a phone's bar: the note, then 应用 and 放弃 as rows
-		if env.Material() {
-			ui.Column(c).Gap(10).Padding(12, 16).Background(t.Surface).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Shrink(0).Children(func() {
-				ui.Text(c, i18n.T("有未应用的更改。应用时会重新生成配置、校验，并让内核重新加载。")).FontSize(12).TextColor(t.TextMuted)
-				ui.Row(c).FillWidth().Gap(10).Children(func() {
-					ui.Box(c).Shrink(0).Children(func() {
-						if env.MaterialTonalButton(c, i18n.T("放弃"), true, p.applying).MinWidth(88).Clicked() {
-							discard()
-						}
-					})
-					ui.Box(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-						label := i18n.T("应用")
-						if p.applying {
-							label = i18n.T("应用中…")
-						}
-						if env.MaterialPrimaryButton(c, label, p.applying).Clicked() {
-							apply()
-						}
-					})
+// errorText says why what a field holds cannot be used.
+func errorText(c *ui.Context, msg string) ui.Element {
+	return env.ErrorText(c, msg)
+}
+
+// linesField is a field of several lines, in the monospaced font; err turns
+// its edge red, and the caller says why under it.
+func linesField(c *ui.Context, key, label string, text *string, err string, minLines, maxLines int) ui.Element {
+	return env.TextArea(c.Key(key), text, true, err).Lines(minLines, maxLines).MinHeight(env.Sizes(c).Control).Padding(8, 12).FillWidth().Label(label)
+}
+
+// pendingBar is the 应用 bar while the section shown has edits to apply.
+func (p *Page) pendingBar(c *ui.Context) {
+	if !p.hasPending() {
+		return
+	}
+	switch p.tab {
+	case tabDNS:
+		p.applyBar(c, p.discardDNS, p.applyDNS)
+	case tabSniffer:
+		p.applyBar(c, p.discardSniffer, p.applySniffer)
+	case tabAdvanced:
+		p.applyBar(c, p.discardAdvanced, p.applyAdvanced)
+	}
+}
+
+// hasPending reports whether the section shown has edits to apply.
+func (p *Page) hasPending() bool {
+	return p.tab == tabDNS && p.dnsDirty() || p.tab == tabSniffer && p.snfDirty() || p.tab == tabAdvanced && p.advDirty()
+}
+
+// applyBar is a card under the section: the note, 放弃 and 应用, on a phone
+// under the note, above the bar of tabs.
+func (p *Page) applyBar(c *ui.Context, discard, apply func()) {
+	z := env.Sizes(c)
+	phone := env.PhoneUI && p.e.Phone
+	note := func() ui.Element {
+		return env.Text(c, env.TextBody, i18n.T("有未应用的更改，应用时内核会重新加载。"))
+	}
+	label := i18n.T("应用")
+	if p.applying {
+		label = i18n.T("应用中…")
+	}
+	buttons := func() (no, yes ui.Element) {
+		no = env.Button(c.Key("discard"), env.Btn{Kind: env.Secondary, OnCard: true, Label: i18n.T("放弃"), Disabled: p.applying, OnClick: discard})
+		yes = env.Button(c.Key("apply"), env.Btn{Kind: env.Primary, Label: label, Busy: p.applying, Disabled: p.applying, OnClick: apply})
+		return no, yes
+	}
+	if phone {
+		ui.Box(c.Key("apply-bar")).Shrink(0).Padding(8, z.PagePad, max(env.BarRoom(c), 12), z.PagePad).Children(func() {
+			env.Card(c).Padding(12, z.CardPad).Gap(10).Children(func() {
+				note()
+				ui.Row(c).Gap(10).Children(func() {
+					no, yes := buttons()
+					no.Grow(1).Basis(0)
+					yes.Grow(1).Basis(0)
 				})
-			})
-			return
-		}
-		ui.Column(c).Gap(6).Padding(10, env.PhoneGap).Background(t.Background).BorderWidth(0.5, 0, 0, 0).BorderColor(t.Border).Shrink(0).Children(func() {
-			ui.Text(c, i18n.T("有未应用的更改。应用时会重新生成配置、校验，并让内核重新加载。")).FontSize(12).TextColor(t.TextMuted)
-			phoneGroup(c, func() {
-				label := i18n.T("应用")
-				if p.applying {
-					label = i18n.T("应用中…")
-				}
-				if env.ActionRow(c, label, false, p.applying).Clicked() {
-					apply()
-				}
-				if env.ActionRow(c, i18n.T("放弃"), true, p.applying).Clicked() {
-					discard()
-				}
 			})
 		})
 		return
 	}
-	ui.Row(c).Gap(10).Padding(10, 24).Background(t.Surface).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Children(func() {
-		ui.Text(c, i18n.T("有未应用的更改。应用时会重新生成配置、校验，并让内核重新加载。")).FontSize(12).Grow(1)
-		ui.Button(c, i18n.T("放弃")).Disabled(p.applying).OnClick(discard)
-		label := i18n.T("应用")
-		if p.applying {
-			label = i18n.T("应用中…")
-		}
-		ui.PrimaryButton(c, label).Disabled(p.applying).OnClick(apply)
+	ui.Box(c.Key("apply-bar")).Shrink(0).FillWidth().MaxWidth(pageWidth+20+z.PagePad).Padding(8, z.PagePad, 16, 20).Children(func() {
+		env.Card(c).Row().Gap(8).AlignItems(ui.Center).Padding(10, 12, 10, 20).Children(func() {
+			note().Grow(1).Shrink(1).MinWidth(0)
+			buttons()
+		})
 	})
 }
 
@@ -574,6 +843,15 @@ func (f *field) commit(in ui.Element) bool {
 		return true
 	}
 	return false
+}
+
+// take is commit for a button that leaves the focus in the input
+// (env.DialogButton on a phone or tablet): it reports an edit that the input
+// has not committed.
+func (f *field) take() bool {
+	was := f.editing
+	f.editing = false
+	return was
 }
 
 // revealLabel names the button that shows a file in the system's file
@@ -627,23 +905,31 @@ var yaml = env.YAMLLanguage()
 // Topics are the service topics this page's view reads; the shell
 // rebuilds it only for these (and its own).
 func (p *Page) Topics() []app.Topic {
-	return []app.Topic{app.TopicStatus, app.TopicSettings, app.TopicSubs, app.TopicCoreDownload, app.TopicCores, app.TopicNet}
+	return []app.Topic{app.TopicStatus, app.TopicSettings, app.TopicSubs, app.TopicCoreDownload, app.TopicCores, app.TopicNet, app.TopicPerms}
+}
+
+// sectionBanner is a banner among the rows of a Kit.Section: set in from
+// the card's edge. It is built whether shown or not, with a key of its own
+// (env.BannerSlot).
+func (p *Page) sectionBanner(c *ui.Context, show bool, kind, msg string, actions func()) {
+	env.BannerSlot(c, show, env.BannerPlace{Top: 10, Side: 12, Bottom: 10}, kind, msg, actions)
 }
 
 // stackedRow is a settings row whose control (a URL input, say) takes the
 // row's whole width under the label and description: beside them, a
 // fixed-width input squeezed the description into a narrow column of
 // many lines and still cut the URL off.
-func stackedRow(c *ui.Context, t *ui.Theme, label, desc string, control func()) {
-	col := ui.Column(c).Gap(6).Padding(8, 12)
-	if env.Reveal(col, label) { // a jump from the global search
-		col.Background(t.Accent.Alpha(0.12))
+func stackedRow(c *ui.Context, _ *ui.Theme, label, desc string, control func()) {
+	k := env.Tokens(c)
+	col := ui.Column(c).Gap(8).Padding(12, 16, 14, 20)
+	if env.Reveal(col, label) { // a jump from the search
+		col.Background(k.AccentSoft)
 	}
 	col.Children(func() {
 		ui.Column(c).Gap(2).Children(func() {
-			ui.Text(c, label).FontSize(13)
+			env.Text(c, env.TextBodyStrong, label)
 			if desc != "" {
-				ui.Text(c, desc).FontSize(11).TextColor(t.TextMuted)
+				env.Text(c, env.TextCaption, desc).TextColor(k.Muted)
 			}
 		})
 		control()

@@ -11,10 +11,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 
@@ -252,7 +254,9 @@ var Excluded = []ExcludedItem{
 	{"settings.advanced.tunExcludeInterface", "an interface name of this machine"},
 	{"settings.advanced.interfaceName", "an interface name of this machine"},
 	{"settings.tailscaleBuiltin", "this machine's own tailnet device"},
+	{"settings.notify", "which notifications this machine's system shows"},
 	{"settings.android", "Android device-specific VPN, notification and battery settings"},
+	{"settings.probe", "which third parties the exit checks may ask and what they keep, chosen on this machine"},
 }
 
 func isExcluded(path string) bool {
@@ -316,6 +320,37 @@ func Encode(doc Doc) []byte {
 	return buf.Bytes()
 }
 
+// EncodingID tells how this build encodes a Doc: with other keys, or keys of
+// another type, it is another one, and the same configuration is another text.
+var EncodingID = sync.OnceValue(func() string { return encodingID(reflect.TypeOf(Doc{})) })
+
+func encodingID(t reflect.Type) string {
+	h := sha256.New()
+	h.Write([]byte(header))
+	var list func(t reflect.Type, path string)
+	list = func(t reflect.Type, path string) {
+		fmt.Fprintf(h, "%s %s\n", path, t.Kind())
+		switch t.Kind() {
+		case reflect.Pointer:
+			list(t.Elem(), path)
+		case reflect.Slice, reflect.Array:
+			list(t.Elem(), path+"[]")
+		case reflect.Map:
+			list(t.Elem(), path+"{}")
+		case reflect.Struct:
+			if t == timeType {
+				return
+			}
+			for _, f := range fieldsOf(t, path) {
+				fmt.Fprintf(h, "%s %v\n", f.path, f.omitEmpty)
+				list(t.Field(f.index).Type, f.path)
+			}
+		}
+	}
+	list(t, "")
+	return hex.EncodeToString(h.Sum(nil)[:6])
+}
+
 // Decode reads lanflow.yaml. Settings missing from the file keep the
 // values of defaults; machine-local items (see Excluded) are
 // ignored and left at their defaults, for KeepLocal to fill. Errors are *Error with
@@ -354,7 +389,7 @@ func decode(data []byte, defaults model.Settings) (Doc, *decoder, error) {
 		return Doc{}, d, errAt(f, "format", i18n.T("format 应为正整数"))
 	}
 	if ver > Format {
-		return Doc{}, d, errAt(f, "format", i18n.Tf("文件由更新版本的澜流写入（格式 %d），当前版本只能读取格式 %d", ver, Format))
+		return Doc{}, d, errAt(f, "format", i18n.Tf("文件由更新版本的 Lanflow 写入（格式 %d），当前版本只能读取格式 %d", ver, Format))
 	}
 	doc := Doc{Settings: defaults}
 	if err := d.decodeValue(top, reflect.ValueOf(&doc).Elem(), ""); err != nil {
@@ -581,7 +616,7 @@ func validate(doc Doc, top *yaml.Node) error {
 			}
 			fp := p + "." + f
 			if strings.HasPrefix(v, sealedScheme) && !IsSealed(v) {
-				return errAt(NodeAt(top, fp), fp, i18n.T("不支持的加密值版本，请更新澜流"))
+				return errAt(NodeAt(top, fp), fp, i18n.T("不支持的加密值版本，请更新 Lanflow"))
 			}
 			if err := validateSealed(doc, top, fp, v); err != nil {
 				return err

@@ -2,25 +2,69 @@ package subs
 
 import (
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
 	"lanflow/internal/app/fake"
+	"lanflow/internal/view/env"
+	"lanflow/internal/view/env/envtest"
 )
+
+// TestPhoneDialogButtons: the buttons of the import and edit dialogs are a
+// finger's height on a phone.
+func TestPhoneDialogButtons(t *testing.T) {
+	api := fake.NewInstant()
+	e, _ := testEnv(api)
+	e.SetForm(env.FormPhone)
+	p := New(e)
+	tt := ui.NewTester(envtest.Themed(env.FormPhone, p.View), 390, 844)
+	check := func(names ...string) {
+		t.Helper()
+		tt.Frame()
+		tt.Advance(time.Second)
+		for _, name := range names {
+			if b := access(t, tt, ui.RoleButton, name, 0).Bounds; b.H < env.TouchSize {
+				t.Errorf("%s is %.0f high", name, b.H)
+			}
+		}
+	}
+	p.imp = importDialog{open: true}
+	check("取消", "导入")
+	p.imp.open = false
+	tt.Frame()
+	for _, s := range api.Subscriptions() {
+		if s.Source == "url" {
+			p.openEdit(s)
+			break
+		}
+	}
+	check("取消", "保存")
+	// 自动更新 stays inside the dialog: every control ends on the screen
+	// with the dialog's padding left.
+	tt.SetSize(360, 780)
+	tt.Frame()
+	for _, a := range tt.AccessAll() {
+		if a.Name == "每 24 小时" || a.Name == "自动更新" {
+			if end := a.Bounds.X + a.Bounds.W; end > 340 {
+				t.Errorf("%s ends at %.0f", a.Name, end)
+			}
+		}
+	}
+}
 
 // TestPhonePullRefresh: a pull to refresh (Refreshing set by the finger)
 // runs 全部更新, and the indicator goes away once it is done, not before.
 func TestPhonePullRefresh(t *testing.T) {
 	api := fake.NewInstant()
 	e, toasts := testEnv(api)
-	e.Phone = true
+	e.SetForm(env.FormPhone)
 	var pending []func()
-	run := e.Run
-	e.Run = func(job func() error, ok string) {
-		pending = append(pending, func() { run(job, ok) })
+	e.RunThen = func(job func() error, done func(error)) {
+		pending = append(pending, func() { done(job()) })
 	}
 	p := New(e)
-	tt := ui.NewTester(p.View, 390, 844)
+	tt := ui.NewTester(envtest.Themed(env.FormPhone, p.View), 390, 844)
 	tt.Frame()
 	if !tt.HasText("我的机场") {
 		t.Fatalf("no cards: %q", tt.Texts())

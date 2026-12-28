@@ -18,7 +18,9 @@ package env
 
 import (
 	"strings"
+	"sync/atomic"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"lanflow/internal/app"
@@ -45,6 +47,8 @@ const (
 	// (docs/aggregate.md); its arg is "new" or a subscription ID.
 	Aggregate Page = "aggregate"
 	Settings  Page = "settings"
+	// SettingsTUN is a section of 设置, for Shows alone.
+	SettingsTUN Page = Settings + "#tun"
 )
 
 // Order is the sidebar order (⌘1…⌘9 map to the first nine).
@@ -55,6 +59,18 @@ var Order = []Page{Overview, Proxies, Subs, Conns, Logs, Rules, Net, Stats, Prob
 // deep link, docs/design.md §6.1 / §9): ImportURLPrefix + url, optionally
 // followed by "\n" + name. The plain arg "import-url" opens it empty.
 const ImportURLPrefix = "import-url:"
+
+// The Subs args of 概览's first-run screen: the import-from-link dialog, which
+// goes back to 概览 with the subscription in, and also when it is closed
+// without one; 概览 then gets the same arg and focuses the button that opened
+// it. ImportNoLink says in it that the clipboard, read already, has no link.
+const (
+	ImportFirst  = "import-first"
+	ImportNoLink = "import-no-link"
+)
+
+// OpenGuide is the Overview arg that shows the guide for new users again.
+const OpenGuide = "guide"
 
 // ImportURLArg builds the Subs arg for ParseImportURL.
 func ImportURLArg(url, name string) string {
@@ -101,7 +117,7 @@ func Title(p Page) string {
 	case Capture:
 		return i18n.T("抓包")
 	case Aggregate:
-		return i18n.T("聚合订阅")
+		return i18n.T("聚合订阅|页")
 	case Settings:
 		return i18n.T("设置")
 	}
@@ -146,7 +162,9 @@ type Env struct {
 	ToastDetail func(msg, detail string, isError bool)
 
 	// Run runs job off the UI thread; on error it toasts the error text,
-	// on success it toasts okMsg (if non-empty); it always redraws.
+	// on success it toasts okMsg (if non-empty); it always redraws. A job
+	// that lacks the key of the stored links and passwords (AsksFirst) runs
+	// again once the user has said yes.
 	Run func(job func() error, okMsg string)
 
 	// RunThen runs job off the UI thread and then done, with job's error,
@@ -159,8 +177,31 @@ type Env struct {
 	// the Then method, which then runs both at once.
 	RunThen func(job func() error, done func(err error))
 
+	// Go runs fn off the UI thread; nil in Env values without a shell
+	// (tests), where it runs at once.
+	Go func(fn func())
+
 	// Confirm shows a modal confirmation; onOK runs on the UI thread.
 	Confirm func(title, body, okLabel string, danger bool, onOK func())
+	// Shows reports whether p, a page or a section of 设置 (SettingsTUN), is what
+	// the user is on; nil: it is. Safe from any goroutine.
+	Shows func(p Page) bool
+	// AskKeychain, where the keychain cannot be asked about, does so elsewhere
+	// for TUN, which is to be turned on, or off: that is called off here
+	// (PermissionWork.AskKeychain). nil asks as for any permission.
+	AskKeychain func(on bool)
+	// ConfirmOnce is Confirm for a question that is asked once however often
+	// it comes up while it waits, told by key; nil uses Confirm.
+	ConfirmOnce func(key, title, body, okLabel string, onOK func())
+	// AskDiscard shows DiscardAlert; pages call ConfirmDiscard.
+	AskDiscard func(title, body string, onDiscard func())
+	// AskNamed shows a confirmation with AlertOptions.Name; pages call
+	// ConfirmNamed.
+	AskNamed func(title, name, body, okLabel string, onOK func())
+
+	// InFront reports whether the user has the window in front, for what may
+	// only be done then (ResumePermitted); nil: they have.
+	InFront func() bool
 
 	// Redraw requests a new frame (safe from any goroutine).
 	Redraw func()
@@ -178,17 +219,24 @@ type Env struct {
 	// Linux is true on Linux desktops (file manager, keyring and Wi-Fi
 	// wording; no tray accelerators).
 	Linux bool
-	// Elevated is true when the current process runs elevated on Windows.
-	Elevated bool
-	// Phone is true on iOS and Android (docs/phone-ui.md): one narrow
-	// column under the shell's top bar, above its bar of tabs; the system
-	// VPN in place of the system proxy and TUN, and no tray, global
-	// shortcuts, login item, helper or core versions. Pages lay out for
-	// it and leave out what a phone has not.
+	// Phone, Mobile and Touch say what the window is (SetForm): all false
+	// on a desktop, Mobile and Touch on a tablet, all three on a phone.
+	// On iOS and Android the shell sets them again whenever the window's
+	// size asks for another layout (FormFor), so a page reads them as it
+	// draws, on the UI thread, and keeps nothing made from Phone.
+	//
+	// Phone is the narrow layout: one column under the shell's top bar,
+	// above its bar of tabs (docs/phone-ui.md). Look at it for layout only.
 	Phone bool
+	// Mobile is iOS and Android: the system VPN in place of the system
+	// proxy and TUN, and no tray, global shortcuts, login item, helper or
+	// core versions. What a page offers or leaves out follows it.
+	Mobile bool
+	// Touch makes controls a finger's size (TouchSize).
+	Touch bool
 	// PhoneScroll returns the scroll state of page p's main scroll
 	// container on a phone, which the shell reads to swap the large title
-	// for the small one (Env.Scroll); nil off a phone.
+	// for the small one (Env.Scroll); nil on a desktop.
 	PhoneScroll func(p Page) *ui.ScrollState
 
 	// SetGlobalShortcut makes acc (a MyGo accelerator, "" = none) the
@@ -199,9 +247,25 @@ type Env struct {
 	// settings page then accepts any shortcut.
 	SetGlobalShortcut func(acc string) error
 
+	// SaveDialog and SaveCopy are the system's dialogs of Export, OpenDialog
+	// that of Open, and ShowFile what ShowSaved calls; nil is MyGo's own,
+	// tests set theirs.
+	SaveDialog func(mygo.SaveDialogOptions) (string, error)
+	SaveCopy   func(path, name string) (string, error)
+	OpenDialog func(mygo.OpenDialogOptions) ([]string, error)
+	ShowFile   func(path string)
+
 	// OpenFeedback opens the 反馈问题 dialog (internal/view/feedback.go);
 	// nil in Env values without a shell (tests).
 	OpenFeedback func()
+
+	// SetLogo has the app and the system show a look of the app's icon
+	// (applogo.Looks); nil in Env values without a shell (tests).
+	SetLogo func(id string)
+
+	// Look changes the window between light and dark (ChangeLook); nil in
+	// Env values without a shell (tests).
+	Look *LookChange
 
 	// Kit draws shared components so all pages look alike.
 	Kit Kit
@@ -213,6 +277,15 @@ type Env struct {
 
 	// panes holds each PaneSize key's last loaded or saved size.
 	panes map[string]float32
+
+	undo        undos       // undo.go
+	looks       lookStore   // lookstore.go
+	shared      shared      // tempfile.go
+	permissions permissions // permission.go
+	notifyAsked *notifyAsk  // notify_switches.go; nil for none
+	notifyOver  bool        // nobody is asked about them any more
+	// fronts counts CameToFront (Fronts).
+	fronts atomic.Uint32
 }
 
 // Then is RunThen: job off the UI thread, then done(err) on the UI
@@ -254,31 +327,41 @@ func (e *Env) Progress() {
 // The shell provides the real implementation; Basic() is a plain fallback
 // used by tests.
 type Kit interface {
-	// Header draws the page title row (20 pt semibold title, optional muted
-	// subtitle after it, tools right-aligned).
+	// Header draws a page's title row: the title (TextTitle), the muted
+	// subtitle after it, if any, and tools, laid out by HeaderTools, at the end.
 	Header(c *ui.Context, title, subtitle string, tools func())
-	// Section draws a group heading (with optional muted note) and a rounded
-	// group box containing body (rows separated by hairlines).
+	// Section draws a group's heading (TextSection), with a muted note after
+	// it, if any, and body in a Card, its rows separated by hairlines. Without
+	// both it is the card alone.
 	Section(c *ui.Context, title, note string, body func())
-	// Row draws one settings-style row: label (+ muted desc below) on the
-	// left, control on the right.
+	// Row draws one settings-style row: label (TextBodyStrong), with desc
+	// muted below it (TextCaption), on the left, control on the right; on a
+	// phone, and with enlarged text, a wide control goes under the label.
 	Row(c *ui.Context, label, desc string, control func())
-	// Empty draws a centered empty state with icon name, title, description and actions.
+	// Empty draws a centered empty state: the icon of that name, the title
+	// (TextSection), the description and the actions.
 	Empty(c *ui.Context, icon, title, desc string, actions func())
 	// Banner draws an inline message bar; kind is "info", "warn" or "error".
 	Banner(c *ui.Context, kind, msg string, actions func())
-	// Tag draws a small pill; kind is "accent", "gray", "green", "orange", "red".
+	// Tag draws a small pill (TextMini); kind is "accent", "gray", "green", "orange", "red".
 	Tag(c *ui.Context, text, kind string)
-	// Delay draws a latency label: green ≤300, orange ≤800, red >800 or
-	// "超时" for -1, "—" for 0, a spinner when testing.
+	// Delay draws a latency label (TextCaption): green ≤300, orange ≤800, red
+	// above and "超时" for -1, "—" for 0. While testing, the old value
+	// breathes, or a spinner turns where there is none.
 	Delay(c *ui.Context, ms int, testing bool)
-	// Dot draws a status dot; kind is "green", "orange", "red", "gray", "accent".
-	Dot(c *ui.Context, kind string)
+	// Mark draws how a check came out, by shape and color: a thin check
+	// ("green"), a filled disc with an exclamation mark ("orange") or a cross
+	// ("red"), an empty ring for what is not known ("gray"), a spinner while it
+	// is awaited (""). What needs attention stands out over what is fine.
+	Mark(c *ui.Context, kind string)
 	// Icon draws a monochrome line icon by name (overview, proxies, subs,
 	// conns, logs, rules, net, settings, search, more, plus, refresh, bolt,
 	// pause, play, copy, close, down, warn, check, doc, power, link).
 	Icon(c *ui.Context, name string, size float32)
 }
+
+// MarkSize is the width and height of a Kit.Mark.
+const MarkSize = 16
 
 // basic is a minimal Kit used until the shell provides the real one.
 type basic struct{}
@@ -288,9 +371,9 @@ func Basic() Kit { return basic{} }
 
 func (basic) Header(c *ui.Context, title, subtitle string, tools func()) {
 	ui.Row(c).Gap(8).Padding(12).Children(func() {
-		ui.Text(c, title).FontSize(20).Bold()
+		Text(c, TextTitle, title)
 		if subtitle != "" {
-			ui.Text(c, subtitle).TextColor(c.Theme().TextMuted)
+			ui.Text(c, subtitle).TextColor(Tokens(c).Muted)
 		}
 		ui.Spacer(c)
 		if tools != nil {
@@ -300,7 +383,7 @@ func (basic) Header(c *ui.Context, title, subtitle string, tools func()) {
 }
 func (basic) Section(c *ui.Context, title, note string, body func()) {
 	ui.Column(c).Gap(6).Children(func() {
-		ui.Text(c, title).Bold()
+		Text(c, TextSection, title)
 		if body != nil {
 			body()
 		}
@@ -317,8 +400,8 @@ func (basic) Row(c *ui.Context, label, desc string, control func()) {
 }
 func (basic) Empty(c *ui.Context, icon, title, desc string, actions func()) {
 	ui.Column(c).Fill().Center().Gap(8).Children(func() {
-		ui.Text(c, title).Bold()
-		ui.Text(c, desc).TextColor(c.Theme().TextMuted)
+		Text(c, TextSection, title)
+		ui.Text(c, desc).TextColor(Tokens(c).Muted)
 		if actions != nil {
 			ui.Row(c).Gap(8).Children(actions)
 		}
@@ -334,7 +417,7 @@ func (basic) Banner(c *ui.Context, kind, msg string, actions func()) {
 }
 func (basic) Tag(c *ui.Context, text, kind string)          { ui.Badge(c, text) }
 func (basic) Delay(c *ui.Context, ms int, testing bool)     { ui.Text(c, FmtDelay(ms, testing)) }
-func (basic) Dot(c *ui.Context, kind string)                { ui.Text(c, "●") }
+func (basic) Mark(c *ui.Context, kind string)               { ui.Box(c).Size(MarkSize, MarkSize).Shrink(0) }
 func (basic) Icon(c *ui.Context, name string, size float32) {}
 
 // CoreDownloadText describes a core download in progress, e.g.
@@ -362,3 +445,6 @@ func CoreDownloadText(dl model.CoreDownload) string {
 	}
 	return i18n.Tf("正在处理 Mihomo %s…", dl.Version)
 }
+
+// RuleTypeLabel is the way a rule type is shown: model.RuleTypeLabel.
+func RuleTypeLabel(rule string) string { return model.RuleTypeLabel(rule) }

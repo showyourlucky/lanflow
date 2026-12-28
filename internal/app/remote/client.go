@@ -17,19 +17,20 @@ import (
 	"time"
 
 	"lanflow/internal/app"
+	"lanflow/internal/i18n"
 	"lanflow/internal/model"
 	"lanflow/internal/rpc"
 )
 
 // ErrDisconnected is returned while the connection is down and being
 // re-established (Options.Reconnect).
-var ErrDisconnected = errors.New("与澜流后台服务的连接已断开，正在重新连接")
+var ErrDisconnected = i18n.Error("与 Lanflow 后台服务的连接已断开，正在重新连接")
 
 // Client implements app.API by calling a running Lanflow.
 //
 // Reads (methods without an error result) return zero values when the
 // call fails; LastError says why. Actions return the server's error, with
-// app.ErrHelperRequired mapped back so callers can test for it.
+// the well-known ones mapped back so callers can test for them (rpc.KnownError).
 type Client struct {
 	o Options
 	// Timeout bounds every call; 0 = none (actions such as delay tests
@@ -44,9 +45,10 @@ type Client struct {
 	subbed  bool
 	closed  bool
 
-	bgMu   sync.Mutex // SetBackground's sender (window.go)
-	bgWant *bool
-	bgBusy bool
+	hidden, front lastWord // SetBackground, SetFront (window.go)
+
+	detachMu sync.Mutex
+	detached bool // DetachUI, since AttachUI
 
 	cache  *readCache // Options.Cache
 	mirror *mirror    // Options.Incremental
@@ -149,6 +151,9 @@ func (cl *Client) ctx(method string) (context.Context, context.CancelFunc) {
 func (cl *Client) call(method string, args []any, outs ...any) error {
 	if cl.mirror != nil && cl.mirror.serves(method) {
 		return cl.mirror.read(cl, method, outs)
+	}
+	if cl.mirror != nil && !cacheable(method) && !uncachedRead(method) {
+		defer cl.mirror.invalidateAction(method)
 	}
 	if cl.cache == nil {
 		return cl.raw(method, args, outs...)

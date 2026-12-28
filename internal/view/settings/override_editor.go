@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -63,7 +64,7 @@ func (d *overrideDialog) setOverrideType(typ string) {
 		}
 	}
 	d.state.Label = i18n.T("覆写 YAML")
-	d.state.Placeholder = i18n.T("# 在这里写 YAML 覆写，例如\n# log-level: warning\n# +rules:\n#   - DOMAIN-SUFFIX,example.com,DIRECT")
+	d.state.Placeholder = i18n.T("# 例如 log-level: warning")
 }
 
 // openOverride opens the editor for key: an override ID, "global" (the
@@ -114,99 +115,67 @@ func (p *Page) SetOverrideText(s string) {
 	}
 }
 
-func (p *Page) overrideEditor(c *ui.Context, t *ui.Theme) {
+func (p *Page) overrideEditor(c *ui.Context, _ *ui.Theme) {
 	d := &p.ov
 	if !d.open {
+		d.state, d.diff = nil, nil
 		return
 	}
-	modified := d.state.Buffer.String() != d.saved || d.typ != d.savedType
-	dlg := ui.Modal(c, &d.open, func() {
-		w, h := dialogSize(c, 580, 460, p.dlgFull)
-		ui.Column(c.Key("ov-" + d.key)).Width(w).Height(h).Gap(10).Children(func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, d.title).FontSize(15).Bold().SingleLine().Shrink(1)
-				ui.Spacer(c)
-				env.ExpandButton(c, &p.dlgFull)
-			})
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				types := []string{model.OverrideYAML, model.OverrideJS}
-				idx := 0
-				if d.typ == model.OverrideJS {
-					idx = 1
-				}
-				if ui.Segmented(c.Key("ov-type"), &idx, "YAML", i18n.T("JavaScript")).Label(i18n.T("覆写类型")).Disabled(d.saving).Changed() {
-					d.setOverrideType(types[idx])
-				}
-				ui.Spacer(c)
-				if d.typ == model.OverrideJS {
-					hint := i18n.T("main(config, profileName) 读取当前配置，返回修改后的配置")
-					ui.Text(c, hint).FontSize(12).TextColor(t.TextMuted).Shrink(1).SingleLine().Tooltip(hint)
-					return
-				}
-				ui.RichText(c,
-					ui.Span{Text: "key", Font: "monospace", Size: 12},
-					ui.Span{Text: i18n.T(" 整体替换 · "), Color: t.TextMuted, Size: 12},
-					ui.Span{Text: "+key", Font: "monospace", Size: 12},
-					ui.Span{Text: i18n.T(" 插到前面 · "), Color: t.TextMuted, Size: 12},
-					ui.Span{Text: "key+", Font: "monospace", Size: 12},
-					ui.Span{Text: i18n.T(" 追加到后面"), Color: t.TextMuted, Size: 12},
-				).Shrink(1)
-			})
-			if d.showDiff && d.diff != nil {
-				editor.DiffView(c, d.diff).Grow(1).Basis(0).MinHeight(120).FillWidth().Radius(6).Border(1, t.Border)
-			} else {
-				d.state.ReadOnly = d.saving
-				editor.View(c, d.state).Grow(1).Basis(0).MinHeight(120).FillWidth().Radius(6).Border(1, t.Border)
-			}
-			if d.err != "" {
-				// a long validation error scrolls instead of pushing the
-				// buttons out of the fixed-height dialog
-				ui.Scroll(c.Key("ov-err")).MaxHeight(120).Shrink(0).Children(func() {
-					ui.Text(c, d.err).FontSize(12).TextColor(t.Danger).Selectable()
-				})
-			}
-			ui.Row(c).Gap(8).Children(func() {
-				switch {
-				case d.showDiff:
-					if ui.Button(c, i18n.T("返回编辑")).Clicked() {
-						d.showDiff = false
-					}
-				case d.previewing:
-					ui.Row(c).Gap(6).Children(func() {
-						ui.Spinner(c)
-						ui.Text(c, i18n.T("生成差异…")).TextColor(t.TextMuted)
-					})
-				default:
-					ui.Button(c, i18n.T("预览差异")).Disabled(d.saving).OnClick(p.previewOverride)
-				}
-				ui.Spacer(c)
-				ui.Button(c, i18n.T("取消")).Disabled(d.saving).OnClick(func() { p.closeOverride(modified) })
-				label := i18n.T("保存")
-				if d.saving {
-					label = i18n.T("校验中…")
-				}
-				ui.PrimaryButton(c, label).Disabled(d.saving || d.previewing).OnClick(p.saveOverride)
-			})
-		})
-	})
-	if dlg.Dismissed() && (modified || d.saving) {
-		d.open = true
-		if !d.saving {
-			p.closeOverride(true)
+	o := env.DialogOptions{Title: d.title, Width: env.DialogWideWidth, Expanded: &p.dlgFull,
+		Unsaved: d.state.Buffer.String() != d.saved || d.typ != d.savedType,
+		OK:      &env.Btn{Label: i18n.T("保存"), Busy: d.saving, Disabled: d.previewing, OnClick: p.saveOverride},
+		Working: i18n.T("校验中…"), Err: d.err}
+	body := func() { p.overrideFields(c, d) }
+	if d.showDiff && d.diff != nil {
+		o.Title, o.Layer, o.Back = i18n.T("预览差异"), 1, func() { d.showDiff = false }
+		body = func() {
+			d.diff.Theme = env.CodeTheme(c)
+			codeBox(c, codeHeight(c, 350, 180, p.dlgFull), func() { editor.DiffView(c, d.diff).Grow(1).Basis(0).MinHeight(0).FillWidth() })
 		}
 	}
+	env.Dialog(c.Key("ov-"+d.key), &d.open, o, body, nil)
 }
 
-func (p *Page) closeOverride(modified bool) {
-	if !modified {
-		p.ov.open = false
-		p.ov.state, p.ov.diff, p.ov.saved, p.ov.savedType = nil, nil, "", ""
-		return
-	}
-	p.e.Confirm(i18n.T("放弃修改？"), i18n.T("覆写内容已修改但尚未保存。"), i18n.T("放弃"), true, func() {
-		p.ov.open = false
-		p.ov.state, p.ov.diff, p.ov.saved, p.ov.savedType = nil, nil, "", ""
+// overrideFields are 编辑覆写: the type, the editor, and 预览差异, whose result
+// is the dialog's next layer.
+func (p *Page) overrideFields(c *ui.Context, d *overrideDialog) {
+	k := env.Tokens(c)
+	ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
+		types := []string{model.OverrideYAML, model.OverrideJS}
+		idx := 0
+		if d.typ == model.OverrideJS {
+			idx = 1
+		}
+		env.Segment(c.Key("ov-type"), []string{"YAML", i18n.T("JavaScript")}, idx, func(i int) { d.setOverrideType(types[i]) }).
+			Label(i18n.T("覆写类型")).Disabled(d.saving)
+		ui.Spacer(c)
+		if d.typ == model.OverrideJS {
+			return
+		}
+		size, _ := env.TextStyle(c, env.TextCaption)
+		ui.RichText(c,
+			ui.Span{Text: "key", Font: "monospace", Size: size},
+			ui.Span{Text: i18n.T(" 整体替换 · "), Color: k.Muted, Size: size},
+			ui.Span{Text: "+key", Font: "monospace", Size: size},
+			ui.Span{Text: i18n.T(" 插到前面 · "), Color: k.Muted, Size: size},
+			ui.Span{Text: "key+", Font: "monospace", Size: size},
+			ui.Span{Text: i18n.T(" 追加到后面"), Color: k.Muted, Size: size},
+		).Shrink(1)
 	})
+	rest := float32(290) // the title, the type, 预览差异 and the buttons
+	if env.FormOf(c) != env.FormDesktop {
+		rest = 350
+	}
+	d.state.ReadOnly, d.state.Theme = d.saving, env.CodeTheme(c)
+	codeBox(c, codeHeight(c, 350, rest, p.dlgFull), func() { editor.View(c, d.state).Grow(1).Basis(0).MinHeight(0).FillWidth() })
+	env.RowGroup(c, func() {
+		env.RowAction(c, env.Btn{Label: i18n.T("预览差异"), Busy: d.previewing, OnClick: p.previewOverride})
+	})
+}
+
+// codeBox is an editor in its frame, h high.
+func codeBox(c *ui.Context, h float32, editor func()) {
+	env.CodeFrame(c, editor).Height(h).Shrink(0)
 }
 
 func (p *Page) previewOverride() {
@@ -267,24 +236,27 @@ func (p *Page) saveOverride() {
 		return
 	}
 	key, typ, text, session := d.key, d.typ, d.state.Buffer.String(), d.session
-	d.saving, d.err = true, ""
-	e.Then(func() error { return e.API.SaveOverride(key, typ, text) }, func(err error) {
+	d.err = ""
+	e.FlushUndo()
+	done := p.sayAway(i18n.T("覆写已保存，配置已重新加载"))
+	e.WithKey(env.KeyWork{Name: "override:" + strconv.Itoa(session), Do: func() error { return e.API.SaveOverride(key, typ, text) }, Busy: func(on bool) {
+		if d.session == session {
+			d.saving = on
+		}
+	}, Done: func(err error) {
 		// The editor stays open while saving; the session is compared all
 		// the same (a navigation arg can open another override).
 		same := d.session == session
-		if same {
-			d.saving = false
-		}
 		switch {
 		case err == nil:
 			if same {
 				d.saved, d.savedType, d.open, d.state = "", "", false, nil
 			}
-			e.Toast(i18n.T("覆写已保存，配置已重新加载"), false)
+			done()
 		case same:
 			d.err = err.Error() // shown inline; the current config is unchanged
 		default:
-			e.Toast(err.Error(), true)
+			e.Failed(i18n.T("覆写的修改没有生效"), err)
 		}
-	})
+	}})
 }

@@ -2,6 +2,7 @@ package profile
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
@@ -9,6 +10,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"lanflow/internal/i18n"
 	"lanflow/internal/model"
 )
 
@@ -18,7 +20,7 @@ const (
 	layerSubOverride = "订阅覆写"
 	layerGlobal      = "全局覆写"
 	layerCustom      = "自定义规则"
-	layerLanflow     = "澜流设置"
+	layerLanflow     = "Lanflow 设置"
 )
 
 // Probe listener / group names (docs/exit-map.md §3.2).
@@ -66,8 +68,19 @@ type composer struct {
 	// logScript receives what a script prints (Input.ScriptLog), nil when
 	// nobody wants it.
 	logScript func(layer, line string)
-	keySrc    map[string]string     // top-level key -> layer that last set it
-	nodeSrc   map[*yaml.Node]string // rule item nodes -> layer
+	keySrc    map[string]string // top-level key -> layer that last set it
+	// nodeSrc is the layer of the nodes the overrides and Lanflow brought in,
+	// for display; the subscription's own are not in it.
+	nodeSrc map[*yaml.Node]string
+	// own is the layer of the items Lanflow added itself (mark). The layers
+	// find their own items by it (scrubCaptureRefs, hoistCaptureRules,
+	// excludeChainClones), never by nodeSrc: an override entry is named by
+	// the user and may be called like one of the layers. It is needed for
+	// the config itself, so with SkipLines too.
+	own map[*yaml.Node]string
+	// customNodes are the nodes addCustomRules made, one per custom rule
+	// in order.
+	customNodes []*yaml.Node
 }
 
 func (c *composer) touched(key string, replaced bool) {
@@ -109,12 +122,21 @@ func (c *composer) seq(key string) *yaml.Node {
 	return v
 }
 
-// mark attributes n and its descendants to the current layer.
+// mark attributes n, which the current layer adds, and its descendants to it.
 func (c *composer) mark(n *yaml.Node) *yaml.Node {
-	if !c.skipLines {
-		walk(n, func(x *yaml.Node) { c.nodeSrc[x] = c.layer })
-	}
+	c.own[n] = c.layer
+	walk(n, func(x *yaml.Node) { c.nodeSrc[x] = c.layer })
 	return n
+}
+
+// layerError says which override err comes from. The two layers of the
+// overrides made before overrides had names go by the names the layers have
+// in the runtime config's preview; the others go by the user's own names.
+func layerError(name string, err error) error {
+	if name == layerSubOverride || name == layerGlobal {
+		name = i18n.T(i18n.KeyOf(name+"|layer", []string{"订阅覆写|layer", "全局覆写|layer"}))
+	}
+	return errors.New(i18n.Tf("%s%s|覆写报错", name, err.Error()))
 }
 
 // applyOverrideLayer applies one override: a YAML text merged into the
@@ -125,17 +147,15 @@ func (c *composer) applyOverrideLayer(l Layer) error {
 	}
 	over, err := parseOverride(l.Text)
 	if err != nil {
-		return fmt.Errorf("%s%s", l.Name, err.Error())
+		return layerError(l.Name, err)
 	}
 	if over == nil {
 		return nil
 	}
 	c.layer = l.Name
-	if !c.skipLines {
-		walk(over, func(n *yaml.Node) { c.nodeSrc[n] = l.Name })
-	}
+	walk(over, func(n *yaml.Node) { c.nodeSrc[n] = l.Name })
 	if err := mergeOverride(c.root, over, c); err != nil {
-		return fmt.Errorf("%s%s", l.Name, err.Error())
+		return layerError(l.Name, err)
 	}
 	return nil
 }
@@ -152,7 +172,7 @@ func (c *composer) applyScriptLayer(l Layer) error {
 	a := c.attribution()
 	out, err := applyScript(l.Text, c.profileName, before, c.scriptLog(l.Name))
 	if err != nil {
-		return fmt.Errorf("%s%s", l.Name, err.Error())
+		return layerError(l.Name, err)
 	}
 	c.root, c.layer = out, l.Name
 	// 脚本把配置原样交回来（比如没改模板）时保留原文档：注释、锚点、flow
@@ -464,14 +484,12 @@ func compose(in Input) (Output, error) {
 	} else {
 		root, err = parseDoc(in.Subscription)
 		if err != nil {
-			return Output{}, fmt.Errorf("订阅内容%s", err.Error())
+			return Output{}, fmt.Errorf(i18n.T("订阅内容%s"), err.Error())
 		}
 	}
 	c := &composer{root: root, layer: layerSub, skipLines: in.SkipLines, profileName: in.SubName,
-		logScript: in.ScriptLog, keySrc: map[string]string{}}
-	if !in.SkipLines {
-		c.nodeSrc = map[*yaml.Node]string{}
-	}
+		logScript: in.ScriptLog, keySrc: map[string]string{},
+		nodeSrc: map[*yaml.Node]string{}, own: map[*yaml.Node]string{}}
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		c.keySrc[root.Content[i].Value] = layerSub
 	}
@@ -531,7 +549,7 @@ func compose(in Input) (Output, error) {
 	}
 
 	c.layer = layerManualNodes
-	if err := c.addManualNodes(in.ManualNodes); err != nil {
+	if err := c.addManualNodes(in.ManualNodes, in.LockedNodes); err != nil {
 		return Output{}, err
 	}
 
@@ -606,10 +624,13 @@ func compose(in Input) (Output, error) {
 			"proxy", strNode(probeGroupName),
 		)))
 		gs := c.seq("proxy-groups")
+		// The core falls back to the first member when the selected node is
+		// gone (an updated proxy provider): with DIRECT there, the rest of a
+		// probe would leave from this machine under the node's name.
 		gs.Content = append(gs.Content, c.mark(mapNode(
 			"name", strNode(probeGroupName),
 			"type", strNode("select"),
-			"proxies", strSeq([]string{"DIRECT"}),
+			"proxies", strSeq([]string{"REJECT"}),
 			"include-all", boolNode(true),
 			"hidden", boolNode(true),
 		)))
@@ -639,7 +660,7 @@ func compose(in Input) (Output, error) {
 		return Output{}, err
 	}
 
-	out := Output{Groups: groupNames(root, true), Warnings: warns, ChainNotes: chainNotes}
+	out := Output{Groups: groupNames(root, true), Warnings: warns, ChainNotes: chainNotes, CustomIndex: c.customIndex()}
 	if ownGlobal {
 		// GLOBAL written out only to leave the chain clones out of it
 		// (chains.go): not a group of the configuration's own
@@ -858,23 +879,74 @@ func (c *composer) addCustomRules(rules []model.CustomRule) error {
 		payload := strings.TrimSpace(r.Payload)
 		target := strings.TrimSpace(r.Target)
 		if typ == "" || payload == "" {
-			return fmt.Errorf("自定义规则第 %d 条缺少类型或内容，请补全后再试", i+1)
+			return fmt.Errorf(i18n.T("自定义规则第 %d 条缺少类型或内容，请补全后再试"), i+1)
 		}
 		if target == "" {
-			return fmt.Errorf("自定义规则第 %d 条「%s,%s」没有目标，请选择一个代理组、DIRECT 或 REJECT", i+1, typ, payload)
+			return fmt.Errorf(i18n.T("自定义规则第 %d 条「%s,%s」没有目标，请选择一个代理组、DIRECT 或 REJECT"), i+1, typ, payload)
 		}
 		if !targets[target] {
-			hint := "请选择一个代理组、DIRECT 或 REJECT"
+			hint := i18n.T("请选择一个代理组、DIRECT 或 REJECT")
 			if len(groups) > 0 {
-				hint += "（当前订阅的代理组：" + strings.Join(groups, "、") + "）"
+				hint += i18n.Tf("（当前订阅的代理组：%s）", strings.Join(groups, i18n.T("、")))
 			}
-			return fmt.Errorf("自定义规则第 %d 条「%s,%s」的目标「%s」不存在：%s", i+1, typ, payload, target, hint)
+			return fmt.Errorf(i18n.T("自定义规则第 %d 条「%s,%s」的目标「%s」不存在：%s"), i+1, typ, payload, target, hint)
 		}
 		items = append(items, c.mark(strNode(typ+","+payload+","+target)))
 	}
+	c.customNodes = items
 	rs := c.seq("rules")
-	rs.Content = append(items, rs.Content...)
+	rs.Content = append(slices.Clone(items), rs.Content...)
 	return nil
+}
+
+// customIndex returns where each custom rule ended up in the final rules,
+// -1 for one that is not there. Call it once nothing changes the rules any
+// more: the layers after the custom rules put theirs in front, move and
+// drop lines. A custom rule dropped because another layer has the very same
+// line stands for the line that stayed; a line belongs to one custom rule
+// only, the first (the core never gets to an identical one behind it).
+func (c *composer) customIndex() []int {
+	if len(c.customNodes) == 0 {
+		return nil
+	}
+	out := make([]int, len(c.customNodes))
+	at := make(map[*yaml.Node]int, len(c.customNodes)) // node -> custom rule
+	for i, n := range c.customNodes {
+		out[i] = -1
+		at[n] = i
+	}
+	rs := deref(mapGet(c.root, "rules"))
+	if rs == nil || rs.Kind != yaml.SequenceNode {
+		return out
+	}
+	missing := len(out)
+	taken := make(map[int]bool, len(out))
+	for idx, n := range rs.Content {
+		if i, ok := at[n]; ok {
+			out[i], taken[idx] = idx, true
+			missing--
+		}
+	}
+	if missing == 0 {
+		return out
+	}
+	lost := map[string][]int{} // text -> custom rules without a line, in order
+	for i, n := range c.customNodes {
+		if out[i] < 0 {
+			lost[n.Value] = append(lost[n.Value], i)
+		}
+	}
+	for idx, n := range rs.Content {
+		n = deref(n)
+		if taken[idx] || n == nil || n.Kind != yaml.ScalarNode {
+			continue
+		}
+		if l := lost[n.Value]; len(l) > 0 {
+			out[l[0]] = idx
+			lost[n.Value] = l[1:]
+		}
+	}
+	return out
 }
 
 // removeNamed deletes mapping items whose `name` equals name from seq.

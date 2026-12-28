@@ -15,31 +15,24 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"lanflow/internal/i18n"
+	"lanflow/internal/platform/perm"
 )
 
-// errCanceled is returned when the user dismisses the UAC prompt.
-var errCanceled = errors.New("已取消授权")
-
 func install(ctx context.Context, o InstallOptions) error {
-	for _, p := range []struct{ name, path string }{{"权限组件", o.HelperBin}, {"Mihomo 内核", o.CoreBin}, {"数据目录", o.DataDir}} {
+	for _, p := range []struct{ name, path string }{{i18n.T("权限组件"), o.HelperBin}, {i18n.T("Mihomo 内核"), o.CoreBin}, {i18n.T("数据目录"), o.DataDir}} {
 		if p.path == "" || !filepath.IsAbs(p.path) {
-			return fmt.Errorf("%s路径必须是绝对路径: %q", p.name, p.path)
+			return fmt.Errorf(i18n.T("%s路径必须是绝对路径: %q"), p.name, p.path)
 		}
 	}
 	if fi, err := os.Stat(o.HelperBin); err != nil || !fi.Mode().IsRegular() {
-		return fmt.Errorf("找不到权限组件程序: %s", o.HelperBin)
-	}
-	if real, err := filepath.EvalSymlinks(o.CoreBin); err == nil {
-		o.CoreBin = real
+		return fmt.Errorf(i18n.T("找不到权限组件程序: %s"), o.HelperBin)
 	}
 	if fi, err := os.Stat(o.DataDir); err != nil || !fi.IsDir() {
-		return fmt.Errorf("数据目录不可用: %s", o.DataDir)
+		return fmt.Errorf(i18n.T("数据目录不可用: %s"), o.DataDir)
 	}
 	if err := checkDowngrade(ctx, o.HelperBin); err != nil {
-		return err
-	}
-	sid, err := currentUserSID()
-	if err != nil {
 		return err
 	}
 	// The helper is held open against writers from before it is hashed
@@ -50,11 +43,11 @@ func install(ctx context.Context, o InstallOptions) error {
 		return err
 	}
 	defer release()
-	coreSum, err := coreDigest(o.CoreBin, o.CoreSHA256)
+	args, err := coreArgs("install", o)
 	if err != nil {
 		return err
 	}
-	if err := runElevated(ctx, o.HelperBin, []string{"install", "--core", o.CoreBin, "--core-sha256", coreSum, "--data-dir", o.DataDir, "--uid", sid}); err != nil {
+	if err := runElevated(ctx, o.HelperBin, args); err != nil {
 		return err
 	}
 	return waitInstalled(ctx, 10*time.Second)
@@ -73,26 +66,26 @@ func lockVerifiedHelper(bin string) (release func(), err error) {
 	h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil,
 		windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
-		return nil, fmt.Errorf("无法读取权限组件程序: %w", err)
+		return nil, fmt.Errorf(i18n.T("无法读取权限组件程序: %w"), err)
 	}
 	f := os.NewFile(uintptr(h), bin)
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
 		f.Close()
-		return nil, fmt.Errorf("无法检查权限组件程序: %w", err)
+		return nil, fmt.Errorf(i18n.T("无法检查权限组件程序: %w"), err)
 	}
 	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
 		f.Close()
-		return nil, fmt.Errorf("权限组件路径不是普通文件: %s", bin)
+		return nil, fmt.Errorf(i18n.T("权限组件路径不是普通文件: %s"), bin)
 	}
 	if final, err := finalDosPath(h); err == nil && !samePathFold(final, longDosPath(bin)) {
 		f.Close()
-		return nil, fmt.Errorf("权限组件路径经过重解析点: %s", bin)
+		return nil, fmt.Errorf(i18n.T("权限组件路径经过重解析点: %s"), bin)
 	}
 	sum, err := readerSHA256(f)
 	if err != nil {
 		f.Close()
-		return nil, fmt.Errorf("无法读取权限组件程序: %w", err)
+		return nil, fmt.Errorf(i18n.T("无法读取权限组件程序: %w"), err)
 	}
 	if _, err := checkHelperDigest(sum); err != nil {
 		f.Close()
@@ -151,7 +144,7 @@ func uninstall(ctx context.Context) error {
 	if err := runElevated(ctx, bin, []string{"uninstall"}); err != nil {
 		return err
 	}
-	return waitUninstalled(ctx, 5*time.Second)
+	return waitUninstalled(ctx, uninstallWait)
 }
 
 // helperBinary prefers the bundled copy (next to the app or in resources/)
@@ -176,11 +169,19 @@ func helperBinary() (string, error) {
 	if fi, err := os.Stat(installedBin); err == nil && fi.Mode().IsRegular() {
 		return installedBin, nil
 	}
-	return "", errors.New("找不到权限组件程序，无法移除")
+	return "", errors.New(i18n.T("找不到权限组件程序，无法移除"))
 }
 
 func samePathFold(a, b string) bool {
 	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+}
+
+func userID() (string, error) { return currentUserSID() }
+
+// runInstalledHelper runs the installed helper, which only administrators can
+// write, elevated.
+func runInstalledHelper(ctx context.Context, args []string) error {
+	return runElevated(ctx, installedHelperPath(), args)
 }
 
 // currentUserSID returns the SID of the user running the app, which the
@@ -188,7 +189,7 @@ func samePathFold(a, b string) bool {
 func currentUserSID() (string, error) {
 	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
-		return "", fmt.Errorf("无法获取当前用户标识: %w", err)
+		return "", fmt.Errorf(i18n.T("无法获取当前用户标识: %w"), err)
 	}
 	return tu.User.Sid.String(), nil
 }
@@ -224,8 +225,13 @@ var (
 )
 
 // runElevated runs exe with args through the "runas" verb (UAC prompt)
-// and waits for it to exit; a non-zero exit code is an error.
+// and waits for it to exit; a non-zero exit code is an error. The prompt cannot
+// be taken back, nor exe ended from here: when ctx ends it goes on waiting, for
+// the answer and then for exe.
 func runElevated(ctx context.Context, exe string, args []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if cerr := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED|windows.COINIT_DISABLE_OLE1DDE); cerr == nil || errors.Is(cerr, syscall.Errno(1)) {
@@ -251,32 +257,24 @@ func runElevated(ctx context.Context, exe string, args []string) error {
 	r, _, e := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&info)))
 	if r == 0 {
 		if errors.Is(e, windows.ERROR_CANCELLED) {
-			return errCanceled
+			return ErrCanceled
 		}
-		return fmt.Errorf("无法以管理员身份运行权限组件: %v", e)
+		return fmt.Errorf(i18n.T("无法以管理员身份运行权限组件: %v"), e)
 	}
 	if info.hProcess == 0 {
-		return errors.New("无法获取权限组件进程")
+		return errors.New(i18n.T("无法获取权限组件进程"))
 	}
 	defer windows.CloseHandle(info.hProcess)
-	for {
-		ev, err := windows.WaitForSingleObject(info.hProcess, 200)
-		if err != nil {
-			return err
-		}
-		if ev == windows.WAIT_OBJECT_0 {
-			break
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+	perm.Agreed(ctx)
+	if _, err := windows.WaitForSingleObject(info.hProcess, windows.INFINITE); err != nil {
+		return err
 	}
 	var code uint32
 	if err := windows.GetExitCodeProcess(info.hProcess, &code); err != nil {
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("权限组件操作失败（退出码 %d），详情见 %s", code, filepath.Join(programData(), "Lanflow Helper", "install.log"))
+		return commandFailed{fmt.Errorf(i18n.T("权限组件操作失败（退出码 %d），详情见 %s"), code, filepath.Join(programData(), "Lanflow Helper", "install.log"))}
 	}
 	return nil
 }

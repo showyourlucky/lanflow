@@ -6,6 +6,7 @@ package locate
 
 import (
 	"context"
+	"net/http"
 	"time"
 
 	"lanflow/internal/model"
@@ -39,11 +40,31 @@ func (l *Locator) Probe(ctx context.Context, sel SelectFunc, probePort int, node
 	return l.l.probe(ctx, sel, probePort, node)
 }
 
+// Record is the second half of Probe, for a caller that took the trace
+// itself (Trace): it looks tr.IP up, caches the result for node as
+// measured at measuredAt, with rtt, how long the trace took (Analyze
+// checks it against the distance), and returns it. An error means only
+// that the cache file was not written: the returned info is valid all the
+// same. Its places are filled in from one another (Exit.Place from the
+// trace, Place from the database), so do not compare them as evidence.
+func (l *Locator) Record(node string, tr TraceResult, measuredAt time.Time, rtt time.Duration) (model.ExitInfo, error) {
+	return l.l.record(node, tr, measuredAt, rtt)
+}
+
 // Direct fetches TraceURL over the physical interface (netx.PhysicalDirect,
 // so a TUN cannot capture it) and returns the user's public endpoint with
 // BoundIface set. It fails, never falling back to an unbound request, when
 // there is no physical interface or the socket cannot be bound.
 func (l *Locator) Direct(ctx context.Context) (model.EndpointInfo, error) { return l.l.direct(ctx) }
+
+// MeasurePastVPN has Direct measure over the clients of client, on a phone,
+// where no socket can be bound to an interface; the endpoint then has PastVPN
+// set. client fails while the VPN takes the app's requests. It is asked again
+// after the request, whose result is dropped when it fails then. Call it
+// before the first Direct.
+func (l *Locator) MeasurePastVPN(client func(ctx context.Context, timeout time.Duration) (*http.Client, error)) {
+	l.l.pastVPN = client
+}
 
 // Reset forgets every cached probe (memory and file). Results are cached by
 // node name: after a subscription update the same name may be a different

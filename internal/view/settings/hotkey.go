@@ -1,10 +1,14 @@
 package settings
 
 import (
+	"slices"
+
 	"github.com/egoist/mygo/ui"
 
 	"lanflow/internal/i18n"
 	"lanflow/internal/model"
+	"lanflow/internal/platform/perm"
+	"lanflow/internal/view/env"
 	"lanflow/internal/view/hotkey"
 )
 
@@ -19,11 +23,12 @@ import (
 // shortcutRows draws the rows inside the 常规 section: the actions that
 // have keys (and those shown earlier in this session, so a cleared row
 // stays), then a row whose select adds another action to the list.
-func (p *Page) shortcutRows(c *ui.Context, t *ui.Theme, s model.Settings) {
+func (p *Page) shortcutRows(c *ui.Context, s model.Settings) {
 	e := p.e
 	if p.f2.hotkeyShown == nil {
 		p.f2.hotkeyShown = map[string]bool{}
 	}
+	p.waylandShortcutsRow(c, s)
 	var hidden []string
 	for _, action := range model.ShortcutActions {
 		action := action
@@ -37,64 +42,55 @@ func (p *Page) shortcutRows(c *ui.Context, t *ui.Theme, s model.Settings) {
 		}
 		desc := hotkey.ActionDesc(action)
 		if acc == "" && action == model.ShortcutSystemProxy {
-			desc = i18n.T("已关闭；点击右侧并按下组合键来设置")
+			desc = i18n.T("点击右侧后按下组合键")
 		}
 		e.Kit.Row(c, hotkey.ActionName(action), desc, func() {
-			ui.Column(c).Gap(4).AlignItems(ui.End).Children(func() {
+			msg := p.f2.hotkeyErrs[action]
+			fieldColumn(c, &msg, func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					if action == model.ShortcutSystemProxy && acc != hotkey.Default {
-						ui.Button(c, i18n.T("恢复默认")).Disabled(p.saving).OnClick(func() { p.setShortcut(s, action, hotkey.Default) })
+						env.Button(c, env.Btn{Kind: env.Secondary, OnCard: true, Label: i18n.T("恢复默认"), Disabled: p.saving, OnClick: func() { p.setShortcut(s, action, hotkey.Default) }})
 					}
 					if acc != "" {
-						ui.Button(c, i18n.T("清除")).Disabled(p.saving).OnClick(func() { p.setShortcut(s, action, "") })
+						env.Button(c, env.Btn{Kind: env.Secondary, OnCard: true, Label: i18n.T("清除"), Disabled: p.saving, OnClick: func() { p.setShortcut(s, action, "") }})
 					}
-					p.hotkeyRecorder(c, t, s, action)
+					p.hotkeyRecorder(c, s, action)
 				})
-				if msg := p.f2.hotkeyErrs[action]; msg != "" {
-					ui.Text(c, msg).FontSize(11).TextColor(t.Danger).MaxWidth(360).TextAlign(ui.End)
-				}
 			})
 		})
 	}
 	if len(hidden) == 0 {
 		return
 	}
-	e.Kit.Row(c, i18n.T("添加快捷键"), i18n.T("为其他动作设置组合键"), func() {
-		opts := []string{i18n.T("选择动作…")}
-		for _, a := range hidden {
-			opts = append(opts, hotkey.ActionName(a))
+	e.Kit.Row(c, i18n.T("添加快捷键"), "", func() {
+		opts := make([]string, len(hidden))
+		for i, a := range hidden {
+			opts[i] = hotkey.ActionName(a)
 		}
-		v := opts[0]
-		if ui.Select(c.Key("hotkey-add"), &v, opts).Label(i18n.T("添加快捷键")).Changed() {
-			for i, a := range hidden {
-				if opts[i+1] == v {
-					p.f2.hotkeyShown[a] = true
-				}
-			}
-		}
+		selectOf(c, "hotkey-add", i18n.T("添加快捷键"), i18n.T("选择动作…"), opts, func(v string) {
+			p.f2.hotkeyShown[hidden[slices.Index(opts, v)]] = true
+		})
 	})
 }
 
 // hotkeyRecorder draws the field that shows the shortcut and records a
 // new one while focused: Backspace or Delete clears it, Tab moves on.
-func (p *Page) hotkeyRecorder(c *ui.Context, t *ui.Theme, s model.Settings, action string) {
-	e := p.e
+func (p *Page) hotkeyRecorder(c *ui.Context, s model.Settings, action string) {
+	e, k, z := p.e, env.Tokens(c), env.Sizes(c)
 	acc := s.ShortcutOf(action)
-	box := ui.Row(c.Key("hotkey-"+action)).Focusable().Role(ui.RoleButton).Label(hotkey.ActionName(action)).
-		MinWidth(132).MinHeight(28).PaddingX(10).Radius(6).AlignItems(ui.Center).Justify(ui.Center).
-		Background(t.Surface).Border(1, t.Border).Cursor(ui.CursorPointer)
+	box := ui.Row(c.Key("hotkey-" + action)).Focusable().Role(ui.RoleButton).Label(hotkey.ActionName(action)).
+		MinWidth(132).MinHeight(z.Control).PaddingX(12).Radius(z.FieldRadius).AlignItems(ui.Center).Justify(ui.Center).
+		Background(k.Track).Cursor(ui.CursorPointer)
+	env.FieldRing(c, box, p.f2.hotkeyErrs[action] != "")
 	focused := box.Focused()
-	if focused {
-		box.Border(1, t.Accent)
-	}
 	box.Children(func() {
 		switch {
 		case focused:
-			ui.Text(c, i18n.T("按下组合键…")).FontSize(12).TextColor(t.TextMuted).SingleLine()
+			env.Text(c, env.TextBody, i18n.T("按下组合键…")).TextColor(k.Muted).SingleLine()
 		case acc == "":
-			ui.Text(c, i18n.T("未设置")).FontSize(12).TextColor(t.TextMuted).SingleLine()
+			env.Text(c, env.TextBody, i18n.T("未设置")).TextColor(k.Muted).SingleLine()
 		default:
-			ui.Text(c, hotkey.Display(acc, e.Mac)).FontSize(13).FontFeatures("tnum").SingleLine()
+			env.Num(c, env.TextBody, hotkey.Display(acc, e.Mac)).SingleLine()
 		}
 	})
 	box.HandleInput(func(ev ui.InputEvent) bool {
@@ -153,27 +149,45 @@ func (p *Page) setShortcut(s model.Settings, action, acc string) {
 			return
 		}
 	}
-	var err error
-	if action == model.ShortcutSystemProxy && p.e.SetGlobalShortcut != nil {
-		err = p.e.SetGlobalShortcut(acc)
-	} else if action != model.ShortcutSystemProxy {
-		err = hotkey.Register(action, acc)
-	}
-	if err != nil {
+	if err := p.registerShortcut(action, acc); err != nil {
 		p.setHotkeyErr(action, err.Error())
 		return
 	}
 	p.setHotkeyErr(action, "")
-	s = s.WithShortcut(action, acc)
-	msg := i18n.Tf("「%s」的快捷键已关闭", hotkey.ActionName(action))
-	if acc != "" {
-		msg = i18n.Tf("「%s」的快捷键已改为 %s", hotkey.ActionName(action), hotkey.Display(acc, p.e.Mac))
+	p.save(s.WithShortcut(action, acc), "", nil)
+}
+
+// shortcutWaits reports whether the shortcut of action in s is one a Wayland
+// desktop has not confirmed: it is bound at a click only.
+func (p *Page) shortcutWaits(s model.Settings, confirmed map[string]string, action string) bool {
+	acc := s.ShortcutOf(action)
+	return acc != "" && confirmed[action] != acc
+}
+
+// waylandShortcutsRow says, on a Wayland desktop, that it asks about the
+// shortcuts while some wait for that, or that it bound none.
+func (p *Page) waylandShortcutsRow(c *ui.Context, s model.Settings) {
+	if !perm.Wayland() {
+		return
 	}
-	if action == model.ShortcutSystemProxy { // the wording the feature started with
-		msg = i18n.T("全局快捷键已关闭")
-		if acc != "" {
-			msg = i18n.Tf("全局快捷键已改为 %s", hotkey.Display(acc, p.e.Mac))
-		}
+	confirmed := p.e.API.UIState().ShortcutsConfirmed
+	if !slices.ContainsFunc(model.ShortcutActions, func(a string) bool { return p.shortcutWaits(s, confirmed, a) }) {
+		return
 	}
-	p.save(s, msg, nil)
+	n := p.e.PermissionNote(env.PermissionUse{ID: perm.Shortcuts})
+	if !n.Missing && !n.Waiting {
+		n = env.PermissionNote{Text: i18n.T("桌面会让你确认这个快捷键。"), Button: i18n.T("启用"), OnTap: func() { p.e.AskPermission(perm.Shortcuts) }}
+	}
+	p.e.PermissionRow(c, i18n.T("启用快捷键"), n, nil)
+}
+
+// registerShortcut binds acc to action with the system.
+func (p *Page) registerShortcut(action, acc string) error {
+	if action != model.ShortcutSystemProxy {
+		return hotkey.Register(action, acc)
+	}
+	if p.e.SetGlobalShortcut != nil {
+		return p.e.SetGlobalShortcut(acc)
+	}
+	return nil
 }

@@ -33,11 +33,13 @@ var methodLevels = map[string]Level{
 	"ConfigDir":              LevelRead,
 	"LogDir":                 LevelRead,
 	"OnChange":               LevelRead, // served as subscribe
+	"RetryNotice":            LevelUI,   // a button of the window's notifications
 
 	// ---- core & switches ----
 	"StartCore":          LevelWrite,
 	"StopCore":           LevelWrite,
 	"RestartCore":        LevelWrite,
+	"CancelStart":        LevelWrite,
 	"SetSystemProxy":     LevelWrite,
 	"SetTUN":             LevelWrite,
 	"TUNHelperInstalled": LevelRead,
@@ -47,17 +49,19 @@ var methodLevels = map[string]Level{
 	"ResolveRecovery":    LevelUI,
 
 	// ---- proxies ----
-	"SelectProxy":         LevelWrite,
-	"UnfixProxy":          LevelWrite,
-	"TestGroupDelay":      LevelRead,
-	"TestProxyDelay":      LevelRead,
-	"TestAllDelays":       LevelRead,
-	"SetMainGroup":        LevelWrite,
-	"ProxyProviders":      LevelRead,
+	"SelectProxy":             LevelWrite,
+	"UnfixProxy":              LevelWrite,
+	"TestGroupDelay":          LevelRead,
+	"TestProxyDelay":          LevelRead,
+	"TestAllDelays":           LevelRead,
+	"CancelDelayTests":        LevelRead,
+	"SuggestPort":             LevelRead,
+	"SetMainGroup":            LevelWrite,
+	"ProxyProviders":          LevelRead,
 	"UpdateProxyProvider":     LevelWrite,
 	"UpdateAllProxyProviders": LevelWrite,
-	"HealthCheckProvider": LevelRead,
-	"IconData":            LevelRead,
+	"HealthCheckProvider":     LevelRead,
+	"IconData":                LevelRead,
 
 	// ---- UI state ----
 	"UIState":       LevelUI,
@@ -101,17 +105,19 @@ var methodLevels = map[string]Level{
 	"ResetTrafficStats":  LevelDanger,
 
 	// ---- rules ----
-	"SaveCustomRule":     LevelWrite,
-	"DeleteCustomRule":   LevelWrite,
-	"MoveCustomRule":     LevelWrite,
-	"SetRuleDisabled":    LevelWrite,
-	"TestRule":           LevelRead,
+	"RefreshRules":           LevelRead,
+	"SaveCustomRule":         LevelWrite,
+	"DeleteCustomRule":       LevelWrite,
+	"MoveCustomRule":         LevelWrite,
+	"SetRuleDisabled":        LevelWrite,
+	"TestRule":               LevelRead,
 	"UpdateRuleProvider":     LevelWrite,
 	"UpdateAllRuleProviders": LevelWrite,
 
 	// ---- exits & network ----
 	"ProbeExits":       LevelRead,
 	"RefreshNetwork":   LevelRead,
+	"CurrentWiFi":      LevelUI, // where the user is; a click in the window
 	"TestSites":        LevelRead,
 	"DNSQuery":         LevelRead,
 	"FlushDNSCache":    LevelWrite,
@@ -123,11 +129,17 @@ var methodLevels = map[string]Level{
 	"RunLeakCheckWith": LevelRead,
 
 	// ---- 检测 page ----
-	"Probe":        LevelRead,
-	"ProbeRegions": LevelRead,
-	"ProbeIP":      LevelRead,
-	"ProbeUnlock":  LevelRead,
-	"ProbeRegion":  LevelRead,
+	"Probe":             LevelRead,
+	"ProbeIP":           LevelRead,
+	"ProbeUnlock":       LevelRead,
+	"ProbeAll":          LevelUI,
+	"StopProbe":         LevelUI,
+	"ProbeStability":    LevelUI,
+	"ProbeReach":        LevelUI,
+	"ProbeLists":        LevelUI,
+	"UpdateProbeLists":  LevelUI,
+	"ProbeHistory":      LevelUI,
+	"ClearProbeHistory": LevelUI,
 
 	// ---- settings ----
 	"EffectiveDNS":     LevelRead,
@@ -165,6 +177,7 @@ var methodLevels = map[string]Level{
 
 	// ---- configuration sync ----
 	"ConfigSyncStatus":      LevelRead,
+	"LookForICloud":         LevelUI,
 	"SetConfigSync":         LevelDanger, // writes outside the data directory
 	"SetConfigSyncAuto":     LevelDanger, // changes sync mode
 	"SyncConfigNow":         LevelDanger, // reads or writes outside the data directory
@@ -199,10 +212,10 @@ var methodLevels = map[string]Level{
 	"TestMirrors": LevelRead,
 
 	// ---- WebDAV backup ----
-	"WebDAVInfo":                  LevelRead,
-	"SetWebDAVPassword":           LevelDanger,
-	"SetWebDAVBackupPassphrase":   LevelUI,
-	"HasWebDAVBackupPassphrase":   LevelRead,
+	"WebDAVInfo":                LevelRead,
+	"SetWebDAVPassword":         LevelDanger,
+	"SetWebDAVBackupPassphrase": LevelUI,
+	"HasWebDAVBackupPassphrase": LevelRead,
 	// Testing and listing sign in with the stored password and confirm
 	// the server for automatic backups (webdavClient): to a server that
 	// arrived through sync or an import they would send the password.
@@ -261,6 +274,28 @@ var methodLevels = map[string]Level{
 	"AppIcon":                    LevelRead,
 	"AndroidBatteryStatus":       LevelRead,
 	"RequestBatteryUnrestricted": LevelUI,
+
+	// ---- 消息: about the user, in the user's words ----
+	"Messages":        LevelUI,
+	"ReadMessages":    LevelUI,
+	"IgnoreMessage":   LevelUI,
+	"ClearMessages":   LevelUI,
+	"RestoreMessages": LevelUI,
+	"KeepMessage":     LevelUI,
+
+	// ---- the system's permissions ----
+	// Only a click in the window makes the system prompt.
+	"Permissions":            LevelRead,
+	"NotificationPermission": LevelRead,
+	"AndroidChannelsOff":     LevelRead,
+	"RecheckPermissions":     LevelUI,
+	"RequestPermissions":     LevelUI,
+	"RunPermissionOp":        LevelUI,
+	"SwitchCore":             LevelUI,
+	"CancelPermission":       LevelUI,
+	"OpenPermissionSettings": LevelUI,
+	"Unreadable":             LevelRead, // names, no secrets
+	"NewLocalKey":            LevelUI,
 
 	"Shutdown": LevelDanger,
 }

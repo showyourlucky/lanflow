@@ -30,6 +30,9 @@ func (s *Service) AggregateSpec(id string) (model.AggregateSpec, error) {
 		return model.AggregateSpec{}, errors.New(i18n.T("这不是聚合订阅。"))
 	}
 	spec, ok := s.d.store.AggregateSpec(id)
+	if !ok && s.aggregateLocked(id) {
+		return model.AggregateSpec{}, s.aggregateError()
+	}
 	if !ok {
 		return model.AggregateSpec{}, errors.New(i18n.T("聚合订阅的设置丢失了，请重新添加来源。"))
 	}
@@ -40,7 +43,7 @@ func (s *Service) AggregateSpec(id string) (model.AggregateSpec, error) {
 // saving anything; sub supplies the download options (User-Agent, via
 // proxy, timeout) and, for an existing subscription, its ID.
 func (s *Service) PreviewAggregate(sub model.Subscription, spec model.AggregateSpec) (model.AggregatePreview, error) {
-	spec = withSourceIDs(spec)
+	spec = s.settleAggregateLang(sub.ID, withSourceIDs(spec))
 	if err := profile.ValidateAggregateSpec(spec, i18n.Tf); err != nil {
 		return model.AggregatePreview{}, err
 	}
@@ -65,7 +68,7 @@ func (s *Service) SaveAggregate(in model.Subscription, spec model.AggregateSpec,
 	if in.TimeoutSec < 0 || time.Duration(in.TimeoutSec)*time.Second > maxSubTimeout {
 		return sub, fmt.Errorf(i18n.T("下载超时须为 1–%d 秒之间的数字。"), int(maxSubTimeout/time.Second))
 	}
-	spec = withSourceIDs(spec)
+	spec = s.settleAggregateLang(in.ID, withSourceIDs(spec))
 	if err := profile.ValidateAggregateSpec(spec, i18n.Tf); err != nil {
 		return sub, err
 	}
@@ -77,6 +80,12 @@ func (s *Service) SaveAggregate(in model.Subscription, spec model.AggregateSpec,
 		if old.Source != model.SourceAggregate {
 			return sub, errors.New(i18n.T("这不是聚合订阅。"))
 		}
+		if s.aggregateLocked(in.ID) {
+			return sub, s.aggregateError() // the store would refuse it as well
+		}
+	}
+	if err := s.needKey(); err != nil {
+		return sub, err
 	}
 	pv, data, err := profile.BuildAggregate(spec, s.gatherAggregate(in, spec), i18n.Tf)
 	if err != nil {
@@ -123,6 +132,8 @@ func (s *Service) SaveAggregate(in model.Subscription, spec model.AggregateSpec,
 		}
 	}
 	oldSpec, hadSpec := s.d.store.AggregateSpec(id)
+	was, _ := s.d.store.Get(id)
+	oldData, derr := s.d.store.Content(id)
 	if err := s.d.store.SetAggregateSpec(id, spec); err != nil {
 		p.discard()
 		return sub, fmt.Errorf(i18n.T("保存订阅失败：%v"), err)
@@ -148,6 +159,15 @@ func (s *Service) SaveAggregate(in model.Subscription, spec model.AggregateSpec,
 	} else {
 		err = s.reloadLocked()
 	}
+	if takenBack(err) && hadSpec && derr == nil { // or the next change would start the VPN again
+		uerr := errors.Join(s.d.store.SetAggregateSpec(id, oldSpec), s.d.store.SetContent(id, oldData))
+		sub, merr := s.mergeSub(id, func(cur *model.Subscription) { *cur = was })
+		if uerr = errors.Join(uerr, merr); uerr != nil {
+			s.alog.Warnf("take the change of the aggregate subscription back: %v", uerr)
+		}
+		s.refreshStore(TopicSubs)
+		return sub, err
+	}
 	return sub, err
 }
 
@@ -170,6 +190,7 @@ func (s *Service) SaveAggregateTemplate(t model.AggregateTemplate) (out model.Ag
 	}
 	spec := profile.UpgradeAggregateSpec(t.Spec).Clone()
 	spec.Sources, spec.Hidden, spec.NodeOrder, spec.Template = nil, nil, nil, ""
+	spec = profile.SettleAggregateLang(spec, &spec)
 	check := spec
 	check.Sources = []model.AggregateSource{{ID: "t", Kind: model.AggSourceLinks, Links: "ss://x"}}
 	if err := profile.ValidateAggregateSpec(check, i18n.Tf); err != nil {
@@ -235,9 +256,10 @@ func (s *Service) buildAggregate(sub model.Subscription) ([]byte, model.Aggregat
 	if !ok {
 		return nil, model.AggregatePreview{}, errors.New(i18n.T("聚合订阅的设置丢失了，请重新添加来源。"))
 	}
-	pv, data, err := profile.BuildAggregate(spec, s.gatherAggregate(sub, spec), i18n.Tf)
+	inputs := s.gatherAggregate(sub, spec)
+	pv, data, err := profile.BuildAggregate(spec, inputs, i18n.Tf)
 	if err != nil {
-		return nil, pv, err
+		return nil, pv, withSource(err, inputs)
 	}
 	return data, pv, nil
 }
@@ -256,6 +278,7 @@ func applyAggregateReport(sub *model.Subscription, pv model.AggregatePreview, no
 	}
 	sub.UpdatedAt = now
 	sub.LastError = aggregateProblems(pv)
+	sub.SourceProblems = sub.LastError != ""
 }
 
 // aggregateProblems describes the sources that failed in a build that
@@ -264,13 +287,13 @@ func aggregateProblems(pv model.AggregatePreview) string {
 	var failed []string
 	for _, r := range pv.Sources {
 		if r.Error != "" {
-			failed = append(failed, r.Error)
+			failed = append(failed, noStop(r.Error))
 		}
 	}
 	if len(failed) == 0 {
 		return ""
 	}
-	return fmt.Sprintf(i18n.T("已更新，但有 %d 个来源失败：%s"), len(failed), strings.Join(failed, i18n.T("；")))
+	return fmt.Sprintf(i18n.T("已更新，但有 %d 个来源没有并入：%s"), len(failed), strings.Join(failed, i18n.T("；")))
 }
 
 // gatherAggregate collects the content of the enabled sources of spec,
@@ -321,7 +344,11 @@ func (s *Service) gatherAggregate(sub model.Subscription, spec model.AggregateSp
 				defer cancel()
 				f, err := s.d.prof.FetchRaw(ctx, s.fetchClient(sub.ViaProxy, timeout), rawURL, sub.UserAgent)
 				if err != nil {
-					in.Err = err // already says 下载失败 / 订阅链接无效
+					if lan := s.localNetwork(err, rawURL, sub.ViaProxy && s.running()); lan != err {
+						in.Err = lan
+						return
+					}
+					in.Err = s.timeoutAdvice(err, sub.ViaProxy) // already says 下载失败 / 订阅链接无效
 					return
 				}
 				in.Data, in.Fetched = f.Data, f
@@ -329,7 +356,24 @@ func (s *Service) gatherAggregate(sub model.Subscription, spec model.AggregateSp
 		}
 	}
 	wg.Wait()
+	for _, in := range out { // one that is left out is told without its original text
+		if raw := originalText(in.Err); raw != "" {
+			s.alog.Warnf("source %q of an aggregate subscription: %v (%s)", in.Source.Name, in.Err, raw)
+		}
+	}
 	return out
+}
+
+// settleAggregateLang gives spec the language of the aggregate subscription
+// id, or of a new one when id is empty (profile.SettleAggregateLang).
+func (s *Service) settleAggregateLang(id string, spec model.AggregateSpec) model.AggregateSpec {
+	if id == "" {
+		return profile.SettleAggregateLang(spec, nil)
+	}
+	if stored, ok := s.d.store.AggregateSpec(id); ok {
+		return profile.SettleAggregateLang(spec, &stored)
+	}
+	return spec
 }
 
 // withSourceIDs gives every source without an ID one.
