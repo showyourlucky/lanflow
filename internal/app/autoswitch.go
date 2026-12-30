@@ -687,9 +687,32 @@ func (s *Service) autoRankLocked(node string, now time.Time, maxDelay int) int {
 	return maxDelay + 1
 }
 
+// isManualAutoDeprioritizedLocked 判断节点在指定自动切换组中是否已被手动降权；调用方持有 mu。
+func (s *Service) isManualAutoDeprioritizedLocked(group, node string) bool {
+	if node == "" {
+		return false
+	}
+	_, ok := s.manualAutoDeprioritized[group][node]
+	return ok
+}
+
+// isManualAutoDeprioritized 线程安全地检查节点在指定自动切换组中是否已被手动降权。
+func (s *Service) isManualAutoDeprioritized(group, node string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.isManualAutoDeprioritizedLocked(group, node)
+}
+
+// manualAutoDeprioritizedVersion 返回指定分组当前的手动降权变更版本号。
+func (s *Service) manualAutoDeprioritizedVersion(group string) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.manualAutoDeprioritizedVer[group]
+}
+
 // autoCandidateRankLocked 将用户手动降权的节点排到自动候选末尾；调用方持有 mu。
 func (s *Service) autoCandidateRankLocked(group, node string, now time.Time, maxDelay int) int {
-	if _, ok := s.manualAutoDeprioritized[group][node]; ok {
+	if s.isManualAutoDeprioritizedLocked(group, node) {
 		return maxDelay + 5
 	}
 	return s.autoRankLocked(node, now, maxDelay)

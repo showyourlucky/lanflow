@@ -265,11 +265,11 @@ func (p *Page) nodeMenu(c *ui.Context, m *ui.Menu, v *groupView, it nodeItem, px
 	if !it.builtin && !it.isGroup && slices.Contains(p.e.API.Settings().AutoSwitch.Groups, v.Name) {
 		group, node := v.Name, it.name
 		if it.deprioritized {
-			if env.Item(m, i18n.T("取消降权")).Chosen() {
-				p.e.Run(func() error { return p.e.API.ClearAutoSwitchNodeDeprioritized(group, node) }, i18n.T("已取消降权"))
+			if env.Item(m, i18n.T("取消自动切换降权")).Chosen() {
+				p.e.Run(func() error { return p.e.API.ClearAutoSwitchNodeDeprioritized(group, node) }, i18n.T("已取消自动切换降权"))
 			}
-		} else if env.Item(m, i18n.T("降权至重启")).Chosen() {
-			p.e.Run(func() error { return p.e.API.SetAutoSwitchNodeDeprioritized(group, node) }, i18n.T("已降权至重启"))
+		} else if env.Item(m, i18n.T("自动切换降权至重启")).Chosen() {
+			p.e.Run(func() error { return p.e.API.SetAutoSwitchNodeDeprioritized(group, node) }, i18n.T("自动切换已降权至重启"))
 		}
 	}
 	pin := i18n.T("收藏置顶")
@@ -518,7 +518,7 @@ func deprioritizedTag(c *ui.Context, it nodeItem) {
 	if !it.deprioritized {
 		return
 	}
-	env.Tag(c, i18n.T("已降权"), "gray").Label(i18n.T("已降权至重启")).IgnoreInput(true)
+	env.Tag(c, i18n.T("已降权"), "gray").Label(i18n.T("自动切换已降权（重启后恢复）")).IgnoreInput(true)
 }
 
 // nodeRowHeight is the height of a row of the list.

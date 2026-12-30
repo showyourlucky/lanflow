@@ -72,7 +72,8 @@ type Service struct {
 	autoDownloading         map[string]uint64              // 按实际探测节点登记在飞下载轮次序号，防止多分组并发重复下载同一节点。
 	autoDownloadSeq         uint64                         // 单调递增的非零下载令牌序号，彻底消除零大小指针碰撞（由 mu 保护）。
 	autoFaults              map[string]time.Time           // 仅记录当前节点被主动确认异常的时间，跨组共享。
-	manualAutoDeprioritized map[string]map[string]struct{} // 用户手动降权的节点，仅保存在进程内，进程重启后清空。
+	manualAutoDeprioritized    map[string]map[string]struct{} // 用户手动降权的节点，仅保存在进程内，进程重启后清空。
+	manualAutoDeprioritizedVer map[string]uint64              // 按分组记录手动降权实际增删版本号，用于探测期间状态变化时失效复核（由 mu 保护）。
 	autoHistorySince        time.Time                      // 网络或配置变化后，不再采用核心保留的旧延迟。
 	autoEpoch               uint64                         // 重置后旧下载结果不得写回新一轮缓存。
 	proxyRefreshSeq         uint64                         // 代理快照刷新发起序号，供取消固定回填区分先后（由 mu 保护）。

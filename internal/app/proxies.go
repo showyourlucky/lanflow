@@ -801,7 +801,14 @@ func (s *Service) SetAutoSwitchNodeDeprioritized(group, name string) error {
 	if s.manualAutoDeprioritized[group] == nil {
 		s.manualAutoDeprioritized[group] = map[string]struct{}{}
 	}
-	s.manualAutoDeprioritized[group][name] = struct{}{}
+	// 仅在降权集合实际新增成员时递增分组版本号，避免重复操作无谓触发在途任务重算。
+	if _, exists := s.manualAutoDeprioritized[group][name]; !exists {
+		s.manualAutoDeprioritized[group][name] = struct{}{}
+		if s.manualAutoDeprioritizedVer == nil {
+			s.manualAutoDeprioritizedVer = map[string]uint64{}
+		}
+		s.manualAutoDeprioritizedVer[group]++
+	}
 	s.mu.Unlock()
 	// 通知本地与远端界面刷新快照，立即显示节点降权标记。
 	s.em.emit(TopicProxies)
@@ -816,9 +823,15 @@ func (s *Service) ClearAutoSwitchNodeDeprioritized(group, name string) error {
 		return errors.New(i18n.T("该节点不属于已启用自动切换的代理组"))
 	}
 	if groupSet := s.manualAutoDeprioritized[group]; groupSet != nil {
-		delete(groupSet, name)
-		if len(groupSet) == 0 {
-			delete(s.manualAutoDeprioritized, group)
+		if _, exists := groupSet[name]; exists {
+			delete(groupSet, name)
+			if len(groupSet) == 0 {
+				delete(s.manualAutoDeprioritized, group)
+			}
+			if s.manualAutoDeprioritizedVer == nil {
+				s.manualAutoDeprioritizedVer = map[string]uint64{}
+			}
+			s.manualAutoDeprioritizedVer[group]++
 		}
 	}
 	s.mu.Unlock()

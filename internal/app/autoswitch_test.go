@@ -4992,3 +4992,901 @@ func TestAutoSwitchDegradedSwitchClearsTargetFailureCooling(t *testing.T) {
 		t.Fatalf("当前节点「东京 03」可达时应保留当前节点，实际：%+v", res)
 	}
 }
+
+// 守门：固定节点不可用回退到已手动降权节点时，优先切到健康未降权候选；
+// 仅在所有未降权候选均不可用时才兜底固定健康的已降权回退节点。
+func TestAutoSwitchFixedFallbackAvoidsDeprioritizedNode(t *testing.T) {
+	t.Run("存在健康未降权候选时不得直接固定已降权回退节点", func(t *testing.T) {
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, _ *http.Request) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			if node == "香港 01" {
+				autoFailConnection(w)
+				return
+			}
+			w.WriteHeader(204)
+		})
+		if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "东京 03"); err != nil {
+			t.Fatal(err)
+		}
+		// 模拟固定节点「香港 01」不可用，内核回退到已降权的「东京 03」。
+		h.ctrl.mu.Lock()
+		g := h.ctrl.proxies["自动选择"]
+		g.Fixed = "香港 01"
+		g.Now = "东京 03"
+		h.ctrl.proxies["自动选择"] = g
+		h.ctrl.mu.Unlock()
+		h.s.refreshProxies()
+
+		h.s.mu.Lock()
+		h.s.state.settings.DisconnectOnSwitch = false
+		h.s.state.conns = []model.Connection{
+			{ID: "conn-fallback-healthy", Chains: []string{"自动选择", "东京 03"}},
+		}
+		r.node = "东京 03"
+		r.probeNode = "东京 03"
+		r.busy = true
+		h.s.mu.Unlock()
+
+		_, retrySoon, stale, switched := h.s.autoHandleFixedFallback(
+			context.Background(),
+			"自动选择",
+			"东京 03",
+			"东京 03",
+			r,
+			cfg,
+			autoCheckDispatch{probeNode: "东京 03", fixedFallback: "香港 01"},
+		)
+		if retrySoon || stale || !switched {
+			t.Fatalf("应切至健康未降权候选：retrySoon=%v stale=%v switched=%v", retrySoon, stale, switched)
+		}
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"]
+		closedIDs := append([]string(nil), h.ctrl.closedIDs...)
+		h.ctrl.mu.Unlock()
+		if got.Now != "美国 05" || got.Fixed != "美国 05" {
+			t.Fatalf("存在健康未降权节点时应切换至「美国 05」而非固定已降权的「东京 03」，实际：%+v", got)
+		}
+		if len(closedIDs) != 0 {
+			t.Fatalf("仅因优先级从健康回退节点切至未降权候选且全局断连关闭时不得断开回退节点存量连接，实际关闭：%v", closedIDs)
+		}
+		h.s.mu.RLock()
+		_, faultFixed := h.s.autoFaults["香港 01"]
+		h.s.mu.RUnlock()
+		if !faultFixed {
+			t.Fatal("已失效的原固定节点「香港 01」应记入故障降权")
+		}
+	})
+
+	t.Run("未降权候选与已降权回退节点均失败时由另一已降权候选接管并清理故障连接", func(t *testing.T) {
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, _ *http.Request) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			if node == "香港 01" || node == "东京 03" || node == "美国 05" {
+				autoFailConnection(w)
+				return
+			}
+			w.WriteHeader(204)
+		})
+		// 追加第四个成员「新加坡 06」作为另一个已降权候选。
+		h.ctrl.mu.Lock()
+		g := h.ctrl.proxies["自动选择"]
+		g.All = append(g.All, "新加坡 06")
+		g.Fixed = "香港 01"
+		g.Now = "东京 03"
+		h.ctrl.proxies["自动选择"] = g
+		h.ctrl.proxies["新加坡 06"] = controller.Proxy{Name: "新加坡 06", Type: "Shadowsocks"}
+		pg := h.ctrl.proxies[probeGroup]
+		pg.All = append(pg.All, "新加坡 06")
+		h.ctrl.proxies[probeGroup] = pg
+		h.ctrl.mu.Unlock()
+		h.s.refreshProxies()
+
+		if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "东京 03"); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "新加坡 06"); err != nil {
+			t.Fatal(err)
+		}
+		h.s.mu.Lock()
+		h.s.state.settings.DisconnectOnSwitch = false
+		h.s.state.conns = []model.Connection{
+			{ID: "conn-fallback-broken", Chains: []string{"自动选择", "东京 03"}},
+		}
+		r.node = "东京 03"
+		r.probeNode = "东京 03"
+		r.busy = true
+		h.s.mu.Unlock()
+
+		_, retrySoon, stale, switched := h.s.autoHandleFixedFallback(
+			context.Background(),
+			"自动选择",
+			"东京 03",
+			"东京 03",
+			r,
+			cfg,
+			autoCheckDispatch{probeNode: "东京 03", fixedFallback: "香港 01"},
+		)
+		if retrySoon || stale || !switched {
+			t.Fatalf("应由另一健康已降权候选「新加坡 06」接管：retrySoon=%v stale=%v switched=%v", retrySoon, stale, switched)
+		}
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"]
+		closedIDs := append([]string(nil), h.ctrl.closedIDs...)
+		h.ctrl.mu.Unlock()
+		if got.Now != "新加坡 06" || got.Fixed != "新加坡 06" {
+			t.Fatalf("期望切向「新加坡 06」，实际：%+v", got)
+		}
+		if !slices.Contains(closedIDs, "conn-fallback-broken") {
+			t.Fatalf("回退节点确认故障后切离应关闭其旧连接，实际关闭：%v", closedIDs)
+		}
+		h.s.mu.RLock()
+		_, faultFallback := h.s.autoFaults["东京 03"]
+		h.s.mu.RUnlock()
+		if !faultFallback {
+			t.Fatal("已确认故障的回退节点「东京 03」应写入 autoFaults")
+		}
+	})
+
+	t.Run("固定回退所有候选均失败时保留当前节点并补发回退失败提醒", func(t *testing.T) {
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, _ *http.Request) {
+			autoFailConnection(w)
+		})
+		if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "东京 03"); err != nil {
+			t.Fatal(err)
+		}
+		h.ctrl.mu.Lock()
+		g := h.ctrl.proxies["自动选择"]
+		g.Fixed = "香港 01"
+		g.Now = "东京 03"
+		h.ctrl.proxies["自动选择"] = g
+		h.ctrl.mu.Unlock()
+		h.s.refreshProxies()
+		h.s.TakeNotices()
+
+		h.s.mu.Lock()
+		r.node = "东京 03"
+		r.probeNode = "东京 03"
+		r.busy = true
+		h.s.mu.Unlock()
+
+		status, retrySoon, stale, switched := h.s.autoHandleFixedFallback(
+			context.Background(),
+			"自动选择",
+			"东京 03",
+			"东京 03",
+			r,
+			cfg,
+			autoCheckDispatch{probeNode: "东京 03", fixedFallback: "香港 01"},
+		)
+		if retrySoon || stale || switched {
+			t.Fatalf("全部失败时不得切换：retrySoon=%v stale=%v switched=%v", retrySoon, stale, switched)
+		}
+		if status != "没有检测通过的备用节点，保留当前节点" {
+			t.Fatalf("全部失败状态文案不符：%q", status)
+		}
+		ns := h.s.TakeNotices()
+		if len(ns) == 0 {
+			t.Fatal("固定回退接管全部失败后应补发回退提醒 Notice")
+		}
+	})
+
+	t.Run("所有未降权候选均不可用时兜底固定健康的已降权回退节点", func(t *testing.T) {
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, _ *http.Request) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			if node == "香港 01" || node == "美国 05" {
+				autoFailConnection(w)
+				return
+			}
+			w.WriteHeader(204)
+		})
+		if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "东京 03"); err != nil {
+			t.Fatal(err)
+		}
+		h.ctrl.mu.Lock()
+		g := h.ctrl.proxies["自动选择"]
+		g.Fixed = "香港 01"
+		g.Now = "东京 03"
+		h.ctrl.proxies["自动选择"] = g
+		h.ctrl.mu.Unlock()
+		h.s.refreshProxies()
+
+		h.s.mu.Lock()
+		r.node = "东京 03"
+		r.probeNode = "东京 03"
+		r.busy = true
+		h.s.mu.Unlock()
+
+		_, retrySoon, stale, switched := h.s.autoHandleFixedFallback(
+			context.Background(),
+			"自动选择",
+			"东京 03",
+			"东京 03",
+			r,
+			cfg,
+			autoCheckDispatch{probeNode: "东京 03", fixedFallback: "香港 01"},
+		)
+		if retrySoon || stale || !switched {
+			t.Fatalf("未降权候选全部不可用时应兜底固定回退节点：retrySoon=%v stale=%v switched=%v", retrySoon, stale, switched)
+		}
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"]
+		h.ctrl.mu.Unlock()
+		if got.Now != "东京 03" || got.Fixed != "东京 03" {
+			t.Fatalf("未降权候选全败后应兜底固定「东京 03」，实际：%+v", got)
+		}
+	})
+}
+
+// 守门：延迟劣化体验择优在当前节点仍可用时绝不主动切换到手动降权节点。
+func TestAutoSwitchDegradedSwitchSkipsDeprioritizedNodes(t *testing.T) {
+	h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, _ *http.Request) {
+		h.ctrl.mu.Lock()
+		node := h.ctrl.proxies[probeGroup].Now
+		h.ctrl.mu.Unlock()
+		if node == "美国 05" {
+			autoFailConnection(w)
+			return
+		}
+		w.WriteHeader(204)
+	})
+	if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "东京 03"); err != nil {
+		t.Fatal(err)
+	}
+	h.s.mu.Lock()
+	r.node = "香港 01"
+	r.probeNode = "香港 01"
+	r.busy = true
+	h.s.mu.Unlock()
+
+	_, retrySoon, stale, switched := h.s.autoTryDegradedSwitch(
+		context.Background(),
+		"自动选择",
+		"香港 01",
+		"香港 01",
+		900,
+		r,
+		cfg,
+		autoCheckDispatch{probeNode: "香港 01", fromSlowTTFB: true},
+	)
+	if retrySoon || stale || switched {
+		t.Fatalf("体验择优不得切换到手动降权节点：retrySoon=%v stale=%v switched=%v", retrySoon, stale, switched)
+	}
+	h.ctrl.mu.Lock()
+	got := h.ctrl.proxies["自动选择"]
+	h.ctrl.mu.Unlock()
+	if got.Now != "香港 01" {
+		t.Fatalf("应保留当前节点「香港 01」，实际：%q", got.Now)
+	}
+}
+
+// 守门：下载低速切换时，若存在未降权候选仅因 5 分钟下载冷却跳过且其近期有效样本速度达标，
+// 不得穿透切换到手动降权节点；若冷却缓存已确认低速且无其他可用未降权节点，才允许兜底切换。
+func TestAutoSwitchBandwidthCoolingHealthyNormalBlocksDeprioritized(t *testing.T) {
+	runCase := func(t *testing.T, cachedTokyoSpeed int64, wantNode string, wantUSDownload bool) {
+		t.Helper()
+		payload := make([]byte, autoDownloadBytes)
+		var usDownloads atomic.Int32
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/file" {
+				h.ctrl.mu.Lock()
+				node := h.ctrl.proxies[probeGroup].Now
+				h.ctrl.mu.Unlock()
+				if node == "美国 05" {
+					usDownloads.Add(1)
+				}
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payload)
+				return
+			}
+			w.WriteHeader(204)
+		})
+		now := time.Unix(30000, 0)
+		h.s.d.now = func() time.Time { return now }
+		cfg.DownloadCount = 1
+		cfg.LowSpeedKiB = 500
+		h.s.mu.Lock()
+		h.s.state.settings.AutoSwitch = cfg
+		h.s.mu.Unlock()
+
+		if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "美国 05"); err != nil {
+			t.Fatal(err)
+		}
+		h.s.mu.Lock()
+		r.node = "香港 01"
+		r.probeNode = "香港 01"
+		r.busy = true
+		r.lowSince = now.Add(-time.Minute)
+		r.retryReason = "下载速度持续低于阈值"
+		r.retryProbeNode = "香港 01"
+		// 预置未降权节点「东京 03」处于 5 分钟下载冷却期（已过 30 秒短复用窗，仍在 5 分钟冷却内）。
+		h.s.autoDownloads = map[string]autoDownloadResult{
+			"东京 03": {at: now.Add(-2 * time.Minute), speed: cachedTokyoSpeed},
+		}
+		h.s.mu.Unlock()
+
+		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{
+			probeNode:      "香港 01",
+			low:            true,
+			retryReason:    "下载速度持续低于阈值",
+			retryProbeNode: "香港 01",
+			lowGen:         r.lowGen,
+		})
+
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"].Now
+		h.ctrl.mu.Unlock()
+		if got != wantNode {
+			t.Fatalf("冷却样本速度 %d B/s 时期望节点为 %q，实际为 %q", cachedTokyoSpeed, wantNode, got)
+		}
+		if gotUS := usDownloads.Load() > 0; gotUS != wantUSDownload {
+			t.Fatalf("冷却样本速度 %d B/s 时是否探测已降权节点「美国 05」=%v，期望=%v", cachedTokyoSpeed, gotUS, wantUSDownload)
+		}
+	}
+
+	t.Run("未降权节点冷却期样本达标时禁止穿透切到已降权节点", func(t *testing.T) {
+		runCase(t, 2<<20, "香港 01", false)
+	})
+
+	t.Run("未降权节点冷却期样本已确认低速时允许兜底切到已降权节点", func(t *testing.T) {
+		runCase(t, 100<<10, "美国 05", true)
+	})
+}
+
+// 守门（LF-02）：探测期间新增手动降权时，提交前版本复核必须拒绝旧决策并重新评估，不得切向新降权节点。
+func TestAutoSwitchDeprioritizeMidProbeAbandonsStaleCommit(t *testing.T) {
+	t.Run("体验择优探测候选期间将该候选降权时放弃提交", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, _ *http.Request) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			if node == "美国 05" {
+				autoFailConnection(w)
+				return
+			}
+			if node == "东京 03" {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+			}
+			w.WriteHeader(204)
+		})
+		h.s.mu.Lock()
+		r.node = "香港 01"
+		r.probeNode = "香港 01"
+		r.busy = true
+		h.s.mu.Unlock()
+
+		done := make(chan bool, 1)
+		go func() {
+			_, _, _, switched := h.s.autoTryDegradedSwitch(
+				context.Background(),
+				"自动选择",
+				"香港 01",
+				"香港 01",
+				900,
+				r,
+				cfg,
+				autoCheckDispatch{probeNode: "香港 01", fromSlowTTFB: true},
+			)
+			done <- switched
+		}()
+
+		<-entered
+		if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "东京 03"); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+
+		if switched := <-done; switched {
+			t.Fatal("探测期间将候选降权后，旧体验择优任务不得继续提交该节点")
+		}
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"].Now
+		h.ctrl.mu.Unlock()
+		if got != "香港 01" {
+			t.Fatalf("应保留当前节点「香港 01」，实际：%q", got)
+		}
+	})
+
+	t.Run("固定回退首轮探测候选期间将其降权时放弃旧决策并重算", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, _ *http.Request) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			if node == "香港 01" {
+				autoFailConnection(w)
+				return
+			}
+			if node == "美国 05" {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+			}
+			w.WriteHeader(204)
+		})
+		if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "东京 03"); err != nil {
+			t.Fatal(err)
+		}
+		h.ctrl.mu.Lock()
+		g := h.ctrl.proxies["自动选择"]
+		g.Fixed = "香港 01"
+		g.Now = "东京 03"
+		h.ctrl.proxies["自动选择"] = g
+		h.ctrl.mu.Unlock()
+		h.s.refreshProxies()
+
+		h.s.mu.Lock()
+		r.node = "东京 03"
+		r.probeNode = "东京 03"
+		r.busy = true
+		h.s.mu.Unlock()
+
+		done := make(chan bool, 1)
+		go func() {
+			_, _, _, switched := h.s.autoHandleFixedFallback(
+				context.Background(),
+				"自动选择",
+				"东京 03",
+				"东京 03",
+				r,
+				cfg,
+				autoCheckDispatch{probeNode: "东京 03", fixedFallback: "香港 01"},
+			)
+			done <- switched
+		}()
+
+		<-entered
+		// 在「美国 05」响应前将其也降权，重算后无未降权节点，应就地兜底固定健康的回退节点「东京 03」。
+		if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "美国 05"); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+
+		if switched := <-done; !switched {
+			t.Fatal("重算后应兜底固定健康的回退节点「东京 03」")
+		}
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"]
+		h.ctrl.mu.Unlock()
+		if got.Now != "东京 03" || got.Fixed != "东京 03" {
+			t.Fatalf("候选「美国 05」在探测期间被降权后不得提交它，应兜底固定「东京 03」，实际：%+v", got)
+		}
+	})
+}
+
+// 守门（LF-03）：固定回退探测已降权回退节点期间取消另一候选降权时，无论回退节点健康或失败均不得漏掉刚恢复优先级的候选。
+func TestAutoSwitchFixedFallbackClearDeprioritizeMidProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		fallbackOK     bool
+		wantDisconnect bool
+	}{
+		{name: "回退节点健康时重算切向刚恢复的普通候选且不断健康连接", fallbackOK: true, wantDisconnect: false},
+		{name: "回退节点失败时重算切向刚恢复的普通候选且不误报无备用", fallbackOK: false, wantDisconnect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, _ *http.Request) {
+				h.ctrl.mu.Lock()
+				node := h.ctrl.proxies[probeGroup].Now
+				h.ctrl.mu.Unlock()
+				if node == "香港 01" {
+					autoFailConnection(w)
+					return
+				}
+				if node == "东京 03" {
+					once.Do(func() {
+						close(entered)
+						<-release
+					})
+					if !tc.fallbackOK {
+						autoFailConnection(w)
+						return
+					}
+				}
+				w.WriteHeader(204)
+			})
+			// 初始状态下回退节点「东京 03」和候选「美国 05」均已降权。
+			if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "东京 03"); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "美国 05"); err != nil {
+				t.Fatal(err)
+			}
+			h.ctrl.mu.Lock()
+			g := h.ctrl.proxies["自动选择"]
+			g.Fixed = "香港 01"
+			g.Now = "东京 03"
+			h.ctrl.proxies["自动选择"] = g
+			h.ctrl.mu.Unlock()
+			h.s.refreshProxies()
+
+			h.s.mu.Lock()
+			h.s.state.settings.DisconnectOnSwitch = false
+			h.s.state.conns = []model.Connection{
+				{ID: "conn-fallback-mid", Chains: []string{"自动选择", "东京 03"}},
+			}
+			r.node = "东京 03"
+			r.probeNode = "东京 03"
+			r.busy = true
+			h.s.mu.Unlock()
+
+			done := make(chan bool, 1)
+			go func() {
+				_, _, _, switched := h.s.autoHandleFixedFallback(
+					context.Background(),
+					"自动选择",
+					"东京 03",
+					"东京 03",
+					r,
+					cfg,
+					autoCheckDispatch{probeNode: "东京 03", fixedFallback: "香港 01"},
+				)
+				done <- switched
+			}()
+
+			<-entered
+			// 探测回退节点「东京 03」期间恢复「美国 05」为普通节点。
+			if err := h.s.ClearAutoSwitchNodeDeprioritized("自动选择", "美国 05"); err != nil {
+				t.Fatal(err)
+			}
+			close(release)
+
+			if switched := <-done; !switched {
+				t.Fatal("恢复普通候选后应成功切换至「美国 05」")
+			}
+			h.ctrl.mu.Lock()
+			got := h.ctrl.proxies["自动选择"]
+			closedIDs := append([]string(nil), h.ctrl.closedIDs...)
+			h.ctrl.mu.Unlock()
+			if got.Now != "美国 05" || got.Fixed != "美国 05" {
+				t.Fatalf("应切向刚恢复优先级的「美国 05」，实际：%+v", got)
+			}
+			gotDisconnected := slices.Contains(closedIDs, "conn-fallback-mid")
+			if gotDisconnected != tc.wantDisconnect {
+				t.Fatalf("断开回退节点连接=%v，期望=%v，closedIDs=%v", gotDisconnected, tc.wantDisconnect, closedIDs)
+			}
+		})
+	}
+}
+
+// 守门（LF-04）：目标级差分按节点整体可用性语义跳过手动降权节点；
+// 硬超时快速路径未切换后仍会落回常规确认，在整节点确认故障且无普通节点可用时合法兜底切向降权节点。
+func TestAutoSwitchTargetDiffSkipsDeprioritizedAndPreservesFullFaultFallback(t *testing.T) {
+	t.Run("常规目标差分跳过手动降权节点", func(t *testing.T) {
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(204)
+		})
+		h.s.d.autoTargetProbe = func(_ context.Context, _ int, _ string) (int, error) {
+			h.ctrl.mu.Lock()
+			node := h.ctrl.proxies[probeGroup].Now
+			h.ctrl.mu.Unlock()
+			// 仅已降权节点「美国 05」可达该目标，普通节点均不可达。
+			if node == "美国 05" {
+				return 30, nil
+			}
+			return -1, nil
+		}
+		if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "美国 05"); err != nil {
+			t.Fatal(err)
+		}
+		h.s.mu.Lock()
+		r.node = "香港 01"
+		r.probeNode = "香港 01"
+		r.busy = true
+		h.s.mu.Unlock()
+
+		_, retrySoon, stale, switched := h.s.autoHandleTargetDiff(
+			context.Background(),
+			"自动选择",
+			"香港 01",
+			"香港 01",
+			r,
+			cfg,
+			autoCheckDispatch{probeNode: "香港 01", fromLog: true, target: "example.com:443"},
+		)
+		if retrySoon || stale || switched {
+			t.Fatalf("单目标不可达时不得切向手动降权节点：retrySoon=%v stale=%v switched=%v", retrySoon, stale, switched)
+		}
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"].Now
+		h.ctrl.mu.Unlock()
+		if got != "香港 01" {
+			t.Fatalf("应保留当前节点「香港 01」，实际：%q", got)
+		}
+	})
+
+	t.Run("硬超时入口：当前节点通用健康时不切降权，整节点故障时落回常规确认合法兜底", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			currentDead bool
+			wantNode    string
+		}{
+			{name: "当前节点通用健康仅单目标超时不切降权", currentDead: false, wantNode: "香港 01"},
+			{name: "当前节点整节点故障且无普通节点可用时合法兜底切向降权", currentDead: true, wantNode: "美国 05"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, _ *http.Request) {
+					h.ctrl.mu.Lock()
+					node := h.ctrl.proxies[probeGroup].Now
+					h.ctrl.mu.Unlock()
+					if node == "东京 03" || (tc.currentDead && node == "香港 01") {
+						autoFailConnection(w)
+						return
+					}
+					w.WriteHeader(204)
+				})
+				cfg.FailureCount = 1
+				h.s.mu.Lock()
+				h.s.state.settings.AutoSwitch = cfg
+				h.s.mu.Unlock()
+				h.s.d.autoTargetProbe = func(_ context.Context, _ int, _ string) (int, error) {
+					h.ctrl.mu.Lock()
+					node := h.ctrl.proxies[probeGroup].Now
+					h.ctrl.mu.Unlock()
+					if node == "美国 05" {
+						return 30, nil
+					}
+					return -1, nil
+				}
+				if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "美国 05"); err != nil {
+					t.Fatal(err)
+				}
+				h.s.mu.Lock()
+				r.node = "香港 01"
+				r.probeNode = "香港 01"
+				r.busy = true
+				h.s.mu.Unlock()
+
+				h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{
+					probeNode:   "香港 01",
+					fromLog:     true,
+					hardFailure: true,
+					target:      "example.com:443",
+				})
+
+				h.ctrl.mu.Lock()
+				got := h.ctrl.proxies["自动选择"].Now
+				h.ctrl.mu.Unlock()
+				if got != tc.wantNode {
+					t.Fatalf("期望节点 %q，实际 %q", tc.wantNode, got)
+				}
+			})
+		}
+	})
+}
+
+// 守门（LF-05）：带宽候选循环中已有冷却达标普通节点时，遇到中途降权节点或后方恢复为普通节点时不得 break 截断漏探。
+func TestAutoSwitchBandwidthCoolingContinuesPastMidLoopDeprioritized(t *testing.T) {
+	payload := make([]byte, autoDownloadBytes)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+		h.ctrl.mu.Lock()
+		node := h.ctrl.proxies[probeGroup].Now
+		h.ctrl.mu.Unlock()
+		if req.URL.Path == "/file" {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+			return
+		}
+		if node == "东京 03" {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		w.WriteHeader(204)
+	})
+	// 追加第四个候选「新加坡 06」，形成顺序：东京 03（冷却达标）→ 美国 05（探测期间被降权）→ 新加坡 06（健康普通节点）。
+	h.ctrl.mu.Lock()
+	g := h.ctrl.proxies["自动选择"]
+	g.All = append(g.All, "新加坡 06")
+	h.ctrl.proxies["自动选择"] = g
+	h.ctrl.proxies["新加坡 06"] = controller.Proxy{Name: "新加坡 06", Type: "Shadowsocks"}
+	pg := h.ctrl.proxies[probeGroup]
+	pg.All = append(pg.All, "新加坡 06")
+	h.ctrl.proxies[probeGroup] = pg
+	h.ctrl.mu.Unlock()
+	h.s.refreshProxies()
+
+	now := time.Unix(32000, 0)
+	h.s.d.now = func() time.Time { return now }
+	cfg.DownloadCount = 1
+	cfg.LowSpeedKiB = 500
+	h.s.mu.Lock()
+	h.s.state.settings.AutoSwitch = cfg
+	r.node = "香港 01"
+	r.probeNode = "香港 01"
+	r.busy = true
+	r.lowSince = now.Add(-time.Minute)
+	r.retryReason = "下载速度持续低于阈值"
+	r.retryProbeNode = "香港 01"
+	h.s.autoDownloads = map[string]autoDownloadResult{
+		"东京 03": {at: now.Add(-2 * time.Minute), speed: 2 << 20},
+	}
+	h.s.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{
+			probeNode:      "香港 01",
+			low:            true,
+			retryReason:    "下载速度持续低于阈值",
+			retryProbeNode: "香港 01",
+			lowGen:         r.lowGen,
+		})
+	}()
+
+	<-entered
+	// 列表生成后将「美国 05」降权；遍历到它时不得 break，应继续探测后方普通节点「新加坡 06」并接管。
+	if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "美国 05"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	<-done
+
+	h.ctrl.mu.Lock()
+	got := h.ctrl.proxies["自动选择"].Now
+	h.ctrl.mu.Unlock()
+	if got != "新加坡 06" {
+		t.Fatalf("遇到中途降权节点「美国 05」后不得提前 break，应由后方健康普通节点「新加坡 06」接管，实际：%q", got)
+	}
+}
+
+// 守门（LF-06 & LF-07）：覆盖 30 秒短复用、恰满 30 秒冷却、5 分钟跨界原子判断、恰满 5 分钟复测以及缓存错误超 30 秒重测。
+func TestAutoSwitchBandwidthCoolingTimeBoundaries(t *testing.T) {
+	t.Run("跨 5 分钟边界时命中冷却仍基于同一快照阻止穿透降权节点", func(t *testing.T) {
+		payload := make([]byte, autoDownloadBytes)
+		var usDownloads atomic.Int32
+		h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/file" {
+				h.ctrl.mu.Lock()
+				node := h.ctrl.proxies[probeGroup].Now
+				h.ctrl.mu.Unlock()
+				if node == "美国 05" {
+					usDownloads.Add(1)
+				}
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payload)
+				return
+			}
+			w.WriteHeader(204)
+		})
+		sampleAt := time.Unix(40000, 0)
+		// 第一次读钟为 4m59s（命中冷却），之后推进到 5m01s（若存在二次读钟会误判样本过期）。
+		var clockCalls atomic.Int32
+		h.s.d.now = func() time.Time {
+			if clockCalls.Add(1) <= 2 {
+				return sampleAt.Add(autoDownloadCooldown - time.Second)
+			}
+			return sampleAt.Add(autoDownloadCooldown + time.Second)
+		}
+		cfg.DownloadCount = 1
+		cfg.LowSpeedKiB = 500
+		h.s.mu.Lock()
+		h.s.state.settings.AutoSwitch = cfg
+		h.s.mu.Unlock()
+		if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "美国 05"); err != nil {
+			t.Fatal(err)
+		}
+		h.s.mu.Lock()
+		r.node = "香港 01"
+		r.probeNode = "香港 01"
+		r.busy = true
+		r.lowSince = sampleAt
+		r.retryReason = "下载速度持续低于阈值"
+		r.retryProbeNode = "香港 01"
+		h.s.autoDownloads = map[string]autoDownloadResult{
+			"东京 03": {at: sampleAt, speed: 2 << 20},
+		}
+		h.s.mu.Unlock()
+
+		h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{
+			probeNode:      "香港 01",
+			low:            true,
+			retryReason:    "下载速度持续低于阈值",
+			retryProbeNode: "香港 01",
+			lowGen:         r.lowGen,
+		})
+
+		h.ctrl.mu.Lock()
+		got := h.ctrl.proxies["自动选择"].Now
+		h.ctrl.mu.Unlock()
+		if got != "香港 01" || usDownloads.Load() != 0 {
+			t.Fatalf("跨 5 分钟边界命中冷却时不得穿透切向降权节点：got=%q usDownloads=%d", got, usDownloads.Load())
+		}
+	})
+
+	for _, tc := range []struct {
+		name           string
+		age            time.Duration
+		cachedErr      error
+		wantNode       string
+		wantTokyoDowns int32
+	}{
+		{name: "30 秒内达标样本直接复用切换不重复下载", age: 29 * time.Second, wantNode: "东京 03", wantTokyoDowns: 0},
+		{name: "恰满 30 秒进入 5 分钟冷却并阻止穿透降权节点", age: 30 * time.Second, wantNode: "香港 01", wantTokyoDowns: 0},
+		{name: "恰满 5 分钟到期立即复测普通节点并切换", age: autoDownloadCooldown, wantNode: "东京 03", wantTokyoDowns: 1},
+		{name: "缓存错误超过 30 秒不进冷却直接重测并切换", age: 31 * time.Second, cachedErr: errors.New("测试源错误"), wantNode: "东京 03", wantTokyoDowns: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := make([]byte, autoDownloadBytes)
+			var tokyoDownloads atomic.Int32
+			h, cfg, r := autoHarness(t, func(h *harness, w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/file" {
+					h.ctrl.mu.Lock()
+					node := h.ctrl.proxies[probeGroup].Now
+					h.ctrl.mu.Unlock()
+					if node == "东京 03" {
+						tokyoDownloads.Add(1)
+					}
+					w.Header().Set("Content-Type", "application/octet-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(payload)
+					return
+				}
+				w.WriteHeader(204)
+			})
+			now := time.Unix(45000, 0)
+			h.s.d.now = func() time.Time { return now }
+			cfg.DownloadCount = 1
+			cfg.LowSpeedKiB = 500
+			h.s.mu.Lock()
+			h.s.state.settings.AutoSwitch = cfg
+			h.s.mu.Unlock()
+			if err := h.s.SetAutoSwitchNodeDeprioritized("自动选择", "美国 05"); err != nil {
+				t.Fatal(err)
+			}
+			h.s.mu.Lock()
+			r.node = "香港 01"
+			r.probeNode = "香港 01"
+			r.busy = true
+			r.lowSince = now.Add(-time.Minute)
+			r.retryReason = "下载速度持续低于阈值"
+			r.retryProbeNode = "香港 01"
+			h.s.autoDownloads = map[string]autoDownloadResult{
+				"东京 03": {at: now.Add(-tc.age), speed: 2 << 20, err: tc.cachedErr},
+			}
+			h.s.mu.Unlock()
+
+			h.s.autoCheckWith("自动选择", r, cfg, autoCheckDispatch{
+				probeNode:      "香港 01",
+				low:            true,
+				retryReason:    "下载速度持续低于阈值",
+				retryProbeNode: "香港 01",
+				lowGen:         r.lowGen,
+			})
+
+			h.ctrl.mu.Lock()
+			got := h.ctrl.proxies["自动选择"].Now
+			h.ctrl.mu.Unlock()
+			if got != tc.wantNode {
+				t.Fatalf("期望节点 %q，实际 %q", tc.wantNode, got)
+			}
+			if tokyoDownloads.Load() != tc.wantTokyoDowns {
+				t.Fatalf("期望「东京 03」下载次数 %d，实际 %d", tc.wantTokyoDowns, tokyoDownloads.Load())
+			}
+		})
+	}
+}
