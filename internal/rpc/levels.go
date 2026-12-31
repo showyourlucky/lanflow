@@ -21,6 +21,7 @@ var methodLevels = map[string]Level{
 	"LogsSince":              LevelSensitive,
 	"AppLogsSince":           LevelRead, // redacted when written, like AppLogs
 	"Rules":                  LevelRead,
+	"RulesSince":             LevelRead,
 	"CustomRules":            LevelRead,
 	"RuleProviders":          LevelRead,
 	"ExitRoutes":             LevelRead,
@@ -111,6 +112,7 @@ var methodLevels = map[string]Level{
 	"SaveCustomRule":         LevelWrite,
 	"DeleteCustomRule":       LevelWrite,
 	"MoveCustomRule":         LevelWrite,
+	"OptimizeCustomRules":    LevelWrite,
 	"SetRuleDisabled":        LevelWrite,
 	"TestRule":               LevelRead,
 	"UpdateRuleProvider":     LevelWrite,

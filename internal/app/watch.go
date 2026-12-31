@@ -509,7 +509,7 @@ func (s *Service) recheckFor(triggers []string) {
 	if netChanged {
 		s.forgetYou() // recheckWith looks it up again
 	}
-	res := s.recheckWith(info, infoErr, netChanged, wake, changes)
+	res := s.recheckWithFlush(info, infoErr, netChanged, wake, changes, !known && infoErr == nil)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "network recheck after %s", trig)
@@ -713,6 +713,10 @@ func (s *Service) recheckProxy(res *recheckResult) {
 // the main exit are looked up again; the core is restarted only when it
 // has exited or does not answer.
 func (s *Service) recheckWith(info model.NetInfo, infoErr error, netChanged, wake bool, changes []netChange) recheckResult {
+	return s.recheckWithFlush(info, infoErr, netChanged, wake, changes, false)
+}
+
+func (s *Service) recheckWithFlush(info model.NetInfo, infoErr error, netChanged, wake bool, changes []netChange, flushDNS bool) recheckResult {
 	if netChanged || wake {
 		s.mu.Lock()
 		cleared := s.resetAutoLocked()
@@ -794,7 +798,7 @@ func (s *Service) recheckWith(info model.NetInfo, infoErr error, netChanged, wak
 	// stale connections). Never call FlushFakeIPCache automatically, as
 	// flushing Fake-IP breaks apps holding OS-cached Fake-IP addresses.
 	if running && !restarted && s.d.ctrl != nil {
-		wantFlushDNS := wake
+		wantFlushDNS := wake || flushDNS
 		wantCloseConns := wake
 		for _, c := range changes {
 			switch c.kind {
@@ -850,6 +854,9 @@ func (s *Service) recheckWith(info model.NetInfo, infoErr error, netChanged, wak
 		s.refreshYou()
 		s.rebuildRoutes()
 		s.scheduleMainProbe()
+	}
+	if (netChanged || wake) && running {
+		s.scheduleAutoDelayCheck("network")
 	}
 	return res
 }

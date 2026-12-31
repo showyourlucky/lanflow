@@ -879,9 +879,9 @@ func (s *Service) launchLockedCtx(ctx context.Context, bin string, set model.Set
 	st.TotalUp, st.TotalDown, st.Memory, st.Connections = 0, 0, 0, 0
 	s.state.up, s.state.down = nil, nil
 	s.setConnsLocked(nil)
-	s.state.tracker = connTracker{}
 	s.state.youDone = false
 	s.mu.Unlock()
+	s.resetConnTracker()
 	s.em.emit(TopicStatus, TopicTraffic, TopicConns)
 	s.settleRunning()
 	if set.TUN && !helperOK && !onPhone() {
@@ -941,6 +941,7 @@ func (s *Service) tunLogFile() string {
 // when a helper-run (root) core went away, so the next start waits long
 // enough for its TIME_WAIT sockets (portwait.go).
 func (s *Service) noteCoreStopped() {
+	s.cancelAutoDelayRetry()
 	s.endProbeRunsFor(endedByStop)
 	s.youWithoutVPN()
 	s.mu.Lock()
@@ -1092,12 +1093,12 @@ func (s *Service) stopLocked() (err error) {
 	st.ProxyUp, st.ProxyDown, st.DirectUp, st.DirectDown = 0, 0, 0, 0
 	s.setConnsLocked(nil)
 	s.state.routes = nil
-	s.state.tracker = connTracker{}
 	if s.state.coreBin == "" {
 		st.Core = model.CoreMissing
 		st.CoreError = coreMissingText(s.state.settings.CorePath, core.ErrNotFound)
 	}
 	s.mu.Unlock()
+	s.resetConnTracker()
 	s.em.emit(TopicStatus, TopicConns, TopicExits, TopicProxies)
 	s.Settle(UntilReconnected)
 	s.releaseDNS()
@@ -1520,6 +1521,8 @@ func (s *Service) afterConfigChange() {
 	// groups populate as soon as Mihomo finishes applying its config.
 	if s.running() && !s.hasProxyGroups() {
 		s.goBackground(s.retryInitialProxies)
+	} else if s.running() {
+		s.scheduleAutoDelayCheck("startup")
 	}
 }
 
@@ -1556,6 +1559,7 @@ func (s *Service) retryInitialProxies() {
 			s.refreshRules()
 			s.refreshProviders()
 			s.rebuildRoutes()
+			s.scheduleAutoDelayCheck("startup")
 			return
 		}
 	}
@@ -1892,12 +1896,12 @@ func (s *Service) coreDownLocked() coreGone {
 	st.ProxyUp, st.ProxyDown, st.DirectUp, st.DirectDown = 0, 0, 0, 0
 	s.setConnsLocked(nil)
 	s.state.routes = nil
-	s.state.tracker = connTracker{}
 	if s.state.coreBin == "" {
 		st.Core = model.CoreMissing
 		st.CoreError = coreMissingText(s.state.settings.CorePath, core.ErrNotFound)
 	}
 	s.mu.Unlock()
+	s.resetConnTracker()
 	s.Settle(UntilReconnected)
 	return s.coreGoneCleanupLocked()
 }

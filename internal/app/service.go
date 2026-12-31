@@ -127,9 +127,12 @@ type Service struct {
 	lastExtState  tunnel.ExternalState
 	hasExtState   bool
 
-	probeMu    sync.Mutex // debounces the automatic main-exit probe
-	selMu      sync.Mutex // guards selections (selections.go)
-	selections map[string]map[string]string
+	probeMu     sync.Mutex // debounces the automatic main-exit probe
+	autoDelay   autoDelayState
+	passive     passiveHealth
+	connTrackMu sync.Mutex // guards state.tracker outside Service.mu
+	selMu       sync.Mutex // guards selections (selections.go)
+	selections  map[string]map[string]string
 	// selPrev is each group's selection before the current one, per
 	// subscription, for this run only: a chain deleted while selected
 	// gives the group back its previous member (chains.go).
@@ -272,6 +275,12 @@ type state struct {
 	// Every GET /rules takes the next rulesSeq; an answer to one numbered
 	// rulesFloor or lower is dropped (refreshRules).
 	rulesSeq, rulesFloor uint64
+
+	// rulesVer counts every update to rules or their hit counts, for RulesSince.
+	rulesVer uint64
+	// rulesFullVer is the rulesVer at which the rule list structure last changed.
+	rulesFullVer uint64
+	rulesHits    []ruleHitEntry // ring of recent hit-count deltas
 
 	rules        []model.Rule
 	rulesAt      time.Time     // when rules were fetched (refreshed on demand, rules.go)
@@ -709,6 +718,7 @@ func (s *Service) waitHelperProbe() {
 // run starts the background work: crash watcher, subscription scheduler,
 // sleep/network watcher, one-off startup tasks and the automatic core start.
 func (s *Service) run() {
+	s.autoDelay.enabled.Store(true)
 	s.initHelperProbeDone()
 	s.goBackground(s.watchCrashes)
 	s.goBackground(s.autoUpdateLoop)
@@ -838,6 +848,7 @@ func (s *Service) bootstrap() {
 
 	if s.takeOver() {
 		s.goBackground(func() { _ = s.RefreshNetwork() })
+		s.scheduleAutoDelayCheck("foreground")
 		return // the previous run's core carries on, or was restarted as it ran
 	}
 	s.mu.Lock()
@@ -1366,9 +1377,21 @@ func (s *Service) TrafficHistory() (up, down []int64) {
 }
 
 func (s *Service) Proxies() model.ProxySnapshot {
+	measured := s.d.loc.Countries() // outside mu: the first call reads a file
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := copySnapshot(s.state.proxies)
+	for n, info := range s.state.exits { // what the exit map shows goes first
+		if cc := measuredCountry(info); cc != "" {
+			measured[n] = cc
+		}
+	}
+	for n, cc := range measured {
+		if p, ok := out.Proxies[n]; ok {
+			p.ExitCountry = cc
+			out.Proxies[n] = p
+		}
+	}
 	var onGlobal map[string]bool
 	var globalOK bool
 	if s.state.settings.Mode == model.ModeGlobal {

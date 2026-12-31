@@ -26,20 +26,11 @@ func (p *trayPanel) controlsCard(c *ui.Context, st model.Status, set model.Setti
 	hair := func() { ui.Box(c).Height(1).Background(tk.Hair).Shrink(0) }
 	p.card(c.Key("controls")).Shrink(0).Children(func() {
 		var note env.PermissionNote
-		tun := !env.NoTUNHelper(p.work.e)
 		ui.Row(c).Dividers(1, tk.Hair).AlignItems(ui.Stretch).Shrink(0).Children(func() {
-			name := i18n.T("系统代理")
-			if tun { // half as wide
-				name = i18n.T("系统代理|面板")
-			}
-			p.proxyCell(c, name, st, set, busy, pp)
-			if tun {
-				note = p.tunCell(c, st, busy)
-			}
+			p.proxyCell(c, i18n.T("系统代理|面板"), st, set, busy, pp)
+			note = p.tunCell(c, st, busy)
 		})
-		if tun {
-			p.tunBelow(c, st, note)
-		}
+		p.tunBelow(c, st, note)
 		if decrypting {
 			hair()
 			p.captureRow(c, closingCapture)
@@ -240,7 +231,14 @@ func (p *trayPanel) closeTUNAsk() {
 func (p *trayPanel) captureRow(c *ui.Context, closing bool) {
 	tk := env.Tokens(c)
 	ui.Row(c.Key("capture")).MinHeight(40).Padding(4, 12).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-		ui.Box(c).TextColor(tk.Warn).Shrink(0).Children(func() { kit{}.Icon(c, "capture", env.Sizes(c).IconInline) })
+		s := env.Sizes(c)
+		if env.TextScale(c) < trayLarge {
+			ui.Row(c).Center().Size(22, 22).Radius(s.FieldRadius).Background(tk.WarnSoft).TextColor(tk.WarnText).Shrink(0).AccessHidden(true).
+				Children(func() { ui.Icon(c, env.Icon("capture")).Size(s.IconInline, s.IconInline) })
+		} else {
+			ui.Box(c).TextColor(tk.Warn).Shrink(0).AccessHidden(true).
+				Children(func() { kit{}.Icon(c, "capture", s.IconInline) })
+		}
 		env.Text(c, env.TextBodyStrong, i18n.T("HTTPS 解密")).Grow(1).Shrink(1).Basis(0).MinWidth(0)
 		state := env.SwitchOn
 		if closing {
@@ -364,7 +362,7 @@ func (p *trayPanel) subscriptionButton(c *ui.Context, subs []model.Subscription,
 		}
 	}
 	btn := env.Button(c.Key("tray-sub"), env.Btn{Kind: env.Plain, Icon: "subs", Label: name, Chevron: true, Cut: true}).
-		Label(i18n.T("切换订阅")).Value(name).Tooltip(name).Shrink(1).MinWidth(0).MaxWidth(170)
+		Label(i18n.T("切换订阅")).Value(name).Tooltip(env.Shown(name)).Shrink(1).MinWidth(0).MaxWidth(170)
 	env.Menu(c, btn, func(m *ui.Menu) {
 		for _, sub := range subs {
 			id, name := sub.ID, sub.Name

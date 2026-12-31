@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -219,6 +220,10 @@ func (x *extension) openWith(t *testing.T, first func()) (did func() opened) {
 	d.freePort = func() (int, error) { return 41000 + x.runs, nil } // freeTCPPort finds another one
 	d.permOps, d.permGiven = nil, nil                               // those of the old one
 	d.perms = maps.Clone(d.perms)                                   // which may still look at its own
+	// The clock of Windows may not have moved since the old one told something.
+	for last := time.Now(); !time.Now().After(last); {
+		time.Sleep(time.Millisecond)
+	}
 	s, err := newServiceWith(old.opt, d)
 	must(t, err)
 	t.Cleanup(s.Shutdown)
@@ -451,8 +456,10 @@ func TestReloadForOtherTUN(t *testing.T) {
 		}
 	})
 	t.Run("on a desktop", func(t *testing.T) {
-		h, x := lastRun(t)
-		onPhone = func() bool { return false } // put back by phoneHarness
+		var phone atomic.Bool // what the start left in the background may still ask
+		phone.Store(true)
+		h, x := lastRun(t, func() { onPhone = phone.Load }) // put back by phoneHarness
+		phone.Store(false)
 		did := since(h, x)
 		must(t, overrideTUN(h))
 		if got := did(); got.starts != 0 || got.reloads != 1 {

@@ -67,6 +67,10 @@ func (p *Page) proxy(c *ui.Context, s model.Settings, st model.Status) {
 			s.ProbeExits = on
 			p.save(s, "", nil)
 		})
+		p.switchRow(c, i18n.T("阻止海外 QUIC (HTTP/3)"), i18n.T("对非中国大陆及非局域网的 UDP 443 流量返回拒绝，促使浏览器立即回退到 HTTP/2 (TCP)"), s.Advanced.BlockQUIC, func(on bool) {
+			s.Advanced.BlockQUIC = on
+			p.save(s, "", nil)
+		})
 	})
 	// 与延迟测试保持同级，避免标题和卡片嵌在基础代理卡片内。
 	p.autoSwitchSection(c, c.Theme(), s)
@@ -125,9 +129,6 @@ func (p *Page) tunRow(c *ui.Context, st model.Status) {
 	n.Button = "" // the banner's
 	if n.Tone == env.PermissionWarn && p.e.TUNMissing() {
 		n.Tone, n.Text = env.PermissionMuted, idle // the banner says it
-	}
-	if env.NoTUNHelper(p.e) && !st.TUNAvailable {
-		n.Text = i18n.T("Linux 版暂不支持 TUN 模式，将在后续版本提供；请先使用系统代理")
 	}
 	state, busy := p.e.TUNTurning()
 	turning := state != env.SwitchOff && !n.Waiting

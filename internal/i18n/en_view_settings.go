@@ -5,9 +5,10 @@ func init() {
 	registerEN(func() map[string]string {
 		return map[string]string{
 			// internal/view/settings/advanced.go
-			"默认": "Default",
-			"严格": "Strict",
-			"总是": "Always",
+			"默认":     "Default",
+			"严格":     "Strict",
+			"总是":     "Always",
+			"默认（总是）": "Default (always)",
 			"%s须为 1–65535 之间的数字，或留空":              "%s must be a number from 1 to 65535, or empty",
 			"%s不能与代理端口 %d 相同":                     "%s cannot equal the proxy port %d",
 			"%s须为 %d–%d 之间的数字，或留空":                "%s must be a number from %d to %d, or empty",
@@ -505,6 +506,12 @@ func init() {
 			"已在系统设置里关闭":            "Turned off in System Settings",
 			"启用快捷键":                "Turn On Shortcuts",
 			"Windows 询问时，允许「专用网络」": "When Windows asks, allow “Private networks”",
+
+			"阻止海外 QUIC (HTTP/3)":                                   "Block non-CN QUIC (HTTP/3)",
+			"对非中国大陆及非局域网的 UDP 443 流量返回拒绝，促使浏览器立即回退到 HTTP/2 (TCP)": "Reject non-CN and non-LAN UDP 443 so browsers fall back immediately to HTTP/2 (TCP)",
+			"保留 SSH 与活跃长连接":                             "Keep SSH and active long connections",
+			"切换节点时保留 SSH、RDP、VNC 及高速非网页长连接":             "Keep SSH, RDP, VNC, and high-throughput non-web flows alive on switch",
+			"以下设置整体替换订阅中的嗅探设置":                          "These settings replace the subscription’s sniffer settings",
 		}
 	})
 }

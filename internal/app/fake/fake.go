@@ -395,6 +395,9 @@ func (f *Fake) Proxies() model.ProxySnapshot {
 	s.Groups = append([]model.ProxyGroup(nil), f.px.Groups...)
 	s.Proxies = make(map[string]model.Proxy, len(f.px.Proxies))
 	for k, v := range f.px.Proxies {
+		if e := exitOf(k); e.Source == model.LocateProbe {
+			v.ExitCountry = e.Place.Country
+		}
 		s.Proxies[k] = v
 	}
 	for i := range s.Groups {
@@ -504,6 +507,10 @@ func (f *Fake) UIState() model.UIState {
 		u.PinnedProxies = make([]string, len(f.set.UI.PinnedProxies))
 		copy(u.PinnedProxies, f.set.UI.PinnedProxies)
 	}
+	if f.set.UI.OverviewOrder != nil {
+		u.OverviewOrder = make([]string, len(f.set.UI.OverviewOrder))
+		copy(u.OverviewOrder, f.set.UI.OverviewOrder)
+	}
 	return u
 }
 func (f *Fake) SaveUIState(u model.UIState) error {
@@ -513,6 +520,11 @@ func (f *Fake) SaveUIState(u model.UIState) error {
 		cp := make([]string, len(u.PinnedProxies))
 		copy(cp, u.PinnedProxies)
 		u.PinnedProxies = cp
+	}
+	if u.OverviewOrder != nil {
+		cp := make([]string, len(u.OverviewOrder))
+		copy(cp, u.OverviewOrder)
+		u.OverviewOrder = cp
 	}
 	f.set.UI = u
 	return nil
@@ -534,11 +546,20 @@ func (f *Fake) UpdateUIState(fn func(*model.UIState)) error {
 		u.PinnedProxies = make([]string, len(f.set.UI.PinnedProxies))
 		copy(u.PinnedProxies, f.set.UI.PinnedProxies)
 	}
+	if f.set.UI.OverviewOrder != nil {
+		u.OverviewOrder = make([]string, len(f.set.UI.OverviewOrder))
+		copy(u.OverviewOrder, f.set.UI.OverviewOrder)
+	}
 	fn(&u)
 	if u.PinnedProxies != nil {
 		cp := make([]string, len(u.PinnedProxies))
 		copy(cp, u.PinnedProxies)
 		u.PinnedProxies = cp
+	}
+	if u.OverviewOrder != nil {
+		cp := make([]string, len(u.OverviewOrder))
+		copy(cp, u.OverviewOrder)
+		u.OverviewOrder = cp
 	}
 	f.set.UI = u
 	return nil
@@ -1035,9 +1056,10 @@ func (f *Fake) disconnectGroupLocked(group string) {
 	if !f.set.DisconnectOnSwitch {
 		return
 	}
+	keepLong := f.set.Advanced.KeepLongConnsOnSwitch
 	kept := f.conns[:0]
 	for _, c := range f.conns {
-		if !slices.Contains(c.Chains, group) {
+		if !slices.Contains(c.Chains, group) || !app.ShouldCloseOnSwitch(c, keepLong) {
 			kept = append(kept, c)
 		}
 	}
@@ -1219,13 +1241,61 @@ func (f *Fake) testNames(names []string, cancel chan struct{}) error {
 	return nil
 }
 
+func prioritizeFakeNodes(list []string, primary string) []string {
+	if primary == "" || len(list) <= 1 {
+		return list
+	}
+	out := make([]string, 0, len(list))
+	for _, n := range list {
+		if n == primary {
+			out = append(out, n)
+			break
+		}
+	}
+	for _, n := range list {
+		if n != primary {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func (f *Fake) fakeSelectedLeaf(px model.ProxySnapshot, start string) string {
+	byGroup := make(map[string]model.ProxyGroup, len(px.Groups))
+	for _, g := range px.Groups {
+		byGroup[g.Name] = g
+	}
+	cur := start
+	for i := 0; i < 16; i++ {
+		g, ok := byGroup[cur]
+		if !ok {
+			return cur
+		}
+		next := g.Fixed
+		if next == "" {
+			next = g.Now
+		}
+		if next == "" || next == cur {
+			return ""
+		}
+		cur = next
+	}
+	return ""
+}
+
 func (f *Fake) TestGroupDelay(group string) error {
-	return f.testDelays(f.Proxies().GroupNodes(group))
+	px := f.Proxies()
+	list := prioritizeFakeNodes(px.GroupNodes(group), f.fakeSelectedLeaf(px, group))
+	return f.testDelays(list)
 }
 func (f *Fake) TestProxyDelay(name string) error {
 	return f.testDelays(f.Proxies().GroupNodes(name))
 }
-func (f *Fake) TestAllDelays() error { return f.testDelays(nodes) }
+func (f *Fake) TestAllDelays() error {
+	px := f.Proxies()
+	list := prioritizeFakeNodes(nodes, f.fakeSelectedLeaf(px, px.MainGroup))
+	return f.testDelays(list)
+}
 func (f *Fake) pprov(name string) *model.ProxyProvider {
 	for i := range f.pprovs {
 		if f.pprovs[i].Name == name {
@@ -1764,6 +1834,21 @@ func (f *Fake) MoveCustomRule(id string, delta int) error {
 		}
 		return nil
 	}, app.TopicRules)
+}
+
+func (f *Fake) OptimizeCustomRules() (int, error) {
+	removed := 0
+	err := f.do(func() error {
+		next := app.SortAndDedupeCustomRules(f.custom)
+		if slices.Equal(f.custom, next) {
+			return nil
+		}
+		removed = len(f.custom) - len(next)
+		f.custom = next
+		f.rebuildRules()
+		return nil
+	}, app.TopicRules)
+	return removed, err
 }
 
 // RefreshRules counts one more hit for the rule of some connection.
