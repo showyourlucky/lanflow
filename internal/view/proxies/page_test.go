@@ -1291,6 +1291,7 @@ func TestAutoSwitchTagStatusAndKind(t *testing.T) {
 		{"监测中", "accent"},
 		{"手动操作后冷却中", "accent"},
 		{"下载检测冷却中", "accent"},
+		{"备用节点下载检测冷却，本次保留当前节点", "accent"},
 		{"已切换至 东京 03：响应延迟持续超过阈值", "accent"},
 		{"直连模式不自动切换", "gray"},
 		{"当前全局路径未经过此分组", "gray"},

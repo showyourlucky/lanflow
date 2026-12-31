@@ -38,6 +38,7 @@ func init() {
 			"已切换至 %s：%s":                     "Switched to %s: %s",
 			"分组「%s」自动固定切换：%s → %s，原因：%s":     "Group [%s] automatically fixed from %s to %s; reason: %s",
 			"没有检测通过的备用节点，保留当前节点":             "No backup node passed the checks. Keeping the current node.",
+			"备用节点下载检测冷却，本次保留当前节点":             "Backup node download test is cooling down. Keeping the current node.",
 			"分组「%s」%s，原因：%s":                 "Group [%s] %s; reason: %s",
 			"控制器不可用，暂不判断节点状态：%w":             "Controller unavailable. Node health cannot be assessed: %w",
 			"确认测试地址无效：%w":                    "Invalid confirmation test URL: %w",

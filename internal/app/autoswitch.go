@@ -118,23 +118,53 @@ type autoSwitchRun struct {
 	retryReason                                  string
 	retryProbeNode                               string // 与 retryReason 绑定的确认时实际探测节点，防止子组换点后沿用旧故障
 	lastDownloadProbeNode                        string // 与 lastDownload 绑定的实际探测节点，子组换点后清空旧节点组内配额
-	cancel                                       context.CancelFunc
+	// 固定失效回退到健康未降权子组且无可用普通直属候选而被保留时，绑定当前回退态（原固定目标、实际叶、外组成员列表与降权版本）；
+	// 同一回退态下有真实业务异常信号时先放行普通检查，避免固定回退反复抢占造成调度饥饿。
+	fixedRetainedTarget  string
+	fixedRetainedProbe   string
+	fixedRetainedMembers []string
+	fixedRetainedDepVer  uint64
+	cancel               context.CancelFunc
+}
+
+// clearFixedRetained 清除当前运行记录上绑定的健康子组保留标记，避免跨状态或跨变更残留。
+func (r *autoSwitchRun) clearFixedRetained() {
+	if r == nil {
+		return
+	}
+	r.fixedRetainedTarget = ""
+	r.fixedRetainedProbe = ""
+	r.fixedRetainedMembers = nil
+	r.fixedRetainedDepVer = 0
+}
+
+// matchesFixedRetained 判断当前固定回退态是否仍与此前已确认保留的健康子组完全一致。
+func (r *autoSwitchRun) matchesFixedRetained(fixed, probe string, members []string, depVer uint64) bool {
+	return r != nil &&
+		fixed != "" &&
+		probe != "" &&
+		r.fixedRetainedTarget == fixed &&
+		r.fixedRetainedProbe == probe &&
+		r.fixedRetainedDepVer == depVer &&
+		slices.Equal(r.fixedRetainedMembers, members)
 }
 
 // autoCheckDispatch 保存调度锁内捕获的触发来源，防止派发到取锁间隙丢失触发源或吞掉同帧真实日志。
 type autoCheckDispatch struct {
-	probeNode      string // 派发时解析出的实际节点，不能用后续连接帧更新过的 r.probeNode 代替
-	low            bool   // 本轮是否由持续低速窗口触发
-	fromLog        bool   // 本轮是否消费了独立到达的拨号失败日志
-	fromStall      bool   // 本轮是否由目标级假活/零回包触发
-	fromSlowTTFB   bool   // 本轮是否由多连接慢首包（网页加载转圈慢）触发
-	target         string // 触发来源携带的外网目标 host:port，供目标级 A/B 差分对照使用
-	fixedFallback  string // 固定节点失效回退时的原固定节点名（g.Fixed），非空表示固定回退接管
-	retryReason    string // 派发时已有的重试原因
-	retryProbeNode string // 与 retryReason 绑定的确认时实际节点
-	lowGen         uint64 // 派发时的低速窗口代次
-	logSeq         uint64 // 派发时的拨号失败日志序号
-	hardFailure    bool   // 派发时捕获的明确连接超时信号
+	probeNode       string   // 派发时解析出的实际节点，不能用后续连接帧更新过的 r.probeNode 代替
+	low             bool     // 本轮是否由持续低速窗口触发
+	fromLog         bool     // 本轮是否消费了独立到达的拨号失败日志
+	fromStall       bool     // 本轮是否由目标级假活/零回包触发
+	fromSlowTTFB    bool     // 本轮是否由多连接慢首包（网页加载转圈慢）触发
+	target          string   // 触发来源携带的外网目标 host:port，供目标级 A/B 差分对照使用
+	fixedFallback   string   // 固定节点失效回退时的原固定节点名（g.Fixed），非空表示固定回退接管
+	excludeNode     string   // 普通检查路径须额外排除的直属成员（健康子组保留期间仍失效的原固定目标 g.Fixed，同时作为在途固定锚点）
+	retainedMembers []string // 保留态普通检查派发时的外组成员快照，用于提交、负缓存与重试写入前复核成员未变
+	retryReason     string   // 派发时已有的重试原因
+	retryProbeNode  string   // 与 retryReason 绑定的确认时实际节点
+	lowGen          uint64   // 派发时的低速窗口代次
+	logSeq          uint64   // 派发时的拨号失败日志序号
+	hardFailure     bool     // 派发时捕获的明确连接超时信号
 }
 
 type autoDownloadResult struct {
@@ -829,11 +859,17 @@ func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []mod
 			r.stallTarget = ""
 			r.logTarget = ""
 			r.hardLogPending = false
+			r.clearFixedRetained()
 		}
 		if probeOK {
 			r.probeNode = curProbe
 		} else {
 			r.probeNode = ""
+		}
+		// 仅在同一固定回退态（原固定目标、实际叶、外组成员与降权版本均未变化）下维持保留标记；其余情形立即撤销。
+		fixedRetained := fixedFallback && probeOK && r.matchesFixedRetained(g.Fixed, curProbe, g.All, s.manualAutoDeprioritizedVer[g.Name])
+		if !fixedRetained {
+			r.clearFixedRetained()
 		}
 		if r.lastDownloadProbeNode != "" && (!probeOK || curProbe != r.lastDownloadProbeNode) {
 			r.lastDownload = time.Time{}
@@ -869,7 +905,6 @@ func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []mod
 			}
 		}
 		ready := !r.busy && !now.Before(r.cooldown)
-		fromFixed := fixedFallback && ready
 		fromStall := (stalledNow || r.stallPending) && ready
 		fromSlow := (slowNow || r.slowPending) && ready
 		if stallTarget == "" && r.stallPending {
@@ -880,7 +915,11 @@ func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []mod
 		if r.retryReason == i18n.T("下载速度持续低于阈值") && r.lowSince.IsZero() && !r.logPending {
 			fromError = false
 		}
-		if !low && !fromError && !fromStall && !fromSlow && !fromFixed {
+		hasBusiness := low || fromError || fromStall || fromSlow
+		// 首次固定失效回退仍拥有最高接管优先权；同一回退态已确认保留健康子组后，若存在真实业务异常信号，
+		// 先放行普通业务检查（并排除仍失效的原固定目标），仅在无业务信号时由固定回退复核。
+		fromFixed := fixedFallback && ready && !(fixedRetained && hasBusiness)
+		if !hasBusiness && !fromFixed {
 			continue
 		}
 		if fromFixed {
@@ -905,19 +944,27 @@ func (s *Service) autoObserveWithClosedLocked(now time.Time, conns, closed []mod
 		} else if fromStall && stallTarget != "" {
 			target = stallTarget
 		}
+		excludeNode := ""
+		var retainedMembers []string
+		if fixedRetained {
+			excludeNode = g.Fixed
+			retainedMembers = slices.Clone(g.All)
+		}
 		// 在调度锁内完整捕获触发来源随任务传递，避免派发到任务取锁间隙丢失来源或吞掉同帧真实日志。
 		dispatch := autoCheckDispatch{
-			probeNode:      curProbe,
-			low:            low,
-			fromLog:        r.logPending && fromError,
-			fromStall:      fromStall,
-			fromSlowTTFB:   fromSlow,
-			target:         target,
-			retryReason:    r.retryReason,
-			retryProbeNode: r.retryProbeNode,
-			lowGen:         r.lowGen,
-			logSeq:         r.logSeq,
-			hardFailure:    r.hardLogPending,
+			probeNode:       curProbe,
+			low:             low,
+			fromLog:         r.logPending && fromError,
+			fromStall:       fromStall,
+			fromSlowTTFB:    fromSlow,
+			target:          target,
+			excludeNode:     excludeNode,
+			retainedMembers: retainedMembers,
+			retryReason:     r.retryReason,
+			retryProbeNode:  r.retryProbeNode,
+			lowGen:          r.lowGen,
+			logSeq:          r.logSeq,
+			hardFailure:     r.hardLogPending,
 		}
 		r.busy = true
 		r.errorPending = false
@@ -1083,28 +1130,39 @@ func (s *Service) autoDispatchFromLogLocked(now time.Time) bool {
 		if r == nil || !r.logPending || r.busy || now.Before(r.cooldown) || r.commitTarget != "" || r.unfixPending || r.node != g.Now {
 			continue
 		}
-		// 固定节点失效回退保留给连接帧按 fromFixed 独立接管。
-		if g.CanFix() && g.Fixed != "" && g.Now != "" && g.Now != "COMPATIBLE" && hasLoadedMembers(g.All) && g.Fixed != g.Now {
-			continue
-		}
 		curProbe, probeOK := resolveAutoProbeNode(s.state.proxies, byName, g.Now)
 		if !probeOK || (r.probeNode != "" && curProbe != r.probeNode) {
 			continue
 		}
+		fixedFallback := g.CanFix() && g.Fixed != "" && g.Now != "" && g.Now != "COMPATIBLE" && hasLoadedMembers(g.All) && g.Fixed != g.Now
+		fixedRetained := fixedFallback && r.matchesFixedRetained(g.Fixed, curProbe, g.All, s.manualAutoDeprioritizedVer[g.Name])
+		// 首次固定节点失效回退保留给连接帧按 fromFixed 独立接管；
+		// 同一回退态已确认保留健康子组时，放行实时拨号失败日志立即派发，并排除仍失效的原固定目标。
+		if fixedFallback && !fixedRetained {
+			continue
+		}
+		excludeNode := ""
+		var retainedMembers []string
+		if fixedRetained {
+			excludeNode = g.Fixed
+			retainedMembers = slices.Clone(g.All)
+		}
 		r.probeNode = curProbe
 		low := !r.lowSince.IsZero() && now.Sub(r.lowSince) >= time.Duration(cfg.LowSeconds)*time.Second && (r.lastDownload.IsZero() || now.Sub(r.lastDownload) >= autoDownloadCooldown)
 		dispatch := autoCheckDispatch{
-			probeNode:      curProbe,
-			low:            low,
-			fromLog:        true,
-			fromStall:      r.stallPending,
-			fromSlowTTFB:   r.slowPending,
-			target:         r.logTarget,
-			retryReason:    r.retryReason,
-			retryProbeNode: r.retryProbeNode,
-			lowGen:         r.lowGen,
-			logSeq:         r.logSeq,
-			hardFailure:    r.hardLogPending,
+			probeNode:       curProbe,
+			low:             low,
+			fromLog:         true,
+			fromStall:       r.stallPending,
+			fromSlowTTFB:    r.slowPending,
+			target:          r.logTarget,
+			excludeNode:     excludeNode,
+			retainedMembers: retainedMembers,
+			retryReason:     r.retryReason,
+			retryProbeNode:  r.retryProbeNode,
+			lowGen:          r.lowGen,
+			logSeq:          r.logSeq,
+			hardFailure:     r.hardLogPending,
 		}
 		if dispatch.target == "" && r.stallPending {
 			dispatch.target = r.stallTarget
@@ -1271,6 +1329,26 @@ func (s *Service) autoFixedFallbackValidLocked(group, fixed string) bool {
 	return false
 }
 
+// autoRetainedAnchorValidLocked 复核保留态普通检查或候选筛选所依据的原固定失效回退态与外组成员快照未发生变化。
+// 非保留态任务（fixed == "" 且 len(members) == 0）直接返回 true，不影响常规普通检查路径。
+func (s *Service) autoRetainedAnchorValidLocked(group, fixed string, members []string) bool {
+	if fixed == "" && len(members) == 0 {
+		return true
+	}
+	if fixed != "" && !s.autoFixedFallbackValidLocked(group, fixed) {
+		return false
+	}
+	if len(members) == 0 {
+		return true
+	}
+	for _, g := range s.state.proxies.Groups {
+		if g.Name == group {
+			return slices.Equal(g.All, members)
+		}
+	}
+	return false
+}
+
 // autoHandlesFixedFallbackLocked 判断该分组的固定失效回退当前是否由自动切换实时接管（用于在刷新快照时抑制抢跑警告 Toast）。
 func (s *Service) autoHandlesFixedFallbackLocked(g model.ProxyGroup) bool {
 	if s.state.st.Core != model.CoreRunning || s.state.settings.Mode == model.ModeDirect {
@@ -1320,6 +1398,13 @@ func (s *Service) autoCheckValid(group string, r *autoSwitchRun, cfg model.AutoS
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.autoCheckValidLocked(group, r, cfg, probeNode, checkLow, lowGen)
+}
+
+func (s *Service) autoCheckValidWithRetained(group string, r *autoSwitchRun, cfg model.AutoSwitchSettings, probeNode string, checkLow bool, lowGen uint64, retainedFixed string, retainedMembers []string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.autoCheckValidLocked(group, r, cfg, probeNode, checkLow, lowGen) &&
+		s.autoRetainedAnchorValidLocked(group, retainedFixed, retainedMembers)
 }
 
 // autoWait 只用于可疑节点的确认轮次，服务停止时立即取消。

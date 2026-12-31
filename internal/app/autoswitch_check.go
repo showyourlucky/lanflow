@@ -31,6 +31,9 @@ const (
 // 内部哨兵错误：提交阶段发现该分组手动降权集合已变化，由调用方放弃过期决策并重新评估，不对外展示。
 var errAutoDeprioritizedChanged = errors.New("auto deprioritized changed")
 
+// 内部哨兵错误：非保留态常规故障切换提交降权兜底候选时发现外组成员集合已变化，触发有界重筛，不对外展示。
+var errAutoMembersChanged = errors.New("auto switch group members changed")
+
 // 冷却只限制当前节点的下载，不能阻止遍历其他候选。
 var errAutoDownloadCooling = i18n.Error("下载检测冷却中")
 
@@ -64,6 +67,7 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 	retryReason := ""
 	stale := false
 	switched := false
+	keepLowWindow := false // 固定回退单纯保留健康子组时维持正常冷却但不打断正在累计的有效低速窗口
 	deferCheckLow := false // 仅无独立真实错误且属于纯带宽收尾时启用 defer 锁内代次复核，保留控制器与非带宽错误文案
 	download := dispatch.low
 	var probeNode, oldNode string
@@ -85,7 +89,8 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 					r.cooldown = s.d.now().Add(2 * time.Second)
 					// 候选阶段遇忙时在同一把锁内复核指针+实际节点+代次，且不得覆盖更晚到达的拨号失败日志。
 					if retryReason != "" {
-						if s.autoCheckValidLocked(group, r, cfg, probeNode, retryReason == i18n.T("下载速度持续低于阈值"), dispatch.lowGen) {
+						if s.autoCheckValidLocked(group, r, cfg, probeNode, retryReason == i18n.T("下载速度持续低于阈值"), dispatch.lowGen) &&
+							s.autoRetainedAnchorValidLocked(group, dispatch.excludeNode, dispatch.retainedMembers) {
 							if r.logSeq == dispatch.logSeq {
 								r.retryReason = retryReason
 								r.retryProbeNode = probeNode
@@ -116,7 +121,9 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 						}
 					}
 				} else {
-					r.lowSince = time.Time{}
+					if !keepLowWindow {
+						r.lowSince = time.Time{}
+					}
 					r.cooldown = s.d.now().Add(time.Duration(cfg.CooldownSeconds) * time.Second)
 				}
 			}
@@ -164,6 +171,8 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 			if !s.autoFixedFallbackValidLocked(group, dispatch.fixedFallback) {
 				staleStart = true
 			}
+		} else if !s.autoRetainedAnchorValidLocked(group, dispatch.excludeNode, dispatch.retainedMembers) {
+			staleStart = true
 		} else if dispatch.fromLog || dispatch.fromStall || dispatch.fromSlowTTFB {
 			// 同帧消费了真实拨号失败日志、假活或慢首包信号：若带宽窗口同时恢复，仅关闭下载分支，保留连接确认。
 			if lowBroken {
@@ -189,7 +198,7 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 	}
 	s.em.emit(TopicProxies)
 	if dispatch.fixedFallback != "" {
-		status, retrySoon, stale, switched = s.autoHandleFixedFallback(ctx, group, oldNode, probeNode, r, cfg, dispatch)
+		status, retrySoon, stale, switched, keepLowWindow = s.autoHandleFixedFallbackWithRetain(ctx, group, oldNode, probeNode, r, cfg, dispatch)
 		return
 	}
 	// 内核明确报告 TCP 连接超时时，优先做目标级差分；若找到可达候选则直接切换。
@@ -213,7 +222,9 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 		hardDiffFallbackStatus = diffRes.status
 	}
 	validDownloadLocked := func() bool {
-		return ctx.Err() == nil && s.autoCheckValidLocked(group, r, cfg, probeNode, true, dispatch.lowGen)
+		return ctx.Err() == nil &&
+			s.autoCheckValidLocked(group, r, cfg, probeNode, true, dispatch.lowGen) &&
+			s.autoRetainedAnchorValidLocked(group, dispatch.excludeNode, dispatch.retainedMembers)
 	}
 	validDownload := func() bool {
 		s.mu.RLock()
@@ -303,13 +314,19 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 	}
 	bandwidthReason := reason == i18n.T("下载速度持续低于阈值")
 	deferCheckLow = bandwidthReason && !dispatch.fromLog && !dispatch.fromStall && !dispatch.fromSlowTTFB
+	isRetained := dispatch.excludeNode != "" || len(dispatch.retainedMembers) > 0
+	hasCoolingHealthyNormal := false
 	for reeval := 0; reeval < autoDepReevalMax; reeval++ {
 		depVer := s.manualAutoDeprioritizedVersion(group)
-		hasCoolingHealthyNormal := false
+		// 每轮重筛均须重置该标记，避免因降权或成员变化触发重算后残留上一轮冷却拦截结论。
+		hasCoolingHealthyNormal = false
 		depChanged := false
-		for _, node := range s.orderedAutoCandidates(ctx, group, probeNode, cfg) {
-			// 外组选子组且当前实际节点也在外组候选列表中时，跳过该节点避免固定到同一个实际节点。
-			if node == probeNode {
+		membersChanged := false
+		candidates, screenedMembers := s.orderedAutoCandidatesWithMembers(ctx, group, probeNode, cfg)
+		for _, node := range candidates {
+			// 外组选子组且当前实际节点也在外组候选列表中时，跳过该节点避免固定到同一个实际节点；
+			// 健康子组保留期间普通检查亦排除仍失效的原固定目标。
+			if node == probeNode || (dispatch.excludeNode != "" && node == dispatch.excludeNode) {
 				continue
 			}
 			deprioritized := s.isManualAutoDeprioritized(group, node)
@@ -318,7 +335,7 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 			if deprioritized && hasCoolingHealthyNormal {
 				continue
 			}
-			if !s.autoCheckValid(group, r, cfg, probeNode, bandwidthReason, dispatch.lowGen) || ctx.Err() != nil {
+			if !s.autoCheckValidWithRetained(group, r, cfg, probeNode, bandwidthReason, dispatch.lowGen, dispatch.excludeNode, dispatch.retainedMembers) || ctx.Err() != nil {
 				if ctx.Err() == nil {
 					stale = true
 				}
@@ -349,10 +366,25 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 				}
 				continue
 			}
-			commitOpts := autoCommitOptions{checkDepVer: true, depVer: depVer, disconnectStale: true}
+			commitOpts := autoCommitOptions{
+				fixedFallback:   dispatch.excludeNode,
+				retainedMembers: dispatch.retainedMembers,
+				checkDepVer:     true,
+				depVer:          depVer,
+				disconnectStale: true,
+			}
+			// 非保留态提交手动降权兜底候选时，携带本轮实际筛选成员快照与版本同锁核对，
+			// 防止探测期间外部刷新新增健康普通成员却仍固定降权节点；保留态继续严格使用派发锚点与快照。
+			if !isRetained && deprioritized {
+				commitOpts.screenedMembers = screenedMembers
+			}
 			if err := s.autoCommitWith(group, node, probeNode, r, cfg, bandwidthReason, dispatch.lowGen, commitOpts); err != nil {
 				if errors.Is(err, errAutoDeprioritizedChanged) {
 					depChanged = true
+					break
+				}
+				if errors.Is(err, errAutoMembersChanged) {
+					membersChanged = true
 					break
 				}
 				if errors.Is(err, errAutoStale) {
@@ -372,9 +404,26 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 			s.autoNotify(group, node, reason)
 			return
 		}
-		// 若遍历或提交期间该分组降权状态发生变化，放弃本轮旧排序结论并重新评估，避免过期提交或漏探新恢复的普通节点。
-		if depChanged || s.manualAutoDeprioritizedVersion(group) != depVer {
+		// 非保留态若本轮未切换且筛选后外部成员列表已变化，同样触发有界重筛以便立即检查新加入的普通候选。
+		if !isRetained && !membersChanged && len(screenedMembers) > 0 {
+			s.mu.RLock()
+			membersChanged = !s.autoRetainedAnchorValidLocked(group, "", screenedMembers)
+			s.mu.RUnlock()
+		}
+		// 若遍历或提交期间该分组降权状态或非保留态成员列表发生变化，放弃本轮旧排序结论并重新评估，避免过期提交或漏探新普通节点。
+		if depChanged || membersChanged || s.manualAutoDeprioritizedVersion(group) != depVer {
 			if reeval+1 >= autoDepReevalMax {
+				// 触及重筛上限时，若本次确认的故障任务仍有效且未落后于新日志，保留待重试状态避免无故丢失重试机会。
+				s.mu.Lock()
+				valid := ctx.Err() == nil &&
+					s.autoCheckValidLocked(group, r, cfg, probeNode, bandwidthReason, dispatch.lowGen) &&
+					s.autoRetainedAnchorValidLocked(group, dispatch.excludeNode, dispatch.retainedMembers)
+				if valid && r.logSeq == dispatch.logSeq {
+					r.errorPending = true
+					r.retryReason = reason
+					r.retryProbeNode = probeNode
+				}
+				s.mu.Unlock()
 				stale = ctx.Err() == nil
 				return
 			}
@@ -382,9 +431,11 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 		}
 		break
 	}
-	// 候选全部失败时在同一把锁内复核指针、实际节点与低速代次，且不得覆盖更晚到达的拨号失败日志。
+	// 候选全部失败时在同一把锁内复核指针、实际节点、低速代次及保留态固定锚点/成员快照，且不得覆盖更晚到达的拨号失败日志。
 	s.mu.Lock()
-	valid := ctx.Err() == nil && s.autoCheckValidLocked(group, r, cfg, probeNode, bandwidthReason, dispatch.lowGen)
+	valid := ctx.Err() == nil &&
+		s.autoCheckValidLocked(group, r, cfg, probeNode, bandwidthReason, dispatch.lowGen) &&
+		s.autoRetainedAnchorValidLocked(group, dispatch.excludeNode, dispatch.retainedMembers)
 	if valid && r.logSeq == dispatch.logSeq {
 		r.errorPending = true
 		r.retryReason = reason
@@ -395,6 +446,13 @@ func (s *Service) autoCheckWith(group string, r *autoSwitchRun, cfg model.AutoSw
 		if ctx.Err() == nil {
 			stale = true
 		}
+		return
+	}
+	if hasCoolingHealthyNormal {
+		// 存在近期有效样本达标但处于 5 分钟防刷流下载冷却的普通备用节点，
+		// 本次刻意保留当前节点并保持重试登记，不按全败输出警告日志。
+		status = i18n.T("备用节点下载检测冷却，本次保留当前节点")
+		s.alog.Infof(i18n.T("分组「%s」%s，原因：%s"), group, status, reason)
 		return
 	}
 	status = i18n.T("没有检测通过的备用节点，保留当前节点")
@@ -508,11 +566,20 @@ func autoResponseTimeWithTimeout(ctx context.Context, client *http.Client, addre
 //     调用内核原生 ProxyDelay 对前 6 个未知候选并发执行一次 2 秒竞速预筛（不占 probeExitMu），
 //     将实测最低延迟的健康节点排到队首、超时死节点推后，避免按列表顺序盲摸慢节点或串行卡在死节点上。
 func (s *Service) orderedAutoCandidates(ctx context.Context, group, probeNode string, cfg model.AutoSwitchSettings) []string {
+	nodes, _ := s.orderedAutoCandidatesWithMembers(ctx, group, probeNode, cfg)
+	return nodes
+}
+
+// orderedAutoCandidatesWithMembers 返回按优先级排序后的候选节点及同一把读锁内捕获的外组成员列表快照，
+// 供固定回退绑定保留标记与提交前成员复核使用，防止探测期间新加入的未筛成员被误当成已检查。
+func (s *Service) orderedAutoCandidatesWithMembers(ctx context.Context, group, probeNode string, cfg model.AutoSwitchSettings) ([]string, []string) {
 	s.refreshProxiesIfStaleForAuto(ctx)
 	s.mu.RLock()
 	var nodes []string
+	var members []string
 	for _, g := range s.state.proxies.Groups {
 		if g.Name == group {
+			members = slices.Clone(g.All)
 			nodes = autoCandidates(g, s.state.proxies)
 			break
 		}
@@ -526,7 +593,7 @@ func (s *Service) orderedAutoCandidates(ctx context.Context, group, probeNode st
 	slices.SortStableFunc(nodes, func(a, b string) int { return cmp.Compare(baseRank[a], baseRank[b]) })
 
 	if s.d.ctrl == nil || ctx.Err() != nil {
-		return nodes
+		return nodes, members
 	}
 	unknownVal := cfg.SlowDelayMs + 1
 	faultVal := cfg.SlowDelayMs + 2
@@ -546,7 +613,7 @@ func (s *Service) orderedAutoCandidates(ctx context.Context, group, probeNode st
 		}
 	}
 	if hasKnownTop || len(toPrefilter) < 2 {
-		return nodes
+		return nodes, members
 	}
 	primary, _ := s.delayParams()
 	pCtx, cancel := context.WithTimeout(ctx, autoPrefilterTimeout)
@@ -568,7 +635,7 @@ func (s *Service) orderedAutoCandidates(ctx context.Context, group, probeNode st
 	}
 	wg.Wait()
 	if ctx.Err() != nil {
-		return nodes
+		return nodes, members
 	}
 
 	// 5 层评分：实测达标(1..SlowDelayMs) < 未预筛未知(+1) < 实测超慢(+2) < 实测超时失败(+3) < 近期已确认故障(+4)。
@@ -591,7 +658,7 @@ func (s *Service) orderedAutoCandidates(ctx context.Context, group, probeNode st
 		}
 	}
 	slices.SortStableFunc(nodes, func(a, b string) int { return cmp.Compare(score[a], score[b]) })
-	return nodes
+	return nodes, members
 }
 
 // autoConfirm 的计数只属于本轮异常确认，避免历史偶发错误累积成切换。
@@ -661,22 +728,23 @@ func (s *Service) autoTryDegradedSwitch(ctx context.Context, group, oldNode, pro
 	if maxFast < 1 || curDelay-maxFast < autoDegradedMinSaveMs {
 		return "", false, false, false
 	}
+	// 跨降权重算累计单次任务的候选响应实测次数，确保单次体验择优总计不超过 3 次。
+	totalChecked := 0
 	for reeval := 0; reeval < autoDepReevalMax; reeval++ {
 		depVer := s.manualAutoDeprioritizedVersion(group)
 		depChanged := false
-		checked := 0
 		for _, node := range s.orderedAutoCandidates(ctx, group, probeNode, cfg) {
-			// 体验择优属于当前节点仍可用时的相对优化，绝不主动切换到手动降权节点。
-			if node == probeNode || s.isManualAutoDeprioritized(group, node) {
+			// 体验择优属于当前节点仍可用时的相对优化，绝不主动切换到手动降权节点，并排除仍失效的原固定目标。
+			if node == probeNode || (dispatch.excludeNode != "" && node == dispatch.excludeNode) || s.isManualAutoDeprioritized(group, node) {
 				continue
 			}
-			if checked >= 3 {
+			if totalChecked >= 3 {
 				break
 			}
-			if !s.autoCheckValid(group, r, cfg, probeNode, false, dispatch.lowGen) || ctx.Err() != nil {
+			if !s.autoCheckValidWithRetained(group, r, cfg, probeNode, false, dispatch.lowGen, dispatch.excludeNode, dispatch.retainedMembers) || ctx.Err() != nil {
 				return "", false, ctx.Err() == nil, false
 			}
-			checked++
+			totalChecked++
 			candDelay, err := s.autoResponseWithTimeout(ctx, node, cfg, autoCandidateReqTimeout(cfg))
 			if err != nil {
 				retrySoon = errors.Is(err, errAutoProbeBusy)
@@ -711,7 +779,13 @@ func (s *Service) autoTryDegradedSwitch(ctx context.Context, group, oldNode, pro
 				}
 			}
 			reason := i18n.T("响应延迟明显劣化，已切至更优节点")
-			commitOpts := autoCommitOptions{checkDepVer: true, depVer: depVer, disconnectStale: true}
+			commitOpts := autoCommitOptions{
+				fixedFallback:   dispatch.excludeNode,
+				retainedMembers: dispatch.retainedMembers,
+				checkDepVer:     true,
+				depVer:          depVer,
+				disconnectStale: true,
+			}
 			if err := s.autoCommitWith(group, node, probeNode, r, cfg, false, dispatch.lowGen, commitOpts); err != nil {
 				if errors.Is(err, errAutoDeprioritizedChanged) {
 					depChanged = true
@@ -731,7 +805,8 @@ func (s *Service) autoTryDegradedSwitch(ctx context.Context, group, oldNode, pro
 			return status, false, false, true
 		}
 		if depChanged || s.manualAutoDeprioritizedVersion(group) != depVer {
-			if reeval+1 >= autoDepReevalMax {
+			// 降权版本已变且重算达到上限或单次任务探测额度耗尽时，按 stale 结束过期任务。
+			if reeval+1 >= autoDepReevalMax || totalChecked >= 3 {
 				return "", false, ctx.Err() == nil, false
 			}
 			continue
@@ -885,10 +960,12 @@ func (s *Service) autoMeasure(ctx context.Context, node string, cfg model.AutoSw
 
 // autoCommitOptions 控制自动切换提交阶段的附加校验与旧连接清理策略。
 type autoCommitOptions struct {
-	fixedFallback   string // 固定失效回退接管时校验原固定目标未被外部修改或恢复
-	checkDepVer     bool   // 是否在同一锁内复核分组手动降权版本号未变
-	depVer          uint64 // 本轮候选筛选开始前读取的分组手动降权版本号
-	disconnectStale bool   // 全局 DisconnectOnSwitch 关闭时是否清理旧故障节点路径上的存量连接
+	fixedFallback   string   // 固定失效回退接管或保留态普通检查时校验原固定目标未被外部修改或恢复
+	retainedMembers []string // 保留态普通检查或候选筛选时校验外组成员集合未发生外部增删变更（不匹配返回 errAutoStale）
+	screenedMembers []string // 非保留态提交降权兜底候选时校验外组成员集合未变（不匹配返回 errAutoMembersChanged 供有界重筛）
+	checkDepVer     bool     // 是否在同一锁内复核分组手动降权版本号未变
+	depVer          uint64   // 本轮候选筛选开始前读取的分组手动降权版本号
+	disconnectStale bool     // 全局 DisconnectOnSwitch 关闭时是否清理旧故障节点路径上的存量连接
 }
 
 // autoCommit 与手动选择互斥，并在配置操作锁内重新确认任务、选择链与低速窗口仍有效。
@@ -896,7 +973,7 @@ func (s *Service) autoCommit(group, node, probeNode string, r *autoSwitchRun, cf
 	return s.autoCommitWith(group, node, probeNode, r, cfg, checkLow, lowGen, autoCommitOptions{disconnectStale: true})
 }
 
-// autoCommitWith 在基础提交校验之外，支持固定失效回退校验、降权版本号一致性复核与按场景控制旧连接清理。
+// autoCommitWith 在基础提交校验之外，支持固定失效回退与成员快照校验、降权版本号一致性复核与按场景控制旧连接清理。
 func (s *Service) autoCommitWith(group, node, probeNode string, r *autoSwitchRun, cfg model.AutoSwitchSettings, checkLow bool, lowGen uint64, opts autoCommitOptions) error {
 	// 手动选择可能正在等控制器响应，排队期间先让其他设置操作继续。
 	s.autoSelectMu.Lock()
@@ -904,13 +981,18 @@ func (s *Service) autoCommitWith(group, node, probeNode string, r *autoSwitchRun
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.mu.Lock()
-	if !s.autoCheckValidLocked(group, r, cfg, probeNode, checkLow, lowGen) || !s.autoFixedFallbackValidLocked(group, opts.fixedFallback) {
+	if !s.autoCheckValidLocked(group, r, cfg, probeNode, checkLow, lowGen) ||
+		!s.autoRetainedAnchorValidLocked(group, opts.fixedFallback, opts.retainedMembers) {
 		s.mu.Unlock()
 		return errAutoStale
 	}
 	if opts.checkDepVer && s.manualAutoDeprioritizedVer[group] != opts.depVer {
 		s.mu.Unlock()
 		return errAutoDeprioritizedChanged
+	}
+	if len(opts.screenedMembers) > 0 && !s.autoRetainedAnchorValidLocked(group, "", opts.screenedMembers) {
+		s.mu.Unlock()
+		return errAutoMembersChanged
 	}
 	// 在调用控制器前登记提交目标，使 selectProxy 刷新快照期间的连接回调不会误替换本记录。
 	oldMember := r.node
@@ -950,6 +1032,7 @@ func (s *Service) autoCommitWith(group, node, probeNode string, r *autoSwitchRun
 		r.lastDownload = time.Time{}
 		r.lastDownloadProbeNode = ""
 		r.lowSince = time.Time{}
+		r.clearFixedRetained()
 	}
 	s.mu.Unlock()
 	if opts.disconnectStale {
@@ -964,6 +1047,11 @@ func (s *Service) autoCommitWith(group, node, probeNode string, r *autoSwitchRun
 // 若内核回退节点已被手动降权，优先在未降权候选中寻找健康节点（未确认回退节点故障时保留其健康存量连接），
 // 仅在所有未降权节点均不可用时才兜底固定回退节点或其他已降权候选。
 func (s *Service) autoHandleFixedFallback(ctx context.Context, group, oldNode, probeNode string, r *autoSwitchRun, cfg model.AutoSwitchSettings, dispatch autoCheckDispatch) (status string, retrySoon, stale, switched bool) {
+	status, retrySoon, stale, switched, _ = s.autoHandleFixedFallbackWithRetain(ctx, group, oldNode, probeNode, r, cfg, dispatch)
+	return
+}
+
+func (s *Service) autoHandleFixedFallbackWithRetain(ctx context.Context, group, oldNode, probeNode string, r *autoSwitchRun, cfg model.AutoSwitchSettings, dispatch autoCheckDispatch) (status string, retrySoon, stale, switched, retained bool) {
 	status = i18n.T("监测中")
 	stillValid := func() bool {
 		s.mu.RLock()
@@ -971,7 +1059,7 @@ func (s *Service) autoHandleFixedFallback(ctx context.Context, group, oldNode, p
 		return ctx.Err() == nil && s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen) && s.autoFixedFallbackValidLocked(group, dispatch.fixedFallback)
 	}
 	if !stillValid() {
-		return status, false, ctx.Err() == nil, false
+		return status, false, ctx.Err() == nil, false, false
 	}
 
 	// recordFaults 在任务仍有效时将已确认不可用的节点记入故障降权，并返回当前回退节点是否可直接固定。
@@ -995,9 +1083,10 @@ func (s *Service) autoHandleFixedFallback(ctx context.Context, group, oldNode, p
 	}
 
 	// commitTarget 返回 done（流程已终结）和 depChanged（提交时发现降权版本变化需重算）。
-	commitTarget := func(target, fromLabel, reason string, depVer uint64, disconnectStale bool) (done, depChanged bool) {
+	commitTarget := func(target, fromLabel, reason string, depVer uint64, disconnectStale bool, screenedMembers []string) (done, depChanged bool) {
 		opts := autoCommitOptions{
 			fixedFallback:   dispatch.fixedFallback,
+			retainedMembers: screenedMembers,
 			checkDepVer:     true,
 			depVer:          depVer,
 			disconnectStale: disconnectStale,
@@ -1022,8 +1111,12 @@ func (s *Service) autoHandleFixedFallback(ctx context.Context, group, oldNode, p
 		return true, false
 	}
 
+	// candCache 在单次固定回退任务内跨重算复用已确定的候选通用探测结果（成功或失败），
+	// 避免版本变化重算时重复探测同一候选；忙、取消、失效与控制器错误不写入缓存，曾成功但提交被拒的候选仍可重新参与提交。
+	candCache := map[string]bool{}
+
 	// tryCandidates 按要求筛选未降权或已降权候选；返回 done（已切换/出错/失效）与 depChanged（需重算）。
-	tryCandidates := func(nodes []string, onlyNormal, onlyDeprioritized bool, reason string, depVer uint64, disconnectStale bool) (done, depChanged bool) {
+	tryCandidates := func(nodes, screenedMembers []string, onlyNormal, onlyDeprioritized bool, reason string, depVer uint64, disconnectStale bool) (done, depChanged bool) {
 		for _, node := range nodes {
 			if node == probeNode || node == dispatch.fixedFallback {
 				continue
@@ -1036,22 +1129,27 @@ func (s *Service) autoHandleFixedFallback(ctx context.Context, group, oldNode, p
 				stale = ctx.Err() == nil
 				return true, false
 			}
-			candOK, candErr := s.autoCandidateWith(ctx, node, cfg, false, nil, nil)
-			if candErr != nil {
-				if errors.Is(candErr, errAutoStale) {
-					stale = true
+			candOK, cached := candCache[node]
+			if !cached {
+				var candErr error
+				candOK, candErr = s.autoCandidateWith(ctx, node, cfg, false, nil, nil)
+				if candErr != nil {
+					if errors.Is(candErr, errAutoStale) {
+						stale = true
+						return true, false
+					}
+					retrySoon = errors.Is(candErr, errAutoProbeBusy)
+					if ctx.Err() == nil {
+						status = candErr.Error()
+					}
 					return true, false
 				}
-				retrySoon = errors.Is(candErr, errAutoProbeBusy)
-				if ctx.Err() == nil {
-					status = candErr.Error()
-				}
-				return true, false
+				candCache[node] = candOK
 			}
 			if !candOK {
 				continue
 			}
-			return commitTarget(node, oldNode, reason, depVer, disconnectStale)
+			return commitTarget(node, oldNode, reason, depVer, disconnectStale, screenedMembers)
 		}
 		return false, false
 	}
@@ -1078,9 +1176,29 @@ func (s *Service) autoHandleFixedFallback(ctx context.Context, group, oldNode, p
 	switchReason := i18n.T("固定节点不可用，已切至可用节点")
 	probeChecked := false
 	probeOK := false
+	probeFaultRecorded := false
+	// ensureProbeChecked 在单次固定回退任务内至多探测一次实际回退出口；
+	// 正常完成且确认失败（!aborted && !probeOK）时，在任何基于 depVer 的重算跳转前经 recordFaults 校验记录一次出口故障，
+	// 后续复用 probeOK 时不再重复续期，避免版本变化重算漏记已确认失败的回退出口。
+	ensureProbeChecked := func() (aborted bool) {
+		if probeChecked {
+			return false
+		}
+		ok, stop := checkProbe()
+		if stop {
+			return true
+		}
+		probeChecked = true
+		probeOK = ok
+		if !probeOK && !probeFaultRecorded {
+			recordFaults(false, true)
+			probeFaultRecorded = true
+		}
+		return false
+	}
 	for reeval := 0; reeval < autoDepReevalMax; reeval++ {
 		if !stillValid() {
-			return status, false, ctx.Err() == nil, false
+			return status, false, ctx.Err() == nil, false, false
 		}
 		s.mu.RLock()
 		depVer := s.manualAutoDeprioritizedVer[group]
@@ -1090,34 +1208,32 @@ func (s *Service) autoHandleFixedFallback(ctx context.Context, group, oldNode, p
 		if probeDep {
 			// 内核回退节点已被用户手动降权：先将原固定节点记入故障，并优先寻找未降权的健康候选，避免直接固定已降权节点。
 			recordFaults(true, false)
-			candidates := s.orderedAutoCandidates(ctx, group, probeNode, cfg)
+			candidates, screenedMembers := s.orderedAutoCandidatesWithMembers(ctx, group, probeNode, cfg)
 			// 仅在回退节点已确认故障时清理其旧连接；单纯按优先级从健康回退节点切到普通候选时保留存量连接。
-			if done, depChanged := tryCandidates(candidates, true, false, switchReason, depVer, probeChecked && !probeOK); depChanged {
+			if done, depChanged := tryCandidates(candidates, screenedMembers, true, false, switchReason, depVer, probeChecked && !probeOK); depChanged {
 				continue
 			} else if done {
-				return status, retrySoon, stale, switched
+				return status, retrySoon, stale, switched, false
 			}
 			if s.manualAutoDeprioritizedVersion(group) != depVer {
 				continue
 			}
 			// 所有未降权候选均不可用时，再兜底验证当前已降权的回退节点；健康则直接固定以减少断连。
 			if !stillValid() {
-				return status, false, ctx.Err() == nil, false
+				return status, false, ctx.Err() == nil, false, false
 			}
-			if !probeChecked {
-				ok, aborted := checkProbe()
-				if aborted {
-					return status, retrySoon, stale, false
-				}
-				probeChecked = true
-				probeOK = ok
+			if ensureProbeChecked() {
+				return status, retrySoon, stale, false, false
 			}
-			canFixProbe := recordFaults(false, !probeOK)
+			if s.manualAutoDeprioritizedVersion(group) != depVer {
+				continue
+			}
+			canFixProbe := recordFaults(false, false)
 			if probeOK && canFixProbe {
-				if done, depChanged := commitTarget(probeNode, dispatch.fixedFallback, switchReason, depVer, false); depChanged {
+				if done, depChanged := commitTarget(probeNode, dispatch.fixedFallback, switchReason, depVer, false, screenedMembers); depChanged {
 					continue
 				} else if done {
-					return status, retrySoon, stale, switched
+					return status, retrySoon, stale, switched, false
 				}
 			}
 			if s.manualAutoDeprioritizedVersion(group) != depVer {
@@ -1127,38 +1243,42 @@ func (s *Service) autoHandleFixedFallback(ctx context.Context, group, oldNode, p
 			if probeOK {
 				reason = switchReason
 			}
-			if done, depChanged := tryCandidates(candidates, false, true, reason, depVer, !probeOK); depChanged {
+			if done, depChanged := tryCandidates(candidates, screenedMembers, false, true, reason, depVer, !probeOK); depChanged {
 				continue
 			} else if done {
-				return status, retrySoon, stale, switched
+				return status, retrySoon, stale, switched, false
 			}
 			if s.manualAutoDeprioritizedVersion(group) != depVer {
 				continue
 			}
 			if !stillValid() {
-				return status, false, ctx.Err() == nil, false
+				return status, false, ctx.Err() == nil, false, false
 			}
+			s.mu.Lock()
+			if s.autoRuns[group] == r {
+				r.clearFixedRetained()
+			}
+			s.mu.Unlock()
 			status = i18n.T("没有检测通过的备用节点，保留当前节点")
 			s.alog.Warnf(i18n.T("分组「%s」%s，原因：%s"), group, status, reason)
 			s.notifyFixedFallbackOnAutoFail(group, dispatch.fixedFallback, oldNode)
-			return status, false, false, false
+			return status, false, false, false, false
 		}
 
-		if !probeChecked {
-			ok, aborted := checkProbe()
-			if aborted {
-				return status, retrySoon, stale, false
-			}
-			probeChecked = true
-			probeOK = ok
+		if ensureProbeChecked() {
+			return status, retrySoon, stale, false, false
 		}
-		// 将已失效的原固定具体节点记入故障降权；若当前回退节点也不可用，一并记入故障降权。
-		canFixProbe := recordFaults(true, !probeOK)
+		// 检测回退出口期间若手动降权状态变化，保留已确定的 probeOK（失败已记录一次故障）并立即进入有界重算，避免用过期版本继续排序与探测候选。
+		if s.manualAutoDeprioritizedVersion(group) != depVer {
+			continue
+		}
+		// 将已失效的原固定具体节点记入故障降权；实际回退出口失败已在 ensureProbeChecked 中记录一次且不重复续期。
+		canFixProbe := recordFaults(true, false)
 		if probeOK && canFixProbe {
-			if done, depChanged := commitTarget(probeNode, dispatch.fixedFallback, switchReason, depVer, false); depChanged {
+			if done, depChanged := commitTarget(probeNode, dispatch.fixedFallback, switchReason, depVer, false, nil); depChanged {
 				continue
 			} else if done {
-				return status, retrySoon, stale, switched
+				return status, retrySoon, stale, switched, false
 			}
 		}
 
@@ -1166,25 +1286,73 @@ func (s *Service) autoHandleFixedFallback(ctx context.Context, group, oldNode, p
 		if probeOK {
 			reason = switchReason
 		}
-		candidates := s.orderedAutoCandidates(ctx, group, probeNode, cfg)
-		if done, depChanged := tryCandidates(candidates, false, false, reason, depVer, !probeOK); depChanged {
+		candidates, screenedMembers := s.orderedAutoCandidatesWithMembers(ctx, group, probeNode, cfg)
+		// 回退实际出口健康且未降权但无法直接固定（如经由子组）时，仅尝试未降权直属候选；
+		// 仅在回退出口确实探测失败（!probeOK）时才允许已降权候选兜底。
+		if done, depChanged := tryCandidates(candidates, screenedMembers, probeOK, false, reason, depVer, !probeOK); depChanged {
 			continue
 		} else if done {
-			return status, retrySoon, stale, switched
+			return status, retrySoon, stale, switched, false
 		}
 		if s.manualAutoDeprioritizedVersion(group) != depVer {
 			continue
 		}
-		if !stillValid() {
-			return status, false, ctx.Err() == nil, false
+		if probeOK {
+			// 在同一把锁内复核任务有效、固定回退态未变、当前外组成员与实际筛选快照一致且降权版本稳定后，
+			// 绑定健康子组保留标记并撤销同叶已过期的非带宽通用连接/响应故障重试。
+			s.mu.Lock()
+			valid := ctx.Err() == nil &&
+				s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen) &&
+				s.autoFixedFallbackValidLocked(group, dispatch.fixedFallback)
+			membersMatch := s.autoRetainedAnchorValidLocked(group, dispatch.fixedFallback, screenedMembers)
+			verChanged := s.manualAutoDeprioritizedVer[group] != depVer
+			if valid && membersMatch && !verChanged {
+				r.fixedRetainedTarget = dispatch.fixedFallback
+				r.fixedRetainedProbe = probeNode
+				r.fixedRetainedMembers = screenedMembers
+				r.fixedRetainedDepVer = depVer
+				// 本次固定回退已确认同叶通用探针健康：仅清理同叶过期的非带宽故障重试与对应 errorPending，
+				// 完整保留独立到达的拨号日志、假活、慢首包待办，以及带宽重试、低速窗口、共享下载样本与故障历史。
+				if r.retryReason != "" &&
+					r.retryReason != i18n.T("下载速度持续低于阈值") &&
+					(r.retryProbeNode == "" || r.retryProbeNode == probeNode) {
+					r.retryReason = ""
+					r.retryProbeNode = ""
+					if !r.logPending {
+						r.errorPending = false
+					}
+				}
+			}
+			if valid && !membersMatch && s.autoRuns[group] == r {
+				r.clearFixedRetained()
+			}
+			s.mu.Unlock()
+			if !valid || !membersMatch {
+				return status, false, ctx.Err() == nil, false, false
+			}
+			if verChanged {
+				continue
+			}
+			// 无可用未降权直属候选时保留当前健康子组出口：维持中性「监测中」状态，不记故障、不清连接、不输出全败告警，
+			// 并在版本稳定且仍处同一回退态时按既有去重与冷却规则补发原固定失效应用内提醒（传外组成员名 oldNode）。
+			s.notifyFixedFallbackOnAutoFail(group, dispatch.fixedFallback, oldNode)
+			return status, false, false, false, true
 		}
+		if !stillValid() {
+			return status, false, ctx.Err() == nil, false, false
+		}
+		s.mu.Lock()
+		if s.autoRuns[group] == r {
+			r.clearFixedRetained()
+		}
+		s.mu.Unlock()
 		status = i18n.T("没有检测通过的备用节点，保留当前节点")
 		s.alog.Warnf(i18n.T("分组「%s」%s，原因：%s"), group, status, reason)
 		// 自动接管未能切换到任何健康备用节点时，兜底补发应用内固定节点回退警告 Toast（受同一去重与冷却保护）。
 		s.notifyFixedFallbackOnAutoFail(group, dispatch.fixedFallback, oldNode)
-		return status, false, false, false
+		return status, false, false, false, false
 	}
-	return status, false, ctx.Err() == nil, false
+	return status, false, ctx.Err() == nil, false, false
 }
 
 // targetDiffResult 汇总一次目标级 A/B 差分探测的细分结果，供常规差分与硬超时快速路径复用。
@@ -1208,7 +1376,9 @@ func (s *Service) autoHandleTargetDiff(ctx context.Context, group, oldNode, prob
 func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNode string, r *autoSwitchRun, cfg model.AutoSwitchSettings, dispatch autoCheckDispatch) targetDiffResult {
 	res := targetDiffResult{status: i18n.T("监测中")}
 	s.mu.RLock()
-	validNow := ctx.Err() == nil && s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen)
+	validNow := ctx.Err() == nil &&
+		s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen) &&
+		s.autoRetainedAnchorValidLocked(group, dispatch.excludeNode, dispatch.retainedMembers)
 	now := s.autoNow()
 	deadCooling := validNow && len(r.deadTargets) > 0 && r.deadTargetCooling(now, dispatch.target)
 	currentCooling := validNow && r.targetFailureCooling(now, probeNode, dispatch.target)
@@ -1257,23 +1427,24 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 		s.mu.Unlock()
 	}
 	reason := i18n.Tf("无法访问目标 %s", dispatch.target)
-	checked := 0
-	skippedCooling := 0
+	// 跨降权重算累计单次任务的实际备用目标探测次数（上限 autoTargetProbeMax），
+	// 并单独记录本次调用中实际探测目标失败的节点集合，与累计额度分离。
+	totalChecked := 0
+	failedThisCall := map[string]struct{}{}
 	for reeval := 0; reeval < autoDepReevalMax; reeval++ {
 		depVer := s.manualAutoDeprioritizedVersion(group)
 		depChanged := false
-		checked = 0
-		skippedCooling = 0
-		for _, node := range s.orderedAutoCandidates(ctx, group, probeNode, cfg) {
-			// 目标级差分属于单目标不可达切换，按节点整体可用性语义绝不切向手动降权节点；
+		roundFailedEvidence := 0
+		roundSkippedCooling := 0
+		quotaTruncated := false
+		candidates, screenedMembers := s.orderedAutoCandidatesWithMembers(ctx, group, probeNode, cfg)
+		for _, node := range candidates {
+			// 目标级差分属于单目标不可达切换，按节点整体可用性语义绝不切向手动降权节点，并排除仍失效的原固定目标；
 			// 若整节点已故障，硬超时未切换后会落回常规 autoConfirm 并在未降权节点全败时合法兜底。
-			if node == probeNode || s.isManualAutoDeprioritized(group, node) {
+			if node == probeNode || (dispatch.excludeNode != "" && node == dispatch.excludeNode) || s.isManualAutoDeprioritized(group, node) {
 				continue
 			}
-			if checked >= autoTargetProbeMax {
-				break
-			}
-			if !s.autoCheckValid(group, r, cfg, probeNode, false, dispatch.lowGen) || ctx.Err() != nil {
+			if !s.autoCheckValidWithRetained(group, r, cfg, probeNode, false, dispatch.lowGen, dispatch.excludeNode, dispatch.retainedMembers) || ctx.Err() != nil {
 				res.stale = ctx.Err() == nil
 				return res
 			}
@@ -1282,8 +1453,16 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 			targetCooling := r.targetFailureCooling(s.autoNow(), node, dispatch.target)
 			s.mu.RUnlock()
 			if targetCooling {
-				skippedCooling++
+				roundSkippedCooling++
+				// 若该节点已在本次任务较早重算轮次实测目标失败，保留有效失败证据，防止次轮命中冷却后漏写死站负缓存。
+				if _, failedHere := failedThisCall[node]; failedHere {
+					roundFailedEvidence++
+				}
 				continue
+			}
+			if totalChecked >= autoTargetProbeMax {
+				quotaTruncated = true
+				break
 			}
 			candOK, candErr := s.autoCandidateWith(ctx, node, cfg, false, nil, nil)
 			if candErr != nil {
@@ -1311,24 +1490,36 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 				return res
 			}
 			if !targetSkipped {
-				checked++
+				totalChecked++
 			}
 			if targetSkipped || !targetOK {
 				if !targetSkipped {
 					s.mu.Lock()
-					if s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen) {
+					valid := s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen)
+					if valid {
 						r.recordTargetFailure(s.autoNow(), node, dispatch.target)
 					}
 					s.mu.Unlock()
+					if valid {
+						failedThisCall[node] = struct{}{}
+						roundFailedEvidence++
+					}
 				}
 				continue
 			}
+			delete(failedThisCall, node)
 			s.mu.Lock()
 			if s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen) {
 				r.clearTargetFailure(node, dispatch.target)
 			}
 			s.mu.Unlock()
-			commitOpts := autoCommitOptions{checkDepVer: true, depVer: depVer, disconnectStale: true}
+			commitOpts := autoCommitOptions{
+				fixedFallback:   dispatch.excludeNode,
+				retainedMembers: dispatch.retainedMembers,
+				checkDepVer:     true,
+				depVer:          depVer,
+				disconnectStale: true,
+			}
 			if err := s.autoCommitWith(group, node, probeNode, r, cfg, false, dispatch.lowGen, commitOpts); err != nil {
 				if errors.Is(err, errAutoDeprioritizedChanged) {
 					depChanged = true
@@ -1350,33 +1541,53 @@ func (s *Service) autoRunTargetDiff(ctx context.Context, group, oldNode, probeNo
 			s.autoNotify(group, node, reason)
 			return res
 		}
-		if depChanged || s.manualAutoDeprioritizedVersion(group) != depVer {
-			if reeval+1 >= autoDepReevalMax {
+		if depChanged {
+			// 版本变化且达到重算上限或单次目标探测额度耗尽时，按 stale 结束过期任务，不凭不完整候选集写站点负缓存。
+			if reeval+1 >= autoDepReevalMax || totalChecked >= autoTargetProbeMax {
 				res.stale = ctx.Err() == nil
 				return res
 			}
 			continue
 		}
-		break
-	}
-	s.mu.Lock()
-	stillValid := ctx.Err() == nil && s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen)
-	if stillValid && checked > 0 {
-		// 仅在确实有通用健康的备用节点参与了目标探测且全部不可达时，写入短期死站负缓存防周期探测风暴。
-		r.recordDeadTarget(s.autoNow(), dispatch.target)
-	}
-	s.mu.Unlock()
-	if !stillValid {
-		res.stale = ctx.Err() == nil
+		// 降权重算轮次因累计配额耗尽而截断未探测普通候选时，无法确认新恢复候选不可达，按 stale 退出且不写死站负缓存。
+		if reeval > 0 && quotaTruncated {
+			res.stale = ctx.Err() == nil
+			return res
+		}
+		// 在同一把 s.mu 临界区内完成最终降权版本、保留态固定锚点/成员快照、本轮筛选成员快照复核与站点负缓存写入，
+		// 杜绝取消降权、外部变更或探测中途新增普通成员后回写过期缓存。
+		s.mu.Lock()
+		stillValid := ctx.Err() == nil &&
+			s.autoCheckValidLocked(group, r, cfg, probeNode, false, dispatch.lowGen) &&
+			s.autoRetainedAnchorValidLocked(group, dispatch.excludeNode, dispatch.retainedMembers)
+		verChanged := s.manualAutoDeprioritizedVer[group] != depVer
+		membersChanged := len(screenedMembers) > 0 && !s.autoRetainedAnchorValidLocked(group, "", screenedMembers)
+		if stillValid && !verChanged && !membersChanged && roundFailedEvidence > 0 {
+			// 仅在版本与成员稳定且确实有合格普通候选在本次调用中实测目标不可达时，写入短期死站负缓存防周期探测风暴。
+			r.recordDeadTarget(s.autoNow(), dispatch.target)
+		}
+		s.mu.Unlock()
+		if !stillValid {
+			res.stale = ctx.Err() == nil
+			return res
+		}
+		if verChanged || membersChanged {
+			if reeval+1 >= autoDepReevalMax || totalChecked >= autoTargetProbeMax {
+				res.stale = ctx.Err() == nil
+				return res
+			}
+			continue
+		}
+		if roundFailedEvidence == 0 && roundSkippedCooling == 0 {
+			// 没有任何备用节点通过通用健康检查（且无冷却跳过候选）时，实际未对备用节点执行过目标探测，不能误报目标站点自身不可达。
+			res.status = i18n.T("没有检测通过的备用节点，保留当前节点")
+			return res
+		}
+		// 所有健康候选均无法访问该目标时视为目标站点自身异常，保留当前节点且不记入节点故障降权。
+		res.status = i18n.Tf("目标 %s 在备用节点同样不可达，保留当前节点", dispatch.target)
 		return res
 	}
-	if checked == 0 && skippedCooling == 0 {
-		// 没有任何备用节点通过通用健康检查（且无冷却跳过候选）时，实际未对备用节点执行过目标探测，不能误报目标站点自身不可达。
-		res.status = i18n.T("没有检测通过的备用节点，保留当前节点")
-		return res
-	}
-	// 所有健康候选均无法访问该目标时视为目标站点自身异常，保留当前节点且不记入节点故障降权。
-	res.status = i18n.Tf("目标 %s 在备用节点同样不可达，保留当前节点", dispatch.target)
+	res.stale = ctx.Err() == nil
 	return res
 }
 

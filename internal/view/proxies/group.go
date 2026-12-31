@@ -599,7 +599,7 @@ func autoSwitchTooltip(status string) string {
 // 正常监测/冷却/已切换为 accent，暂停或未经过全局路径为 gray，正在确认或无可用备用节点告警为 orange。
 func autoSwitchTagKind(status string) string {
 	switch status {
-	case "", i18n.T("监测中"), i18n.T("手动操作后冷却中"), i18n.T("下载检测冷却中"):
+	case "", i18n.T("监测中"), i18n.T("手动操作后冷却中"), i18n.T("下载检测冷却中"), i18n.T("备用节点下载检测冷却，本次保留当前节点"):
 		return "accent"
 	case i18n.T("直连模式不自动切换"),
 		i18n.T("当前全局路径未经过此分组"),

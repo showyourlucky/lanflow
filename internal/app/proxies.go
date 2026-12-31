@@ -291,11 +291,17 @@ func (s *Service) refreshProxiesCtx(parent context.Context) bool {
 	s.dropCancelledDelaysLocked(raw)
 	s.state.rawProxy = raw
 	snap := buildSnapshot(raw, s.state.testing, s.state.settings.MainGroup)
-	changed := !proxySnapshotEqual(snap, s.state.proxies)
-	countChanged := visibleGroupCount(snap.Groups) != visibleGroupCount(s.state.proxies.Groups)
+	prev := s.state.proxies
+	changed := !proxySnapshotEqual(snap, prev)
+	countChanged := visibleGroupCount(snap.Groups) != visibleGroupCount(prev.Groups)
 	s.state.proxies = snap
 	s.state.proxiesAt = s.autoNow()
 	s.state.snapPending = false
+	if changed {
+		// 外部快照使原先被固定回退排除的目标恢复为普通候选，或新增了未降权普通候选成员时，
+		// 在同一锁内即时清空受影响组的站点负缓存（早于后续日志过滤与派发），保留逐节点冷却、组冷却与他组缓存。
+		s.invalidateDeadTargetsOnSnapshotExpandLocked(prev, snap)
+	}
 	s.backfillUnfixAutoRunsLocked(reqSeq)
 	s.mu.Unlock()
 	if changed {
@@ -329,6 +335,54 @@ func hasLoadedMembers(all []string) bool {
 		}
 	}
 	return false
+}
+
+// invalidateDeadTargetsOnSnapshotExpandLocked 在接纳外部代理快照的同一把 s.mu 锁内，
+// 检查各自动切换组的有效未降权普通候选集是否扩大（原固定失效回退被排除的目标重新成为普通候选，或新增了普通可用候选）；
+// 若扩大则仅清空受影响组的 deadTargets，保留逐节点 targetFailures、组冷却、他组负缓存与在途校验状态。
+func (s *Service) invalidateDeadTargetsOnSnapshotExpandLocked(prev, snap model.ProxySnapshot) {
+	if len(s.autoRuns) == 0 {
+		return
+	}
+	oldGroups := groupIndex(prev)
+	newGroups := groupIndex(snap)
+	for group, r := range s.autoRuns {
+		if r == nil || len(r.deadTargets) == 0 {
+			continue
+		}
+		oldG, okOld := oldGroups[group]
+		newG, okNew := newGroups[group]
+		if !okOld || !okNew || newG.Now != r.node {
+			continue
+		}
+		oldNormal := s.effectiveTargetDiffCandidatesLocked(group, prev, oldGroups, oldG)
+		newNormal := s.effectiveTargetDiffCandidatesLocked(group, snap, newGroups, newG)
+		for node := range newNormal {
+			if _, existed := oldNormal[node]; !existed {
+				r.deadTargets = nil
+				break
+			}
+		}
+	}
+}
+
+// effectiveTargetDiffCandidatesLocked 返回快照中可供目标差分探测的有效未降权普通候选集合。
+// 若该组处于固定失效回退态（Fixed != Now），排除原固定目标 g.Fixed；同时排除当前实际出口叶节点与手动降权节点。
+func (s *Service) effectiveTargetDiffCandidatesLocked(group string, px model.ProxySnapshot, byName map[string]model.ProxyGroup, g model.ProxyGroup) map[string]struct{} {
+	fixedFallback := g.CanFix() && g.Fixed != "" && g.Now != "" && g.Now != "COMPATIBLE" && hasLoadedMembers(g.All) && g.Fixed != g.Now
+	excludeFixed := ""
+	if fixedFallback {
+		excludeFixed = g.Fixed
+	}
+	probeNode, _ := resolveAutoProbeNode(px, byName, g.Now)
+	out := map[string]struct{}{}
+	for _, node := range autoCandidates(g, px) {
+		if node == probeNode || (excludeFixed != "" && node == excludeFixed) || s.isManualAutoDeprioritizedLocked(group, node) {
+			continue
+		}
+		out[node] = struct{}{}
+	}
+	return out
 }
 
 // collectFixedFallbackNoticesLocked 检测自动选择分组的固定节点是否因不可用而回退到其他节点，
@@ -832,6 +886,12 @@ func (s *Service) ClearAutoSwitchNodeDeprioritized(group, name string) error {
 				s.manualAutoDeprioritizedVer = map[string]uint64{}
 			}
 			s.manualAutoDeprioritizedVer[group]++
+			// 仅在实际取消降权使本组候选集合扩大时，清空本组站点不可达负缓存并撤销健康子组保留标记，
+			// 让刚恢复优先级的节点有机会参与同目标差分探测或固定回退接管；保留各节点独立的 targetFailures 与组冷却。
+			if r := s.autoRuns[group]; r != nil {
+				r.deadTargets = nil
+				r.clearFixedRetained()
+			}
 		}
 	}
 	s.mu.Unlock()
