@@ -126,7 +126,7 @@ func TestComposeStripsAndManages(t *testing.T) {
 	}
 	// Key order: subscription keys first, Lanflow keys appended.
 	keys := topKeys(t, out.YAML)
-	if keys[0] != "mixed-port" || keys[len(keys)-1] != "tun" {
+	if keys[0] != "mixed-port" || keys[len(keys)-2] != "tun" || keys[len(keys)-1] != "find-process-mode" {
 		t.Errorf("unexpected key order: %v", keys)
 	}
 }
@@ -479,7 +479,7 @@ func TestComposeCustomRules(t *testing.T) {
 		}
 		rules, _ := decode(t, out.YAML)["rules"].([]any)
 		// Custom rules first, then (IPv6 off here) the IPv6 reject rule, then the subscription's.
-		want := []any{"DOMAIN-SUFFIX,openai.com,节点选择", "PROCESS-NAME,Telegram,香港 01", "IP-CIDR,10.0.0.0/8,DIRECT", "DOMAIN-KEYWORD,ads,REJECT", ipv6RejectRule, "DOMAIN,override.example,DIRECT"}
+		want := []any{"DOMAIN-SUFFIX,openai.com,节点选择", "PROCESS-NAME,Telegram,香港 01", "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", "DOMAIN-KEYWORD,ads,REJECT", ipv6RejectRule, "DOMAIN,override.example,DIRECT"}
 		for i, w := range want {
 			if rules[i] != w {
 				t.Errorf("rules[%d] = %v, want %v", i, rules[i], w)

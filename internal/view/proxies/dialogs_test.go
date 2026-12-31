@@ -20,23 +20,38 @@ var forms = []env.Form{env.FormDesktop, env.FormTablet, env.FormPhone}
 // settled is a window of p on the device of form, high enough for a whole form.
 func settled(p *Page, form env.Form) *ui.Tester {
 	p.e.SetForm(form)
-	tt := ui.NewTester(envtest.Themed(form, p.View), 1000, 2600)
+	view := envtest.Themed(form, p.View)
+	ready := false
+	tt := ui.NewTester(func(c *ui.Context) {
+		if ready {
+			view(c)
+		}
+	}, 1000, 2600)
+	tt.SetScale(envtest.SketchScale)
+	tt.SetWindowHidden(true)
+	ready = true
 	tt.Frame()
 	return tt
+}
+
+func leapSecond(tt *ui.Tester) {
+	tt.Advance(500 * time.Millisecond)
+	tt.Frame()
+	tt.Advance(500 * time.Millisecond)
+	tt.Frame()
 }
 
 // press presses the control with role and name and lets what it opens come in.
 func press(t *testing.T, tt *ui.Tester, role ui.Role, name string) {
 	t.Helper()
 	clickIn(t, tt, role, name)
-	tt.Advance(time.Second)
-	tt.Frame()
+	leapSecond(tt)
 }
 
 // fill replaces what the field called name holds.
 func fill(t *testing.T, tt *ui.Tester, name, value string) {
 	t.Helper()
-	press(t, tt, ui.RoleTextField, name)
+	clickIn(t, tt, ui.RoleTextField, name)
 	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type(value)
 	tt.Frame()
@@ -52,8 +67,7 @@ func pickMenu(t *testing.T, tt *ui.Tester, name, option string) {
 	if err := tt.ChooseMenuItem(option); err != nil {
 		t.Fatalf("%s: %v: %q", name, err, tt.Menu())
 	}
-	tt.Advance(time.Second)
-	tt.Frame()
+	leapSecond(tt)
 }
 
 // pickRow chooses option of the row called name, which opens a list: by its
@@ -69,8 +83,7 @@ func pickRow(t *testing.T, tt *ui.Tester, name, option string) {
 	}
 	tt.ClickAt(search.X+search.W/2, search.Y+search.H/2)
 	tt.Type(option)
-	tt.Advance(time.Second)
-	tt.Frame()
+	leapSecond(tt)
 	press(t, tt, ui.RoleRadio, option)
 }
 
@@ -88,35 +101,42 @@ var protocolSteps = []struct {
 	steps []step
 	node  model.ManualNode
 }{
-	{"SOCKS5", []step{{'t', "用户名（可选）", "me"}, {'t', "密码（可选）", "pw"}, {'s', "启用 UDP", ""}, {'s', "启用 TLS", ""}, {'s', "跳过证书验证", ""}},
-		model.ManualNode{Type: model.ProxyTypeSOCKS5, Username: "me", Password: "pw", TLS: true, SkipCertVerify: true}},
-	{"HTTP", []step{{'t', "用户名（可选）", "me"}, {'t', "密码（可选）", "pw"}, {'s', "HTTPS（TLS）", ""}, {'s', "跳过证书验证", ""}, {'t', "SNI", "sni"}},
-		model.ManualNode{Type: model.ProxyTypeHTTP, Username: "me", Password: "pw", TLS: true, SkipCertVerify: true, SNI: "sni"}},
+	{"SOCKS5", []step{{'t', "用户名（可选）", "me"}, {'t', "密码（可选）", "pw"}, {'s', "启用 UDP", ""}, {'s', "启用 TLS", ""}, {'s', "跳过证书验证", ""},
+		{'s', "TCP Fast Open", ""}, {'s', "多路复用 (Smux)", ""}},
+		model.ManualNode{Type: model.ProxyTypeSOCKS5, Username: "me", Password: "pw", TLS: true, SkipCertVerify: true, TFO: true, Smux: true}},
+	{"HTTP", []step{{'t', "用户名（可选）", "me"}, {'t', "密码（可选）", "pw"}, {'s', "HTTPS（TLS）", ""}, {'s', "跳过证书验证", ""}, {'t', "SNI", "sni"},
+		{'s', "TCP Fast Open", ""}, {'s', "多路复用 (Smux)", ""}},
+		model.ManualNode{Type: model.ProxyTypeHTTP, Username: "me", Password: "pw", TLS: true, SkipCertVerify: true, SNI: "sni", TFO: true, Smux: true}},
 	{"Shadowsocks", []step{{'t', "加密方式", "aes-256-gcm"}, {'t', "密码", "pw"}, {'s', "启用 UDP", ""},
-		{'o', "高级：插件（obfs / v2ray-plugin）", ""}, {'t', "插件名称（可选）", "obfs"}, {'t', "插件模式", "tls"}, {'t', "插件 Host", "h"}},
-		model.ManualNode{Type: model.ProxyTypeSS, Cipher: "aes-256-gcm", Password: "pw", Plugin: "obfs", PluginMode: "tls", PluginHost: "h"}},
+		{'o', "高级：插件（obfs / v2ray-plugin）", ""}, {'t', "插件名称（可选）", "obfs"}, {'t', "插件模式", "tls"}, {'t', "插件 Host", "h"},
+		{'s', "TCP Fast Open", ""}, {'s', "多路复用 (Smux)", ""}},
+		model.ManualNode{Type: model.ProxyTypeSS, Cipher: "aes-256-gcm", Password: "pw", Plugin: "obfs", PluginMode: "tls", PluginHost: "h", TFO: true, Smux: true}},
 	{"VMess", []step{{'t', "UUID", "u"}, {'t', "加密方式", "none"}, {'t', "AlterID", "7"}, {'s', "启用 UDP", ""}, {'s', "启用 TLS", ""},
 		{'s', "跳过证书验证", ""}, {'t', "SNI / ServerName", "sni"}, {'t', "客户端指纹（可选）", "chrome"},
-		{'c', "传输方式", "ws"}, {'t', "WS 路径（可选）", "/p"}, {'t', "WS Host", "h"}},
+		{'c', "传输方式", "ws"}, {'t', "WS 路径（可选）", "/p"}, {'t', "WS Host", "h"},
+		{'s', "TCP Fast Open", ""}, {'s', "多路复用 (Smux)", ""}},
 		model.ManualNode{Type: model.ProxyTypeVMess, UUID: "u", Cipher: "none", AlterID: 7, TLS: true, SkipCertVerify: true, SNI: "sni",
-			ClientFingerprint: "chrome", Network: "ws", WSPath: "/p", WSHost: "h"}},
+			ClientFingerprint: "chrome", Network: "ws", WSPath: "/p", WSHost: "h", TFO: true, Smux: true}},
 	{"VLESS", []step{{'t', "UUID", "u"}, {'t', "流控（Flow，可选）", "f"}, {'t', "数据包编码（可选）", "xudp"}, {'s', "启用 UDP", ""}, {'s', "启用 TLS", ""},
 		{'s', "跳过证书验证", ""}, {'t', "SNI / ServerName", "sni"}, {'t', "客户端指纹（可选）", "chrome"},
 		{'c', "传输方式", "grpc"}, {'t', "gRPC Service Name", "g"},
-		{'o', "高级：Reality", ""}, {'t', "Public Key", "pk"}, {'t', "Short ID", "ab"}},
+		{'o', "高级：Reality", ""}, {'t', "Public Key", "pk"}, {'t', "Short ID", "ab"},
+		{'s', "TCP Fast Open", ""}},
 		model.ManualNode{Type: model.ProxyTypeVLESS, UUID: "u", Flow: "f", PacketEncoding: "xudp", SkipCertVerify: true, SNI: "sni",
-			ClientFingerprint: "chrome", Network: "grpc", GRPCServiceName: "g", RealityPublicKey: "pk", RealityShortID: "ab"}},
+			ClientFingerprint: "chrome", Network: "grpc", GRPCServiceName: "g", RealityPublicKey: "pk", RealityShortID: "ab", TFO: true}},
 	{"Trojan", []step{{'t', "密码", "pw"}, {'s', "启用 UDP", ""}, {'s', "跳过证书验证", ""}, {'t', "SNI", "sni"},
 		{'t', "客户端指纹（可选）", "chrome"}, {'t', "ALPN（逗号分隔，可选）", "h2, h3"},
-		{'c', "传输方式", "ws"}, {'t', "WS 路径（可选）", "/p"}, {'t', "WS Host", "h"}},
+		{'c', "传输方式", "ws"}, {'t', "WS 路径（可选）", "/p"}, {'t', "WS Host", "h"},
+		{'s', "TCP Fast Open", ""}, {'s', "多路复用 (Smux)", ""}},
 		model.ManualNode{Type: model.ProxyTypeTrojan, Password: "pw", TLS: true, SkipCertVerify: true, SNI: "sni", ClientFingerprint: "chrome",
-			ALPN: []string{"h2", "h3"}, Network: "ws", WSPath: "/p", WSHost: "h"}},
+			ALPN: []string{"h2", "h3"}, Network: "ws", WSPath: "/p", WSHost: "h", TFO: true, Smux: true}},
 	{"Trojan Go", []step{{'t', "密码", "pw"}, {'s', "启用 UDP", ""}, {'s', "跳过证书验证", ""}, {'t', "SNI", "sni"},
 		{'t', "客户端指纹（可选）", "chrome"}, {'t', "ALPN（逗号分隔，可选）", "h2"},
 		{'c', "传输方式", "grpc"}, {'t', "gRPC Service Name", "g"},
-		{'s', "启用 Shadowsocks 二次加密（ss-opts）", ""}, {'c', "SS 加密方式", "chacha20-ietf-poly1305"}, {'t', "SS 密码", "ss"}},
+		{'s', "启用 Shadowsocks 二次加密（ss-opts）", ""}, {'c', "SS 加密方式", "chacha20-ietf-poly1305"}, {'t', "SS 密码", "ss"},
+		{'s', "TCP Fast Open", ""}, {'s', "多路复用 (Smux)", ""}},
 		model.ManualNode{Type: model.ProxyTypeTrojanGo, Password: "pw", TLS: true, SkipCertVerify: true, SNI: "sni", ClientFingerprint: "chrome",
-			ALPN: []string{"h2"}, Network: "grpc", GRPCServiceName: "g", SSOptsEnabled: true, SSOptsMethod: "chacha20-ietf-poly1305", SSOptsPassword: "ss"}},
+			ALPN: []string{"h2"}, Network: "grpc", GRPCServiceName: "g", SSOptsEnabled: true, SSOptsMethod: "chacha20-ietf-poly1305", SSOptsPassword: "ss", TFO: true, Smux: true}},
 	{"Hysteria2", []step{{'t', "密码", "pw"}, {'t', "跳跃端口（可选）", "1-2"}, {'s', "跳过证书验证", ""}, {'t', "SNI", "sni"},
 		{'o', "高级：带宽限制、混淆（obfs）、ALPN", ""}, {'t', "上行带宽（可选）", "1 Mbps"}, {'t', "下行带宽（可选）", "2 Mbps"},
 		{'t', "混淆类型（可选）", "salamander"}, {'t', "混淆密码（可选）", "op"}, {'t', "ALPN（逗号分隔，可选）", "h3"}},
@@ -131,9 +151,10 @@ var protocolSteps = []struct {
 		model.ManualNode{Type: model.ProxyTypeTUIC, UUID: "u", Password: "pw", Token: "tk", CongestionController: "cubic", UDPRelayMode: "quic",
 			ReduceRTT: true, SkipCertVerify: true, DisableSNI: true, SNI: "sni", ALPN: []string{"h3"}}},
 	{"AnyTLS", []step{{'t', "密码", "pw"}, {'s', "启用 UDP", ""}, {'s', "跳过证书验证", ""}, {'t', "SNI", "sni"}, {'t', "客户端指纹（可选）", "chrome"},
-		{'o', "高级：ALPN、会话保活", ""}, {'t', "ALPN（逗号分隔，可选）", "h2"}, {'t', "检测间隔（秒）", "3"}, {'t', "空闲超时（秒）", "4"}, {'t', "最小空闲会话", "5"}},
+		{'o', "高级：ALPN、会话保活", ""}, {'t', "ALPN（逗号分隔，可选）", "h2"}, {'t', "检测间隔（秒）", "3"}, {'t', "空闲超时（秒）", "4"}, {'t', "最小空闲会话", "5"},
+		{'s', "TCP Fast Open", ""}},
 		model.ManualNode{Type: model.ProxyTypeAnyTLS, Password: "pw", TLS: true, SkipCertVerify: true, SNI: "sni", ClientFingerprint: "chrome",
-			ALPN: []string{"h2"}, IdleSessionCheckInterval: 3, IdleSessionTimeout: 4, MinIdleSession: 5}},
+			ALPN: []string{"h2"}, IdleSessionCheckInterval: 3, IdleSessionTimeout: 4, MinIdleSession: 5, TFO: true}},
 }
 
 // TestAddEveryProtocol: a node of every protocol is added in the form alone,

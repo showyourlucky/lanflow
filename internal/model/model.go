@@ -122,6 +122,9 @@ type Proxy struct {
 	DelayHistory []int `json:"delayHistory,omitempty"` // recent latency samples (ms, -1 = timeout), newest last
 	Testing      bool
 	Provider     string // proxy-provider name, "" for inline
+	// ExitCountry is the ISO code of the country its exit was last measured
+	// in, "" when it never was. Its name may say another.
+	ExitCountry string `json:",omitempty"`
 }
 
 // GroupType is the normalized group kind.
@@ -355,6 +358,9 @@ type UIState struct {
 	// NotificationOfferClosed: the user closed the line of 概览 that offers
 	// notifications of the system. It is offered nowhere else.
 	NotificationOfferClosed bool
+	// OverviewOrder stores the user's custom card order on the 概览 page.
+	// Empty means the default layout.
+	OverviewOrder []string `json:"overviewOrder,omitempty"`
 	// ShortcutsConfirmed are, by action, the shortcuts a Wayland desktop
 	// confirmed: it asks about one as it is bound, so only these are bound
 	// without a click of the user's. The service alone writes it.
@@ -403,7 +409,7 @@ type LocateSource string
 
 const (
 	LocateProbe   LocateSource = "probe" // measured via Cloudflare trace
-	LocateName    LocateSource = "name"  // guessed from the node name
+	LocateName    LocateSource = "name"  // guessed from the node name, or measured too long ago
 	LocateUnknown LocateSource = "unknown"
 )
 
