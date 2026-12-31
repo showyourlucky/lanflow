@@ -99,6 +99,9 @@ type Page struct {
 	customOK         bool
 	customGen        uint64
 	customFiltered   customFilterCache
+	customIssues     []model.CustomRuleIssue
+	customIssuesGen  uint64
+	optimizing       bool
 	provs            []model.RuleProvider
 	provsOK          bool
 	subName          string
@@ -750,7 +753,7 @@ func sectionTitle(c *ui.Context, title, note string) {
 	head.Children(func() {
 		env.OneLine(c, env.Text(c, env.TextSection, title)).Shrink(0).MaxWidthPercent(100).Role(ui.RoleHeading).Level(2)
 		if note != "" {
-			env.OneLine(c, env.Text(c, env.TextCaption, note)).TextColor(env.Tokens(c).Muted).Shrink(1).MinWidth(0).Tooltip(note)
+			env.OneLine(c, env.Text(c, env.TextCaption, note)).TextColor(env.Tokens(c).Muted).Shrink(1).MinWidth(0).Tooltip(env.Shown(note))
 		}
 	})
 }
@@ -769,9 +772,53 @@ const (
 	pageGap    = 16  // between the sections
 )
 
+func (p *Page) customIssuesNow() []model.CustomRuleIssue {
+	all := p.loadCustomRules()
+	if p.customIssuesGen != p.customGen || p.customGen == 0 {
+		p.customIssues = app.AnalyzeCustomRules(all)
+		p.customIssuesGen = p.customGen
+	}
+	return p.customIssues
+}
+
+func (p *Page) optimizeCustomRules() {
+	if p.optimizing {
+		return
+	}
+	p.optimizing = true
+	e := p.e
+	var removed int
+	e.Then(func() (err error) {
+		removed, err = e.API.OptimizeCustomRules()
+		return err
+	}, func(err error) {
+		p.optimizing = false
+		if err != nil {
+			e.Failed(i18n.T("整理自定义规则失败"), err)
+			return
+		}
+		p.customOK = false
+		p.customIssuesGen = 0
+		if removed > 0 {
+			e.Toast(i18n.Tf("已整理自定义规则，移除 %d 条重复规则", removed), false)
+		} else {
+			e.Toast(i18n.T("已整理自定义规则顺序"), false)
+		}
+	})
+}
+
+func (p *Page) customIssuesBanner(c *ui.Context) {
+	issues := p.customIssuesNow()
+	env.BannerSlot(c.Key("custom-issues"), len(issues) > 0, env.BannerPlace{Gap: env.Sizes(c).CardGap}, "warn",
+		i18n.Tf("发现 %d 条重复或被覆盖的自定义规则，整理后可避免无效匹配。", len(issues)), func() {
+			env.Button(c, env.Btn{Kind: env.Secondary, Label: i18n.T("一键整理"), Busy: p.optimizing, OnClick: p.optimizeCustomRules})
+		})
+}
+
 func (p *Page) customSection(c *ui.Context, rules []model.Rule) {
 	list, hits := p.customRows(rules)
 	sec := p.section(c, i18n.T("自定义规则"), i18n.T("优先于订阅规则"), func() {
+		p.customIssuesBanner(c)
 		if len(list) == 0 {
 			emptyCard(c, p.noCustom())
 			return
@@ -938,7 +985,7 @@ func (p *Page) providerRow(c *ui.Context, pr model.RuleProvider) {
 	q := strings.TrimSpace(p.query)
 	ui.Row(c.Key(pr.Name)).Gap(12).AlignItems(ui.Center).MinHeight(s.SettingRow).Padding(8, s.CardPad).Children(func() {
 		ui.Column(c).Gap(2).Grow(1).Shrink(1).Basis(0).MinWidth(0).Children(func() {
-			env.OneLine(c, highlight(c, env.TextBodyStrong, pr.Name, q, k.Text)).MinWidth(0).Tooltip(pr.Name)
+			env.OneLine(c, highlight(c, env.TextBodyStrong, pr.Name, q, k.Text)).MinWidth(0).Tooltip(env.Shown(pr.Name))
 			desc := i18n.Tn(pr.Count, "%s · %s 条 · 更新于 %s", behaviorName(pr.Behavior), env.FmtInt(int64(pr.Count)), env.FmtAgo(pr.UpdatedAt))
 			env.Num(c, env.TextCaption, desc).TextColor(k.Muted)
 		})

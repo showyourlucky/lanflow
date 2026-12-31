@@ -97,6 +97,14 @@ func (p *Page) phoneView(c *ui.Context, st model.Status) {
 	}
 	rules := p.liveRules(c)
 	p.loadCustomRules() // for the count of those disabled: what is being deleted is not
+	if p.filter != showSub && p.filter != showSets {
+		s := env.Sizes(c)
+		if issues := p.customIssuesNow(); len(issues) > 0 {
+			ui.Box(c).Padding(0, s.PagePad, 8, s.PagePad).Children(func() {
+				p.customIssuesBanner(c)
+			})
+		}
+	}
 
 	var custom []model.CustomRule
 	var hits map[string]model.Rule
@@ -305,7 +313,7 @@ func phoneLine(c *ui.Context, r row) string {
 	_, right, _, left := c.SafeArea()
 	room := w - left - right - 2*s.PagePad - s.CardPad - 4
 	size, weight := env.TextStyle(c, env.TextSegment)
-	policy, _ := c.MeasureText(0, ui.Span{Text: r.policy, Size: size, Weight: weight})
+	policy, _ := c.MeasureText(0, ui.Span{Text: env.Shown(r.policy), Size: size, Weight: weight})
 	room -= min(8+8+policy, room*0.4) + s.Control + 2*8
 	size, weight = env.TextStyle(c, env.TextCaption)
 	if need, _ := c.MeasureText(0, ui.Span{Text: long, Size: size, Weight: weight, Features: "tnum"}); need > room {

@@ -363,9 +363,11 @@ func (p *Page) heroNode(c *ui.Context, st model.Status, rs []route) {
 	case node == "":
 		name = "—"
 	default:
-		if rt := mainRoute(rs); rt != nil && rt.Node == node && rt.place != nil {
+		if rt := mainRoute(rs); rt != nil && rt.Node == node && rt.place != nil && rt.place.Country != "" {
 			code = rt.place.Country
-		} else if at, ok := geo.FromName(node); ok {
+		} else if cc := delay.ExitCountry; cc != "" {
+			code = cc
+		} else if at, ok := geo.FromName(node); ok && at.Country != "" {
 			code = at.Country
 		}
 	}
@@ -380,7 +382,7 @@ func (p *Page) heroNode(c *ui.Context, st model.Status, rs []route) {
 		ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(1).Children(func() {
 			t := env.NodeName(c, env.Text(c, env.TextHero, name))
 			if name != node || t.Truncated() {
-				t.Tooltip(node)
+				t.Tooltip(env.Shown(node))
 			}
 			var tags []heroTag
 			if state, _ := p.conn(st); state == env.ConnOn { // as the exit's address

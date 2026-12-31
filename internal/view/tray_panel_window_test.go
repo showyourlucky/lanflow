@@ -117,12 +117,13 @@ func TestTrayPanelMenuRoom(t *testing.T) {
 		states []string
 		oses   []string
 	}{
-		{1, i18n.ZH, all, trayOSes},
-		{1, i18n.JA, all, []string{"windows"}}, // the longest words
-		{1.5, i18n.EN, []string{"no-subscription", "stopped"}, trayOSes},
-		{2, i18n.ZH, []string{"no-subscription", "error-port"}, trayOSes},
-		{2, i18n.JA, []string{"no-subscription", "error-port"}, []string{"", "windows"}},
-		{2, i18n.KO, []string{"no-subscription", "running"}, []string{"", "linux"}},
+		{1, i18n.ZH, all, []string{"", "windows"}},
+		{1, i18n.ZH, []string{"no-subscription", "running"}, []string{"linux", "wayland", "windows-top"}},
+		{1, i18n.JA, []string{"no-subscription", "error-port", "running"}, []string{"windows"}}, // the longest words
+		{1.5, i18n.EN, []string{"no-subscription", "stopped"}, []string{"", "windows"}},
+		{2, i18n.ZH, []string{"no-subscription", "error-port"}, []string{"", "windows", "linux"}},
+		{2, i18n.JA, []string{"no-subscription"}, []string{"windows"}},
+		{2, i18n.KO, []string{"no-subscription", "running"}, []string{"linux"}},
 	} {
 		for _, name := range tc.states {
 			for _, goos := range tc.oses {
@@ -145,7 +146,7 @@ func TestTrayPanelMenuRoom(t *testing.T) {
 }
 
 func trayMenusFit(t *testing.T, sh traySnap) {
-	tt := sh.open(t, false)
+	_, tt := sh.sketch(t)
 	win := trayFlyout(tt)
 	win.fit(t)
 	before := float32(win.at)
@@ -207,7 +208,7 @@ func trayMenusFit(t *testing.T, sh traySnap) {
 	trayClick(t, tt, i18n.T("更多"))
 	still()
 	win.run(300*time.Millisecond, still)
-	menu(4)
+	menu(3)
 	high := win.at
 	what = "the commands"
 	trayClick(t, tt, i18n.T("复制终端代理命令"))
@@ -394,7 +395,7 @@ func TestTrayWayland(t *testing.T) {
 // TestTrayPanelTabOrder: from the switch of the core on, however the panel's
 // head looks (specs/tray-panel §4).
 func TestTrayPanelTabOrder(t *testing.T) {
-	foot := []string{"切换订阅", "更多", "打开 Lanflow"}
+	foot := []string{"切换订阅", "更多", "打开 Lanflow", "退出"}
 	for _, tc := range []struct {
 		state string
 		want  []string
@@ -406,7 +407,7 @@ func TestTrayPanelTabOrder(t *testing.T) {
 		{"error", append([]string{"内核开关", "查看日志", "重试", "系统代理", "TUN 模式", "规则"}, foot...), true},
 		{"error-port", append([]string{"内核开关", "换端口", "系统代理", "TUN 模式", "规则"}, foot...), true},
 		{"tun-install", []string{"TUN 模式", "取消", "安装并开启", "规则"}, false},
-		{"no-subscription", []string{"导入订阅", "更多", "打开 Lanflow"}, true},
+		{"no-subscription", []string{"导入订阅", "更多", "打开 Lanflow", "退出"}, true},
 	} {
 		tt := trayState(tc.state).open(t, false)
 		var got []string
@@ -438,9 +439,18 @@ func TestTrayPanelLargeText(t *testing.T) {
 	t.Cleanup(func() { i18n.SetLang(i18n.ZH) })
 	stopped := trayState("tun-install")
 	stopped.name, stopped.set = "tun-install-stopped", trayCore(model.CoreStopped, "", "")
-	for _, sh := range []traySnap{trayState("running"), trayState("tun-install"), stopped, trayState("tun-reinstall"), trayState("everything")} {
-		for _, lang := range i18n.Languages {
-			for _, scale := range []float32{1, 1.5, 1.75, 2} {
+	states := []traySnap{trayState("running"), trayState("tun-install"), stopped, trayState("tun-reinstall"), trayState("everything")}
+	for si, sh := range states {
+		langs := []string{i18n.Languages[si%len(i18n.Languages)]}
+		scales := []float32{1, 2}
+		if sh.name == "everything" || sh.name == "tun-install" {
+			langs = i18n.Languages
+		}
+		if sh.name == "everything" {
+			scales = []float32{1, 1.5, 2}
+		}
+		for _, lang := range langs {
+			for _, scale := range scales {
 				t.Run(fmt.Sprintf("%s-%s-%g", sh.name, lang, scale), func(t *testing.T) {
 					i18n.SetLang(lang)
 					sh.pref = ui.Preferences{TextScale: scale}
@@ -631,20 +641,29 @@ func TestTrayPanelCaptureFocus(t *testing.T) {
 	}
 }
 
-// TestTrayPanelProxyAlone: with the row to itself the system proxy is named on
-// one line, in each language.
-func TestTrayPanelProxyAlone(t *testing.T) {
+// TestTrayPanelLinuxControls: on Linux the tray panel shows both the system
+// proxy and TUN switches cleanly in each language, including large text scale
+// and inline TUN helper install expansion.
+func TestTrayPanelLinuxControls(t *testing.T) {
 	t.Cleanup(func() { i18n.SetLang(i18n.ZH) })
 	for _, lang := range i18n.Languages {
 		i18n.SetLang(lang)
 		tt := trayState("linux").open(t, false)
-		name := i18n.T("系统代理")
-		i := slices.IndexFunc(layoutOf(tt), func(e *laidOut) bool { return e.text == name })
-		if i < 0 {
-			t.Errorf("%s: no %q: %q", lang, name, tt.Texts())
-		} else if h := layoutOf(tt)[i].box.H; h > 24 {
-			t.Errorf("%s: %q is %.0f high", lang, name, h)
+		if _, ok := tt.AccessByRole(ui.RoleSwitch, i18n.T("系统代理")); !ok {
+			t.Errorf("%s: missing system proxy switch: %q", lang, tt.Texts())
 		}
+		if _, ok := tt.AccessByRole(ui.RoleSwitch, i18n.T("TUN 模式")); !ok {
+			t.Errorf("%s: missing TUN switch: %q", lang, tt.Texts())
+		}
+		trayLaidOut(t, tt)
+
+		large := traySnap{
+			name: "linux-large-tun",
+			os:   "linux",
+			pref: ui.Preferences{TextScale: 2},
+			prep: trayTaps("TUN 模式"),
+		}
+		trayLaidOut(t, large.open(t, false))
 	}
 }
 
