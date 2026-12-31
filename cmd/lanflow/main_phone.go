@@ -30,7 +30,7 @@ const phoneBackground = "light-dark(#F2F2F4, #111113)"
 func runPhone() {
 	mygo.App.SetName("Lanflow")
 	mygo.App.SetLanguages(languageTags()...)
-	api := backend(i18n.FromSystem(mygo.App.PreferredLanguages()))
+	api := backend(app.DefaultOptions("Lanflow"), i18n.FromSystem(mygo.App.PreferredLanguages()))
 	if c, ok := api.(interface{ CatchPanic(where string) }); ok {
 		defer c.CatchPanic("main")
 	}

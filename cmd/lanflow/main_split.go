@@ -36,12 +36,12 @@ import (
 // shortcuts, the system notifications and the local interface, without a
 // window (and without a Dock icon on macOS). It holds the single-instance
 // lock; the window processes connect to it and it starts one on demand.
-func runService(args split.Args) {
+func runService(o app.Options, args split.Args) {
 	if !mygo.App.RequestSingleInstanceLock() {
 		return // a service runs already; it got our arguments
 	}
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
-	api := backend(i18n.FromSystem(mygo.App.PreferredLanguages()))
+	api := backend(o, i18n.FromSystem(mygo.App.PreferredLanguages()))
 	if c, ok := api.(interface{ CatchPanic(where string) }); ok {
 		defer c.CatchPanic("main")
 	}
@@ -115,7 +115,7 @@ func runService(args split.Args) {
 	}
 	host := &serviceHost{api: api, bg: bg, quit: quitNow}
 	host.SetBackground(true) // no window yet
-	srv = serveLocalAPI(box, agentPrompt(bg), host)
+	srv = serveLocalAPI(o, box, agentPrompt(bg), host)
 	if srv == nil {
 		// Another process serves the endpoint: a single-process Lanflow
 		// (an older version). Nothing to do here.
@@ -316,13 +316,12 @@ func (h *serviceHost) SetBackground(hidden bool) {
 // runWindow is a plain launch: the window, over the local interface of
 // the service process, which it starts when needed. Closing the window
 // ends this process; the service, the core and the connections stay.
-func runWindow(args split.Args) {
+func runWindow(o app.Options, args split.Args) {
 	// The macOS bundle starts as LSUIElement so a service launch never
 	// gets a second Dock icon. Only the attached window becomes regular.
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
 	exe := executable()
 	own := split.ThisProgram(exe)
-	o := app.DefaultOptions("Lanflow")
 	version := mygo.App.Version()
 	if err := os.MkdirAll(o.LogDir, 0o700); err == nil {
 		if el := applog.OpenErrors(o.LogDir, version); el != nil {
@@ -578,7 +577,7 @@ func runWindow(args split.Args) {
 			showError(err.Error())
 			return
 		}
-		runSingle(true)
+		runSingle(o, true)
 		return
 	}
 	client = cl
